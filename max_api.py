@@ -382,6 +382,37 @@ class MaxBot:
 
         return await self._request("GET", "/updates", params=params)
 
+
+    # ------------------------------------------------------------------
+    # Webhook subscriptions
+    # ------------------------------------------------------------------
+
+    async def subscribe_webhook(
+        self,
+        url: str,
+        update_types: List[str],
+        secret: Optional[str] = None,
+    ) -> Dict:
+        """
+        POST /subscriptions — регистрация вебхука.
+
+        url          — HTTPS endpoint (порт 443, валидный сертификат)
+        update_types — типы событий: message_created, message_callback, ...
+        secret       — строка для проверки подлинности запросов от MAX
+        """
+        body: Dict[str, Any] = {"url": url, "update_types": update_types}
+        if secret:
+            body["secret"] = secret
+        return await self._request("POST", "/subscriptions", json_body=body)
+
+    async def unsubscribe_webhook(self) -> Dict:
+        """DELETE /subscriptions — отписка от вебхука."""
+        return await self._request("DELETE", "/subscriptions")
+
+    async def get_subscriptions(self) -> Dict:
+        """GET /subscriptions — список текущих подписок."""
+        return await self._request("GET", "/subscriptions")
+
     # ------------------------------------------------------------------
     # File uploads (двухшаговая схема)
     # ------------------------------------------------------------------
@@ -859,3 +890,48 @@ class MaxDispatcher:
             except Exception as e:
                 log.exception(f"[MAX] Неожиданная ошибка polling: {e}")
                 await asyncio.sleep(5)
+    async def start_webhook(
+        self,
+        host: str,
+        port: int,
+        path: str = "/webhook",
+        secret: Optional[str] = None,
+    ):
+        """
+        Запускает aiohttp-сервер для приёма вебхуков от MAX API.
+
+        host   — адрес (127.0.0.1 — только через nginx)
+        port   — порт (nginx проксирует сюда)
+        path   — URL-путь эндпоинта
+        secret — значение X-Max-Bot-Api-Secret для проверки подлинности
+        """
+        from aiohttp import web
+
+        async def handle(request: web.Request) -> web.Response:
+            if secret:
+                header = request.headers.get("X-Max-Bot-Api-Secret", "")
+                if header != secret:
+                    log.warning(
+                        f"[MAX] Webhook rejected: bad secret from {request.remote}"
+                    )
+                    return web.Response(status=403)
+            try:
+                data = await request.json()
+            except Exception:
+                return web.Response(status=400)
+
+            asyncio.create_task(self._dispatch(data))
+            return web.Response(status=200)
+
+        app = web.Application()
+        app.router.add_post(path, handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host, port)
+        await site.start()
+        log.info(f"[MAX] Webhook server listening on {host}:{port}{path}")
+
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await runner.cleanup()
