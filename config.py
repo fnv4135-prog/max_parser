@@ -40,3 +40,10 @@ DATABASE_PATH = "data/news.db"
 MEDIA_PATH = "media/telegram"   # Скачанные фото из Telegram-каналов
 MEDIA_PATH_VK = "media/vk"      # Скачанные фото из VK
 MEDIA_PATH_TG = "media/telegram_video"  # Скачанные видео из Telegram
+
+# ==================== WEBHOOK ====================
+
+WEBHOOK_URL = os.getenv("WEBHOOK_URL")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+WEBHOOK_HOST = "127.0.0.1"
+WEBHOOK_PORT = 8443

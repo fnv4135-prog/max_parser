@@ -14,8 +14,8 @@
     3. Создаём MaxBot (старая обёртка для хэндлеров), сохраняем синглтон
     4. Регистрируем все хэндлеры
     5. Запускаем APScheduler (в нём используется новый upload через umaxbot)
-    6. Запускаем long polling (блокирует до остановки)
-    7. При остановке — корректно закрываем сессию
+    6. Запускаем webhook-сервер (если WEBHOOK_URL задан) или polling
+    7. При остановке — отписываемся от вебхука, закрываем сессию
 """
 import asyncio
 import logging
@@ -68,6 +68,7 @@ log = logging.getLogger(__name__)
 from max_api import MaxBot, MaxDispatcher
 from bot_instance import set_bot
 from config import MAX_TOKEN, ADMIN_ID
+from config import WEBHOOK_URL, WEBHOOK_SECRET, WEBHOOK_HOST, WEBHOOK_PORT
 from scheduler.jobs import setup_scheduler
 
 # Хэндлеры — импортируем после логирования и конфига
@@ -170,16 +171,53 @@ async def main() -> None:
 
     dp = _build_dispatcher(bot)
 
+    _update_types = ["message_created", "message_callback", "bot_started"]
+
+    use_webhook = False
+
+    if WEBHOOK_URL:
+        try:
+            await bot.subscribe_webhook(
+                url=WEBHOOK_URL,
+                update_types=_update_types,
+                secret=WEBHOOK_SECRET,
+            )
+            log.info(f"Webhook зарегистрирован: {WEBHOOK_URL}")
+            use_webhook = True
+        except Exception as e:
+            log.error(
+                f"Не удалось зарегистрировать webhook: {e}. "
+                f"Переключаемся на polling."
+            )
+            try:
+                await bot.send_message_to_user(
+                    ADMIN_ID,
+                    f"⚠️ Webhook не удался: {e}\nРаботаю на polling.",
+                )
+            except Exception:
+                pass
+    else:
+        log.info("WEBHOOK_URL не задан, используем polling")
+
     try:
-        await dp.start_polling(
-            timeout=30,
-            allowed_types=[
-                "message_created",
-                "message_callback",
-                "bot_started",
-            ],
-        )
+        if use_webhook:
+            await dp.start_webhook(
+                host=WEBHOOK_HOST,
+                port=WEBHOOK_PORT,
+                secret=WEBHOOK_SECRET,
+            )
+        else:
+            await dp.start_polling(
+                timeout=30,
+                allowed_types=_update_types,
+            )
     finally:
+        if use_webhook:
+            try:
+                await bot.unsubscribe_webhook()
+                log.info("Webhook отписан")
+            except Exception:
+                pass
         log.info("=== MAX News Parser останавливается ===")
         await bot.close()
 
