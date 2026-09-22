@@ -139,11 +139,6 @@ def register(dp: MaxDispatcher) -> None:
     # ------------------------------------------------------------------
     @dp.on_message("/ad")
     async def cmd_ad(update: dict, bot) -> None:
-        @dp.on_message("/ad")
-        async def cmd_ad(update: dict, bot) -> None:
-            text = bot.extract_text(update).strip()
-            if text != "/ad":
-                return
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id):
             return
