@@ -110,6 +110,11 @@ async def parse_vk_and_save():
                         break
                     skipped += 1
                     continue
+                if err_code == "network":
+                    log.warning(f"VK [network] {src['value']} — сетевая ошибка, пропускаем")
+                    cb.record_error("vk", err_code)
+                    skipped += 1
+                    continue
                 if err_code is None:
                     cb.record_success("vk")
                 loop = asyncio.get_event_loop()
@@ -734,7 +739,7 @@ async def check_urgent_notify() -> None:
 def setup_scheduler() -> None:
     from datetime import datetime, timedelta
     _start = datetime.now() + timedelta(minutes=30)
-    scheduler.add_job(parse_vk_and_save,       'interval', seconds=PARSE_INTERVAL, id='parse_vk',  max_instances=1, misfire_grace_time=300, start_date=_start)
+    scheduler.add_job(parse_vk_and_save,       'cron', minute=30, id='parse_vk',  max_instances=1, misfire_grace_time=300)
     scheduler.add_job(parse_telegram_and_save, 'cron', minute=30, id='parse_tg', max_instances=1, misfire_grace_time=300)
     # 14.08: временно отключено по решению заказчика - парсинг RSS не запускаем
     # scheduler.add_job(parse_rss_and_save,      'interval', seconds=PARSE_INTERVAL, id='parse_rss', max_instances=1, misfire_grace_time=300, start_date=_start)
