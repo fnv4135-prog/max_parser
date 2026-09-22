@@ -368,8 +368,8 @@ class TelegramParser:
             try:
                 return await self._collect_posts(peer, cached.title or username, username, limit), False
             except Exception as e:
-                logger.error(f"Ошибка парсинга {channel} (из кеша идентичности): {e}")
-                return [], False
+                logger.warning(f"Кеш устарел для {channel}, холодный резолв: {e}")
+                tg_identity.delete_cached_peer(username)
 
         try:
             entity = await self._get_entity(username)
