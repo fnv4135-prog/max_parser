@@ -415,14 +415,15 @@ class MaxBot:
                 return None
 
             form = aiohttp.FormData()
+            with open(file_path, "rb") as f:
+                file_data = f.read()
             form.add_field(
                 "data",
-                open(file_path, "rb"),
+                file_data,
                 filename=os.path.basename(file_path),
                 content_type="video/mp4",
             )
             retval = await self._request("POST", "", data=form, upload_url=upload_url)
-            log.info(f"[MAX] upload_video retval={retval}, token={token[:30]}...")
             # sleep(10) убран 27.07.2026 -- проверено скриптом на видео 0-50MB (весь
             # диапазон, что допускает парсер), token готов к использованию сразу
             # после аплоада, задержка ни разу не влияла на успех send_message
