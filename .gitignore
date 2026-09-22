@@ -19,3 +19,4 @@ media/
 *.bak
 *.bak_*
 test_vk_token.py
+__pycache__/
