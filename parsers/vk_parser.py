@@ -38,7 +38,7 @@ class VKPost:
 class VKParser:
     """Парсер групп ВКонтакте через API с локальным сохранением фото и видео"""
 
-    API_URL = "https://api.vk.com/method"
+    API_URL = "https://api.vk.ru/method"
     API_VERSION = "5.131"
 
     def __init__(self, token: str, media_path: str = "media/vk"):
@@ -87,9 +87,9 @@ class VKParser:
                 if attempt < retries - 1:
                     await asyncio.sleep(1)
                     continue
-                return None, None
+                return None, "network"
 
-        return None, None
+        return None, "network"
 
     def _extract_group_id(self, group_url: str) -> str:
         group_url = group_url.replace("https://vk.com/", "")
@@ -120,24 +120,24 @@ class VKParser:
 
             response, _err = await self._api_call("video.get", params)
             if not response:
-                return None, err_code
+                return None
 
             items = response.get("items", [])
             if not items:
-                return None, err_code
+                return None
 
             video = items[0]
             duration = video.get("duration", 0)
             if duration > max_duration:
                 logger.info(f"VK видео слишком длинное: {duration}с > {max_duration}с")
-                return None, err_code
+                return None
 
             files = video.get("files", {})
             video_url = (files.get("mp4_480") or files.get("mp4_360") or
                          files.get("mp4_240") or files.get("mp4_144"))
             if not video_url:
                 logger.info(f"VK видео: нет прямых ссылок для {post_id}")
-                return None, err_code
+                return None
 
             file_hash = hashlib.md5(f"{post_id}_vkvideo".encode()).hexdigest()[:12]
             existing = next((
@@ -153,7 +153,7 @@ class VKParser:
             async with self.session.get(video_url, timeout=120) as resp:
                 if resp.status != 200:
                     logger.warning(f"VK видео HTTP {resp.status}")
-                    return None, err_code
+                    return None
                 size = 0
                 with open(file_path, 'wb') as f:
                     async for chunk in resp.content.iter_chunked(1024 * 1024):
@@ -161,16 +161,16 @@ class VKParser:
                         if size > max_size_mb * 1024 * 1024:
                             logger.warning(f"VK видео слишком большое: >{max_size_mb}MB")
                             os.remove(file_path)
-                            return None, err_code
+                            return None
                         f.write(chunk)
 
             logger.info(f"VK: видео скачано {os.path.basename(file_path)}")
             return os.path.abspath(file_path)
         except Exception as e:
             logger.warning(f"Не удалось скачать VK видео: {e}")
-            return None, err_code
+            return None
 
-    async def get_wall_posts(self, group_id: str, count: int = 20) -> List[VKPost]:
+    async def get_wall_posts(self, group_id: str, count: int = 20) -> tuple:
         screen_name = self._extract_group_id(group_id)
 
         group_info, info_err = await self.get_group_info(screen_name)
@@ -197,7 +197,7 @@ class VKParser:
                 await asyncio.sleep(2.0)
             else:
                 logger.error(f"VK: не удалось получить посты для {group_id} после {max_retries} попыток")
-                return [], None
+                return [], err_code
 
         if not result or "items" not in result:
             return [], None
@@ -222,7 +222,7 @@ class VKParser:
             # Пропускаем репосты без текста
             attachments = item.get("attachments", [])
             if not text and "copy_history" in item:
-                return None, err_code
+                return None
 
             # Фото — до 9 штук (оставляем место для одного видео)
             media_urls = []
@@ -261,10 +261,10 @@ class VKParser:
 
             from utils.text_cleaner import clean_text, is_ad_post
             if is_ad_post(text):
-                return None, err_code
+                return None
             text = clean_text(text)
             if not text and not media_urls:
-                return None, err_code
+                return None
 
             return VKPost(
                     post_id=post_id,
@@ -279,7 +279,7 @@ class VKParser:
                 )
         except Exception as e:
             logger.error(f"Ошибка конвертации VK поста: {e}")
-            return None, None
+            return None
 
     async def parse_multiple_groups(self, groups: List[str], posts_per_group: int = 10) -> List[VKPost]:
         all_posts = []
