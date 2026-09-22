@@ -1,0 +1,1019 @@
+# handlers/autopilot.py
+import logging
+from datetime import datetime, timedelta
+
+from max_api import MaxDispatcher, btn_callback, inline_keyboard
+from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, show_main
+from database import Database
+from state import (
+    AutopilotStates, set_state, clear_state, in_state, get_state,
+    user_autopilot_folder, user_editing_scheduled_id,
+)
+
+log = logging.getLogger(__name__)
+db = Database()
+
+
+# ---------------------------------------------------------------------------
+# Клавиатуры
+# ---------------------------------------------------------------------------
+
+def _cities_kb(folders: list) -> list:
+    items = []
+    for f in folders:
+        s = db.get_autopilot_settings(f['id'])
+        icon = "+" if s and s['is_enabled'] else "-"
+        items.append(btn_callback(f"[{icon}] {f['name']}", f"ap_city|{f['id']}"))
+    return build_list_kb(items, [btn_callback("Закрыть", "ap_close")])
+
+
+def _city_text(folder_id: int, fname: str) -> str:
+    s = db.get_autopilot_settings(folder_id)
+    if not s:
+        return f"Автопилот — {fname}\n\nНе настроен."
+    status     = "Включён" if s['is_enabled'] else "Выключен"
+    slots_str  = ", ".join(s['slots']) if s.get('slots') else "не заданы"
+    ppd        = s.get('posts_per_day', 5)
+    plan_time  = s.get('plan_time', '08:00')
+    report_time = s.get('report_time', '09:00')
+    return (
+        f"<b>Автопилот — {fname}</b>\n\n"
+        f"Статус: {status}\n"
+        f"Постов в день: {ppd}\n"
+        f"Слоты: {slots_str}\n"
+        f"Формирование плана: {plan_time} МСК\n"
+        f"Утренняя сводка: {report_time} МСК"
+    )
+
+
+def _city_kb(folder_id: int) -> list:
+    s = db.get_autopilot_settings(folder_id)
+    enabled = s and s['is_enabled']
+    toggle_label = "Выключить" if enabled else "Включить"
+    toggle_cb    = f"ap_disable|{folder_id}" if enabled else f"ap_enable|{folder_id}"
+    ppd          = s['posts_per_day'] if s else 5
+    plan_time    = s.get('plan_time', '08:00') if s else '08:00'
+    report_time  = s.get('report_time', '09:00') if s else '09:00'
+
+    return [
+        [btn_callback(toggle_label,                          toggle_cb)],
+        [btn_callback("Настроить слоты",                    f"ap_set_slots|{folder_id}")],
+        [btn_callback(f"Постов в день: {ppd}",              f"ap_set_ppd|{folder_id}")],
+        [btn_callback(f"Время плана: {plan_time}",          f"ap_set_plan_time|{folder_id}")],
+        [btn_callback(f"Время сводки: {report_time}",       f"ap_set_report_time|{folder_id}")],
+        [btn_callback("Посты на сегодня",                   f"ap_plan|{folder_id}")],
+        [btn_callback("Пересформировать план",               f"ap_rebuild|{folder_id}")],
+        [btn_callback("Назад",                              "ap_back_to_cities")],
+    ]
+
+
+def _slots_kb(folder_id: int, selected: list) -> list:
+    rows = []
+    row = []
+    for h in range(24):
+        time_str = f"{h:02d}:00"
+        label = f"[{time_str}]" if time_str in selected else time_str
+        row.append(btn_callback(label, f"ap_slot_toggle|{folder_id}|{time_str}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        btn_callback("Сохранить", f"ap_slots_save|{folder_id}"),
+        btn_callback("Назад",     f"ap_city|{folder_id}"),
+    ])
+    return rows
+
+
+def _ppd_kb(folder_id: int) -> list:
+    rows = []
+    row = []
+    for n in range(1, 13):
+        row.append(btn_callback(str(n), f"ap_ppd_set|{folder_id}|{n}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn_callback("Назад", f"ap_city|{folder_id}")])
+    return rows
+
+
+def _time_kb(folder_id: int, cb_prefix: str) -> list:
+    rows = []
+    row = []
+    for h in range(24):
+        time_str = f"{h:02d}:00"
+        row.append(btn_callback(time_str, f"{cb_prefix}|{folder_id}|{time_str}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn_callback("Назад", f"ap_city|{folder_id}")])
+    return rows
+
+
+def _cb_prefix(payload: str) -> str:
+    """Определяет источник колбэка: главное меню (today_) или автопилот (ap_)."""
+    return "today" if payload.startswith("today_") else "ap"
+
+
+def _back_target(cb_prefix: str, folder_id: int) -> str:
+    """Колбэк для возврата на уровень выше — зависит от точки входа."""
+    if cb_prefix == "today":
+        return "menu_today"
+    return f"ap_city|{folder_id}"
+
+
+def _back_row(cb_prefix: str, folder_id: int) -> list:
+    return [
+        btn_callback("К городам", _back_target(cb_prefix, folder_id)),
+        btn_callback("Закрыть",   "ap_close"),
+    ]
+
+
+def _empty_kb(folder_id: int, cb_prefix: str = "ap") -> list:
+    """Клавиатура для экрана 'нет постов на эту дату'."""
+    if cb_prefix == "ap":
+        return _city_kb(folder_id)
+    return [_back_row(cb_prefix, folder_id)]
+
+
+def _review_kb(folder_id: int, index: int, total: int, scheduled_id: int, date_str: str, cb_prefix: str = "ap") -> list:
+    rows = []
+    nav = []
+    if index > 0:
+        nav.append(btn_callback("Пред.", f"{cb_prefix}_review|{folder_id}|{date_str}|{index - 1}"))
+    if index + 1 < total:
+        nav.append(btn_callback(f"След. ({index + 2}/{total})", f"{cb_prefix}_review|{folder_id}|{date_str}|{index + 1}"))
+    else:
+        nav.append(btn_callback("К первому", f"{cb_prefix}_review|{folder_id}|{date_str}|0"))
+    if nav:
+        rows.append(nav)
+    rows.append([
+        btn_callback("Редактировать",    f"{cb_prefix}_edit|{scheduled_id}|{folder_id}|{index}|{date_str}"),
+        btn_callback("Заменить",         f"{cb_prefix}_replace|{folder_id}|{scheduled_id}|{index}|{date_str}"),
+    ])
+    rows.append(_back_row(cb_prefix, folder_id))
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Вспомогательная функция показа поста плана
+# ---------------------------------------------------------------------------
+
+async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_str: str, cb_prefix: str = "ap") -> None:
+    """Отправляет новое сообщение с постом плана (используется после редактирования)."""
+    folder  = db.get_folder_by_id(folder_id)
+    fname   = folder['name'] if folder else f"Город #{folder_id}"
+    scheduled = db.get_scheduled_by_folder(folder_id, target_date=date_str)
+    if not scheduled:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"{fname} — нет запланированных постов на эту дату.",
+            attachments=[inline_keyboard(_empty_kb(folder_id, cb_prefix))],
+        )
+        return
+    total = len(scheduled)
+    index = max(0, min(index, total - 1))
+    sch   = scheduled[index]
+
+    from datetime import datetime, timedelta
+    sched_time = sch['scheduled_at']
+    if isinstance(sched_time, str):
+        sched_time = datetime.strptime(sched_time[:16], "%Y-%m-%d %H:%M")
+    sched_msk = sched_time + timedelta(hours=3)
+    time_str  = sched_msk.strftime("%H:%M")
+
+    text_preview = (sch.get('text') or '')[:800]
+    nav_text = (
+        f"<b>{fname}</b> — пост {index + 1}/{total}\n"
+        f"Слот: {time_str}\n\n"
+        f"{text_preview}"
+        f"{'...' if len(sch.get('text') or '') > 800 else ''}"
+    )
+
+    post       = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
+    media_urls = []
+    if post:
+        from utils.post_sender import get_media_urls
+        media_urls = get_media_urls(post) or []
+
+    attachments = []
+    if media_urls:
+        try:
+            from utils.post_sender import _upload_all
+            uploaded = await _upload_all(bot, media_urls)
+            attachments.extend(uploaded)
+        except Exception as e:
+            log.warning(f"[REVIEW] Не удалось загрузить медиа: {e}")
+    attachments.append(inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix)))
+
+    resp = await bot.send_message(
+        chat_id=chat_id,
+        text=nav_text,
+        attachments=attachments,
+        format="html",
+    )
+    from state import user_main_msg_id
+    from handlers._kb import extract_mid
+    new_mid = extract_mid(resp)
+    if new_mid:
+        user_main_msg_id[chat_id] = new_mid
+
+
+async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: str, cb_prefix: str = "ap") -> None:
+    folder  = db.get_folder_by_id(folder_id)
+    fname   = folder['name'] if folder else f"Город #{folder_id}"
+
+    from datetime import datetime, timedelta
+    scheduled = db.get_scheduled_by_folder(folder_id, target_date=date_str)
+    if not scheduled:
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    f"{fname} — нет запланированных постов на эту дату.",
+                    attachments=[inline_keyboard(_empty_kb(folder_id, cb_prefix))],
+                    format="html",
+                )
+            except Exception: pass
+        return
+
+    total = len(scheduled)
+    index = max(0, min(index, total - 1))
+    sch   = scheduled[index]
+
+    sched_time = sch['scheduled_at']
+    if isinstance(sched_time, str):
+        sched_time = datetime.strptime(sched_time[:16], "%Y-%m-%d %H:%M")
+    sched_msk = sched_time + timedelta(hours=3)
+    time_str  = sched_msk.strftime("%H:%M")
+
+    text_preview = (sch.get('text') or '')[:800]
+    nav_text = (
+        f"<b>{fname}</b> — пост {index + 1}/{total}\n"
+        f"Слот: {time_str}\n\n"
+        f"{text_preview}"
+        f"{'...' if len(sch.get('text') or '') > 800 else ''}"
+    )
+
+    post       = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
+    media_urls = []
+    if post:
+        from utils.post_sender import get_media_urls
+        media_urls = get_media_urls(post) or []
+
+    attachments = []
+    if media_urls:
+        try:
+            from utils.post_sender import _upload_all
+            uploaded = await _upload_all(bot, media_urls)
+            attachments.extend(uploaded)
+        except Exception as e:
+            log.warning(f"[REVIEW] Не удалось загрузить медиа: {e}")
+    attachments.append(inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix)))
+
+    if msg_mid:
+        try:
+            await bot.edit_message(
+                msg_mid,
+                nav_text,
+                attachments=attachments,
+                format="html",
+            )
+        except Exception:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    nav_text,
+                    attachments=[inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix))],
+                    format="html",
+                )
+            except Exception: pass
+
+
+# ---------------------------------------------------------------------------
+# Регистрация
+# ---------------------------------------------------------------------------
+
+def _today_cities_kb():
+    """Список городов с активным автопилотом для 'План на сегодня' (главное меню).
+    Кнопки ведут в today_plan, не в ap_plan. Возвращает None, если городов нет."""
+    all_settings = db.get_all_autopilot_settings()
+    if not all_settings:
+        return None
+    items = []
+    for s in all_settings:
+        folder = db.get_folder_by_id(s['folder_id'])
+        if not folder: continue
+        count = len(db.get_scheduled_by_folder(s['folder_id']))
+        items.append(btn_callback(
+            f"{folder['name']} ({count} постов)",
+            f"today_plan|{s['folder_id']}"
+        ))
+    return build_list_kb(items, [btn_callback("Закрыть", "ap_close")])
+
+
+async def cmd_today_cb(update: dict, bot) -> None:
+    """Вызывается из главного меню — редактирует текущее сообщение."""
+    user_id = bot.extract_user_id(update)
+    if not user_id or not is_admin(user_id): return
+    cb_id   = bot.extract_callback_id(update)
+    msg_mid = bot.extract_message_id(update)
+    kb = _today_cities_kb()
+    if kb is None:
+        await bot.answer_callback(cb_id, "Нет городов с включённым автопилотом", notification=True)
+        return
+    if msg_mid:
+        try:
+            await bot.edit_message(
+                msg_mid,
+                "Выберите город для просмотра плана:",
+                attachments=[inline_keyboard(kb)],
+            )
+        except Exception: pass
+    if cb_id:
+        await bot.answer_callback(cb_id)
+
+
+def _no_replacement_kb(folder_id: int, scheduled_id: int, index: int, date_str: str, cb_prefix: str) -> list:
+    """Экран 'нет кандидата на замену' - вместо тупикового уведомления
+    даём явный, но защищённый двумя шагами выход из ситуации."""
+    return [
+        [btn_callback("Да, удалить без замены", f"confirm_del_slot|{scheduled_id}|{folder_id}|{index}|{date_str}")],
+        [btn_callback("Отмена", f"{cb_prefix}_review|{folder_id}|{date_str}|{index}")],
+    ]
+
+
+def register(dp: MaxDispatcher) -> None:
+
+    @dp.on_message("/autopilot")
+    async def cmd_autopilot(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        chat_id = bot.extract_chat_id(update) or user_id
+        clear_state(user_id)
+        cmd_mid = bot.extract_message_id(update)
+        if cmd_mid:
+            try: await bot.delete_message(cmd_mid)
+            except Exception: pass
+        folders = db.get_folders()
+        if not folders:
+            await bot.send_message(chat_id=chat_id, text="Нет городов.")
+            return
+        await bot.send_message(
+            chat_id=chat_id,
+            text="<b>Автопилот</b>\n\nВыберите город:",
+            attachments=[inline_keyboard(_cities_kb(folders))],
+            format="html",
+        )
+
+    @dp.on_callback("ap_city|")
+    async def cb_ap_city(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        user_autopilot_folder[user_id] = folder_id
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))],
+                    format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_enable|")
+    async def cb_ap_enable(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        s = db.get_autopilot_settings(folder_id)
+        if not s or not s.get('slots'):
+            await bot.answer_callback(cb_id, "Сначала задайте слоты", notification=True)
+            return
+        db.save_autopilot_settings(folder_id, is_enabled=1)
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid, _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id, "Автопилот включён")
+
+    @dp.on_callback("ap_disable|")
+    async def cb_ap_disable(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        db.save_autopilot_settings(folder_id, is_enabled=0)
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid, _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id, "Автопилот выключен")
+
+    @dp.on_callback("ap_set_slots|")
+    async def cb_ap_set_slots(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        user_autopilot_folder[user_id] = folder_id
+        s = db.get_autopilot_settings(folder_id)
+        selected = s['slots'] if s and s.get('slots') else []
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    "Слоты публикации (МСК). Активные в скобках:",
+                    attachments=[inline_keyboard(_slots_kb(folder_id, selected))],
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_slot_toggle|")
+    async def cb_ap_slot_toggle(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        parts   = payload.split("|")
+        folder_id = int(parts[1])
+        time_str  = parts[2]
+        msg_mid   = bot.extract_message_id(update)
+        s = db.get_autopilot_settings(folder_id)
+        selected = list(s['slots']) if s and s.get('slots') else []
+        if time_str in selected:
+            selected.remove(time_str)
+        else:
+            selected.append(time_str)
+            selected.sort()
+        db.save_autopilot_settings(folder_id, slots=selected)
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    "Слоты публикации (МСК). Активные в скобках:",
+                    attachments=[inline_keyboard(_slots_kb(folder_id, selected))],
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_slots_save|")
+    async def cb_ap_slots_save(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid, _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id, "Слоты сохранены")
+
+    @dp.on_callback("ap_set_ppd|")
+    async def cb_ap_set_ppd(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    "Сколько постов публиковать в день?",
+                    attachments=[inline_keyboard(_ppd_kb(folder_id))],
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_ppd_set|")
+    async def cb_ap_ppd_set(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        parts   = payload.split("|")
+        folder_id = int(parts[1])
+        ppd       = int(parts[2])
+        msg_mid   = bot.extract_message_id(update)
+        db.save_autopilot_settings(folder_id, posts_per_day=ppd)
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid, _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id, "Сохранено")
+
+    @dp.on_callback("ap_set_plan_time|")
+    async def cb_ap_set_plan_time(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    "Во сколько формировать план на день? (МСК)",
+                    attachments=[inline_keyboard(_time_kb(folder_id, "ap_plantime_set"))],
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_plantime_set|")
+    async def cb_ap_plantime_set(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        parts   = payload.split("|")
+        folder_id = int(parts[1])
+        time_str  = parts[2]
+        msg_mid   = bot.extract_message_id(update)
+        db.save_autopilot_settings(folder_id, plan_time=time_str)
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid, _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id, "Сохранено")
+
+    @dp.on_callback("ap_set_report_time|")
+    async def cb_ap_set_report_time(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        msg_mid   = bot.extract_message_id(update)
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    "Во сколько присылать утреннюю сводку? (МСК)",
+                    attachments=[inline_keyboard(_time_kb(folder_id, "ap_reporttime_set"))],
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_reporttime_set|")
+    async def cb_ap_reporttime_set(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        parts   = payload.split("|")
+        folder_id = int(parts[1])
+        time_str  = parts[2]
+        msg_mid   = bot.extract_message_id(update)
+        db.save_autopilot_settings(folder_id, report_time=time_str)
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid, _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id, "Сохранено")
+
+    @dp.on_callback("ap_rebuild|")
+    async def cb_ap_rebuild(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        await bot.answer_callback(cb_id, "Пересформирую план...", notification=True)
+        import sqlite3 as _sq
+        conn = _sq.connect(db.db_path)
+        conn.execute(
+            "DELETE FROM scheduled_posts WHERE folder_id=? AND status='pending'",
+            (folder_id,)
+        )
+        conn.commit()
+        conn.close()
+        from scheduler.autopilot_jobs import build_autopilot_plan
+        result = await build_autopilot_plan(folder_id)
+        msg_mid = bot.extract_message_id(update)
+        folder  = db.get_folder_by_id(folder_id)
+        fname   = folder['name'] if folder else f"Город #{folder_id}"
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid, _city_text(folder_id, fname),
+                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
+                )
+            except Exception: pass
+        note = f"План пересформирован: {len(result)} постов" if result else "Не удалось сформировать план"
+        await bot.answer_callback(cb_id, note, notification=True)
+
+    @dp.on_callback("ap_run_now|")
+    async def cb_ap_run_now(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id     = bot.extract_callback_id(update)
+        payload   = bot.extract_callback_data(update) or ""
+        folder_id = int(payload.split("|")[1])
+        await bot.answer_callback(cb_id, "Строю план...", notification=True)
+        from scheduler.autopilot_jobs import build_autopilot_plan
+        result = await build_autopilot_plan(folder_id)
+        chat_id = bot.extract_chat_id(update) or user_id
+        text = f"Запланировано {len(result)} постов" if result else "Не удалось построить план"
+        await bot.send_message(chat_id=chat_id, text=text)
+
+    @dp.on_callback("ap_plan|")
+    @dp.on_callback("today_plan|")
+    async def cb_plan(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        cb_prefix = _cb_prefix(payload)
+        folder_id = int(payload.split("|")[1])
+        msg_mid = bot.extract_message_id(update)
+
+        from datetime import datetime, timedelta
+        folder = db.get_folder_by_id(folder_id)
+        fname  = folder['name'] if folder else f"Город #{folder_id}"
+        now_msk = datetime.utcnow() + timedelta(hours=3)
+        today_str      = now_msk.strftime("%Y-%m-%d")
+        today_label    = now_msk.strftime("%d.%m")
+        tomorrow_dt    = now_msk + timedelta(days=1)
+        tomorrow_str   = tomorrow_dt.strftime("%Y-%m-%d")
+        tomorrow_label = tomorrow_dt.strftime("%d.%m")
+        today_count    = len(db.get_scheduled_by_folder(folder_id, target_date=today_str))
+        tomorrow_count = len(db.get_scheduled_by_folder(folder_id, target_date=tomorrow_str))
+
+        kb = [
+            [btn_callback(f"Сегодня {today_label} ({today_count})", f"{cb_prefix}_review|{folder_id}|{today_str}|0")],
+            [btn_callback(f"Завтра {tomorrow_label} ({tomorrow_count})", f"{cb_prefix}_review|{folder_id}|{tomorrow_str}|0")],
+            [btn_callback("Назад", _back_target(cb_prefix, folder_id))],
+        ]
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    f"<b>{fname}</b> — выберите день:",
+                    attachments=[inline_keyboard(kb)],
+                    format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_review|")
+    @dp.on_callback("today_review|")
+    async def cb_review(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        cb_prefix = _cb_prefix(payload)
+        parts   = payload.split("|")
+        folder_id = int(parts[1])
+        date_str  = parts[2]
+        index     = int(parts[3]) if len(parts) > 3 else 0
+        msg_mid = bot.extract_message_id(update)
+        await bot.answer_callback(cb_id)
+        await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
+
+    @dp.on_callback("ap_replace|")
+    @dp.on_callback("today_replace|")
+    async def cb_replace(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        cb_prefix = _cb_prefix(payload)
+        parts   = payload.split("|")
+        folder_id    = int(parts[1])
+        scheduled_id = int(parts[2])
+        index        = int(parts[3]) if len(parts) > 3 else 0
+        from datetime import datetime, timedelta
+        date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        candidates   = db.get_posts_for_replacement(folder_id, limit=100)
+        from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
+        replacement  = None
+        if folder_id in ENABLED_FOLDER_IDS:
+            folder = db.get_folder_by_id(folder_id)
+            folder_name = folder['name'] if folder else ''
+            # get_posts_for_replacement уже отдаёт проверенных (ai_model заполнен) первыми -
+            # в обычном случае первый же кандидат в цикле такой, обращения к ollama не будет
+            for c in candidates:
+                if not c.get('text'):
+                    continue
+                if c.get('ai_model'):
+                    replacement = c
+                    break
+                result = await classify_post(c['text'], folder_id=folder_id, city=folder_name, source="замена", post_id=c['id'])
+                if result.get('model'):
+                    db.set_ai_model(c['id'], result['model'])
+                if result['passed']:
+                    replacement = c
+                    break
+                db.set_ai_reject_reason(c['id'], result['reason'])
+        else:
+            replacement = next((c for c in candidates if c.get('text')), None)
+        if not replacement:
+            msg_mid = bot.extract_message_id(update)
+            if msg_mid:
+                try:
+                    await bot.edit_message(
+                        msg_mid,
+                        "Нет подходящих постов для замены.\n\nУдалить слот без замены?",
+                        attachments=[inline_keyboard(_no_replacement_kb(folder_id, scheduled_id, index, date_str, cb_prefix))],
+                    )
+                except Exception:
+                    pass
+            await bot.answer_callback(cb_id)
+            return
+        # 16.08: старый пост на этом слоте удаляем сразу, не оставляем висеть в
+        # posts - иначе мог случайно снова всплыть в выборке (ORDER BY RANDOM())
+        old_scheduled = db.get_scheduled_by_id(scheduled_id)
+        old_post_id = old_scheduled.get('post_id') if old_scheduled else None
+        db.update_scheduled_post(
+            scheduled_id,
+            post_id=replacement['id'],
+            text=replacement.get('text'),
+            image_url=replacement.get('image_url'),
+            media_list=replacement.get('media_urls'),
+        )
+        if old_post_id and old_post_id != replacement['id']:
+            try:
+                db.delete_post(old_post_id)
+            except Exception as e:
+                log.warning(f"cb_replace: не удалось удалить старый пост {old_post_id}: {e}")
+        msg_mid = bot.extract_message_id(update)
+        await bot.answer_callback(cb_id, "Пост заменён")
+        await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
+
+    @dp.on_callback("confirm_del_slot|")
+    async def cb_confirm_del_slot(update: dict, bot) -> None:
+        """Единственный оставшийся путь к удалению слота без замены -
+        доступен только из ветки cb_replace 'нет кандидата', после явного
+        подтверждения. 01.09: удаляет и сам пост через delete_post (тот же
+        отпечаток на будущее, что и при обычной 'Заменить'), не только
+        освобождает слот - раньше mark_scheduled_done ничего не удалял из
+        posts, и текст мог тихо прийти повторно от другого источника."""
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        parts   = payload.split("|")
+        scheduled_id = int(parts[1])
+        folder_id    = int(parts[2])
+        index        = int(parts[3]) if len(parts) > 3 else 0
+        from datetime import datetime, timedelta
+        date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        old_scheduled = db.get_scheduled_by_id(scheduled_id)
+        old_post_id = old_scheduled.get('post_id') if old_scheduled else None
+        if old_post_id:
+            try:
+                db.delete_post(old_post_id)
+            except Exception as e:
+                log.warning(f"cb_confirm_del_slot: не удалось удалить старый пост {old_post_id}: {e}")
+        db.mark_scheduled_done(scheduled_id)
+        msg_mid = bot.extract_message_id(update)
+        await bot.answer_callback(cb_id, "Удалён")
+        await _show_review(bot, folder_id, max(0, index - 1), msg_mid, date_str, "ap")
+
+    @dp.on_callback("ap_edit|")
+    @dp.on_callback("today_edit|")
+    async def cb_edit(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        cb_prefix = _cb_prefix(payload)
+        parts   = payload.split("|")
+        scheduled_id = int(parts[1])
+        folder_id    = int(parts[2]) if len(parts) > 2 else None
+        index        = int(parts[3]) if len(parts) > 3 else 0
+        from datetime import datetime, timedelta
+        date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        msg_mid      = bot.extract_message_id(update)
+        chat_id      = bot.extract_chat_id(update) or user_id
+
+        current = db.get_scheduled_by_id(scheduled_id)
+        if not current:
+            await bot.answer_callback(cb_id, "Пост не найден", notification=True)
+            return
+
+        set_state(user_id, AutopilotStates.waiting_edit_text)
+
+        prompt_text = f"{(current.get('text') or '')[:3500]}"
+        prompt_kb = [[
+            btn_callback("Отмена", f"{cb_prefix}_edit_cancel|{scheduled_id}|{folder_id}|{index}|{date_str}")
+        ]]
+
+        edited = False
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    prompt_text,
+                    attachments=[inline_keyboard(prompt_kb)],
+                )
+                edited = True
+            except Exception as e:
+                log.warning(f"cb_edit: edit_message не удался (mid={msg_mid}): {e}")
+
+        final_prompt_mid = msg_mid if edited else None
+        if not edited:
+            try:
+                resp = await bot.send_message(
+                    chat_id=chat_id,
+                    text=prompt_text,
+                    attachments=[inline_keyboard(prompt_kb)],
+                )
+                final_prompt_mid = extract_mid(resp)
+            except Exception as e:
+                log.error(f"cb_edit: send_message fallback не удался: {e}")
+
+        user_editing_scheduled_id[user_id] = {
+            'scheduled_id': scheduled_id,
+            'folder_id': folder_id,
+            'index': index,
+            'date': date_str,
+            'prompt_mid': final_prompt_mid,
+            'cb_prefix': cb_prefix,
+        }
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_edit_cancel|")
+    @dp.on_callback("today_edit_cancel|")
+    async def cb_edit_cancel(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        payload = bot.extract_callback_data(update) or ""
+        cb_prefix = _cb_prefix(payload)
+        parts   = payload.split("|")
+        folder_id = int(parts[2]) if len(parts) > 2 and parts[2] != "None" else None
+        index     = int(parts[3]) if len(parts) > 3 else 0
+        from datetime import datetime, timedelta
+        date_str  = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        clear_state(user_id)
+        user_editing_scheduled_id.pop(user_id, None)
+        msg_mid = bot.extract_message_id(update)
+        await bot.answer_callback(cb_id, "Отменено")
+        if folder_id is not None:
+            await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
+
+    @dp.on_callback("ap_back_to_cities")
+    async def cb_ap_back(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        msg_mid = bot.extract_message_id(update)
+        clear_state(user_id)
+        folders = db.get_folders()
+        if msg_mid:
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    "<b>Автопилот</b>\n\nВыберите город:",
+                    attachments=[inline_keyboard(_cities_kb(folders))],
+                    format="html",
+                )
+            except Exception: pass
+        await bot.answer_callback(cb_id)
+
+    @dp.on_callback("ap_close")
+    async def cb_ap_close(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id = bot.extract_callback_id(update)
+        clear_state(user_id)
+        await show_main(bot, update, user_id)
+        await bot.answer_callback(cb_id)
+
+    # ------------------------------------------------------------------
+    # /today
+    # ------------------------------------------------------------------
+
+    @dp.on_message("/today")
+    async def cmd_today(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        chat_id = bot.extract_chat_id(update) or user_id
+        cmd_mid = bot.extract_message_id(update)
+        if cmd_mid:
+            try: await bot.delete_message(cmd_mid)
+            except Exception: pass
+        kb = _today_cities_kb()
+        if kb is None:
+            await bot.send_message(chat_id=chat_id, text="Нет городов с включённым автопилотом.")
+            return
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Выберите город для просмотра плана:",
+            attachments=[inline_keyboard(kb)],
+        )
+
+    # ------------------------------------------------------------------
+    # FSM: редактирование текста запланированного поста
+    # ------------------------------------------------------------------
+
+    @dp.on_message(None)
+    @dp.on_message(None)
+    async def fsm_autopilot_edit(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        if not in_state(user_id, AutopilotStates.waiting_edit_text):
+            return
+
+        text    = (bot.extract_text(update) or "").strip()
+        chat_id = bot.extract_chat_id(update) or user_id
+        cmd_mid = bot.extract_message_id(update)
+
+        data         = user_editing_scheduled_id.pop(user_id, {})
+        scheduled_id = data.get('scheduled_id')
+        folder_id    = data.get('folder_id')
+        index        = data.get('index', 0)
+        prompt_mid   = data.get('prompt_mid')
+        cb_prefix    = data.get('cb_prefix', 'ap')
+
+        clear_state(user_id)
+
+        if not scheduled_id or not text:
+            return True
+
+        try:
+            conn = db.get_conn()
+            conn.execute("UPDATE scheduled_posts SET text = ? WHERE id = ?", (text, scheduled_id))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            log.error(f"[AP_FSM] Ошибка UPDATE: {e}")
+            return True
+
+        if cmd_mid:
+            try:
+                await bot.delete_message(cmd_mid)
+            except Exception:
+                pass
+
+        if prompt_mid:
+            try:
+                await bot.delete_message(prompt_mid)
+            except Exception:
+                pass
+
+        if folder_id is not None:
+            chat_id = bot.extract_chat_id(update) or user_id
+            from datetime import datetime, timedelta
+            date_str = data.get('date') or (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+            try:
+                await _show_review_new(bot, chat_id, folder_id, index, date_str, cb_prefix)
+            except Exception as e:
+                log.error(f"[AP_FSM] Ошибка _show_review_new: {e}")
+        return True

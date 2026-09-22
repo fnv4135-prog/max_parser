@@ -73,19 +73,27 @@ def btn_close(payload: str = "close") -> dict:
 # (вынесены сюда чтобы избежать circular import)
 # ---------------------------------------------------------------------------
 
-def post_preview_kb(post_id: int) -> list:
+def post_preview_kb(post_id: int, prev_id: int = None, next_id: int = None) -> list:
     """
     Кнопки предпросмотра поста (до выбора каналов).
     Показывается когда открыли пост из списка.
+    prev_id / next_id — id соседних постов для навигации.
     """
     pid = str(post_id)
-    return [
+    rows = [
         [btn_callback("✏️ Редактировать текст",         f"edit_post_text|{pid}")],
         [btn_callback("🖼 Заменить фото/видео",          f"replace_photo|{pid}")],
         [btn_callback("📢 Выбрать город для публикации", f"choose_publish_city|{pid}")],
-        [btn_callback("◀ К списку",                     "back_to_posts_list")],
-        [btn_callback("❌ Отмена",                       f"cancel_publish|{pid}")],
     ]
+    nav = []
+    if prev_id:
+        nav.append(btn_callback("◀ Пред.", f"post|{prev_id}"))
+    nav.append(btn_callback("◀ К списку", "back_to_posts_list"))
+    if next_id:
+        nav.append(btn_callback("След. ▶", f"post|{next_id}"))
+    rows.append(nav)
+    rows.append([btn_callback("❌ Отмена", f"cancel_publish|{pid}")])
+    return rows
 
 
 def post_publish_kb(post_id: int) -> list:
@@ -106,15 +114,42 @@ MAIN_MENU_TEXT = "📌 <b>Главное меню</b>"
 
 def main_menu_kb() -> list:
     return [
-        [btn_callback("📰 Посты",              "menu_posts"),
-         btn_callback("🏙 Города",             "menu_cities")],
-        [btn_callback("📡 Источники",          "menu_sources"),
-         btn_callback("📢 Каналы",             "menu_channels")],
-        [btn_callback("📣 Реклама",            "menu_ad"),
-         btn_callback("🕒 Отложенные",         "menu_scheduled")],
-        [btn_callback("🔄 Парсинг сейчас",     "menu_parse_now"),
-         btn_callback("❓ Помощь",             "menu_help")],
+        [btn_callback("Посты",          "menu_posts"),
+         btn_callback("Срочные",        "menu_urgent")],
+        [btn_callback("План на сегодня","menu_today"),
+         btn_callback("Автопилот",      "menu_autopilot")],
+        [btn_callback("Отложенные",     "menu_scheduled")],
+        [btn_callback("Города",         "menu_cities"),
+         btn_callback("Источники",      "menu_sources")],
+        [btn_callback("Каналы",         "menu_channels"),
+         btn_callback("Стоп-слова",     "menu_stopwords")],
+        [btn_callback("Реклама",        "menu_ad"),
+         btn_callback("Помощь",         "menu_help")],
     ]
+
+
+async def edit_or_send(bot, mid, chat_id, text, attachments=None, format=None):
+    """Пробует отредактировать mid, при неудаче логирует и шлёт новое сообщение.
+    Возвращает финальный mid (или None при полной неудаче)."""
+    import logging as __log2
+    __logger2 = __log2.getLogger(__name__)
+    kwargs = {}
+    if attachments is not None:
+        kwargs['attachments'] = attachments
+    if format:
+        kwargs['format'] = format
+    if mid:
+        try:
+            await bot.edit_message(mid, text, **kwargs)
+            return mid
+        except Exception as e:
+            __logger2.warning(f"edit_or_send: edit_message не удался (mid={mid}): {e}")
+    try:
+        resp = await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+        return extract_mid(resp)
+    except Exception as e:
+        __logger2.error(f"edit_or_send: send_message fallback не удался: {e}")
+        return None
 
 
 async def show_main(bot, update: dict, user_id: int) -> None:
@@ -149,7 +184,7 @@ async def show_main(bot, update: dict, user_id: int) -> None:
         try: await bot.answer_callback(cb_id)
         except Exception: pass
 
-    # Команда — удаляем её и редактируем old_mid
+    # Команда — удаляем её и старое меню, всегда шлём новое меню внизу чата
     chat_id = bot.extract_chat_id(update) or user_id
     if msg_mid:
         try: await bot.delete_message(msg_mid)
@@ -158,10 +193,10 @@ async def show_main(bot, update: dict, user_id: int) -> None:
     old_mid = user_main_msg_id.get(user_id)
     if old_mid:
         try:
-            await bot.edit_message(old_mid, MAIN_MENU_TEXT, format="html", attachments=[__ik(main_menu_kb())])
-            return
+            await bot.delete_message(old_mid)
         except Exception as e:
-            user_main_msg_id.pop(user_id, None)
+            __logger.warning(f"show_main: не удалось удалить старое меню (mid={old_mid}): {e}")
+        user_main_msg_id.pop(user_id, None)
 
     resp = await bot.send_message(chat_id=chat_id, text=MAIN_MENU_TEXT, format="html", attachments=[__ik(main_menu_kb())])
     user_main_msg_id[user_id] = extract_mid(resp)

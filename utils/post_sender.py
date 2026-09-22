@@ -13,6 +13,7 @@ utils/post_sender.py — единая логика публикации пост
   2. Есть медиа, full_text ≤ 4000  → фото(ы) + текст одним сообщением
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -64,38 +65,63 @@ def _media_id(item) -> str:
 # Загрузка медиа в MAX (двухшаговая для изображений)
 # ---------------------------------------------------------------------------
 
+# path -> token. Один и тот же физический файл может показываться много раз
+# (Пред./След., повторное открытие поста) -- без кеша каждый показ заново
+# грузил видео на сервера MAX. Живёт в памяти процесса, сбрасывается рестартом.
+_video_token_cache: dict = {}
+
+
 async def _upload_item(bot: MaxBot, item: Union[str, dict]) -> Optional[dict]:
     if isinstance(item, dict):
+        if item.get('type') == 'video':
+            path = item.get('path', '')
+            if not path or not os.path.isfile(path):
+                log.warning(f"[UPLOAD_ITEM] Видео не найдено: {path}")
+                return None
+            cached_token = _video_token_cache.get(path)
+            if cached_token:
+                log.info(f"[UPLOAD_ITEM] Видео из кеша, без повторной заливки: {path}")
+                return attachment_video(cached_token)
+            token = await bot.upload_video(path)
+            if token:
+                _video_token_cache[path] = token
+                return attachment_video(token)
+            log.warning(f"[UPLOAD_ITEM] upload_video вернул None для {path}")
+            return None
         return attachment_image(item)
 
     if isinstance(item, str):
-        if item.startswith('http'):
-            return attachment_image(item)
         return attachment_image(item)
 
     return None
 
 
+async def _upload_one_with_retry(bot: MaxBot, item: Union[str, dict]) -> Optional[dict]:
+    """Грузит один элемент с ретраем (2 попытки, как раньше). Вынесено отдельной
+    корутиной, чтобы несколько вложений одного поста грузились параллельно
+    через asyncio.gather, а не по очереди."""
+    att = None
+    for attempt in range(2):
+        try:
+            att = await _upload_item(bot, item)
+            if att:
+                break
+        except Exception as e:
+            log.warning(f"[UPLOAD_ALL] attempt {attempt+1} error: {e}")
+            if attempt == 0:
+                await asyncio.sleep(1)
+    if not att:
+        log.warning(f"[UPLOAD_ALL] Не удалось загрузить: {str(item)[:80]}")
+    return att
+
+
 async def _upload_all(bot: MaxBot, media_urls: List) -> List[dict]:
-    """Загружает все медиа поста. Максимум 10 вложений. Retry при ошибке."""
-    result = []
-    for item in media_urls[:10]:
-        att = None
-        for attempt in range(2):
-            try:
-                att = await _upload_item(bot, item)
-                if att:
-                    break
-            except Exception as e:
-                log.warning(f"[UPLOAD_ALL] attempt {attempt+1} error: {e}")
-                if attempt == 0:
-                    import asyncio
-                    await asyncio.sleep(1)
-        if att:
-            result.append(att)
-        else:
-            log.warning(f"[UPLOAD_ALL] Не удалось загрузить: {str(item)[:80]}")
-    return result
+    """Загружает все медиа поста параллельно, не по очереди. Максимум 10 вложений, retry при ошибке."""
+    items = media_urls[:10]
+    if not items:
+        return []
+    results = await asyncio.gather(*[_upload_one_with_retry(bot, item) for item in items])
+    return [att for att in results if att]
 
 
 # ---------------------------------------------------------------------------
@@ -112,14 +138,17 @@ async def send_post(
     media_urls = get_media_urls(post)
     text = post.get('text') or ''
     sig_part = f"\n\n{signature}" if signature else ""
+    # Обрезаем текст с учётом подписи чтобы full_text не превысил TEXT_LIMIT
+    max_text = TEXT_LIMIT - len(sig_part)
+    if len(text) > max_text:
+        text = text[:max_text]
     full_text = text + sig_part
 
     log.info(f"[SEND] post_id={post.get('id')}, channel={channel_id}, "
              f"text_len={len(text)}, full_len={len(full_text)}, media={len(media_urls)}")
 
     if len(full_text) > TEXT_LIMIT:
-        log.warning(f"[SEND] Пропущен: full_text {len(full_text)} > {TEXT_LIMIT}")
-        return False
+        full_text = full_text[:TEXT_LIMIT]
 
     try:
         if not media_urls:

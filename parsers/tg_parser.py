@@ -1,35 +1,41 @@
 import asyncio
 import logging
 import os
-import json
 import hashlib
+import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
 import aiohttp
+sys.path.insert(0, "/root/bots/shared")
+import tg_identity  # noqa: E402 - общая книжка идентичности каналов (news_parser + max_parser)
+
 from telethon import TelegramClient
+from telethon.errors import FloodWaitError
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
-from telethon.tl.types import Channel, Message
+from telethon.tl.types import Channel, Message, DocumentAttributeVideo, InputPeerChannel
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Синглтон TelegramClient — один на весь процесс.
-# Решает "database is locked": Telethon пишет в parser_session.session,
-# и два одновременных TelegramClient с одним session_name вызывают deadlock.
-# ---------------------------------------------------------------------------
 _tg_client: Optional["TelegramClient"] = None
-_tg_lock = asyncio.Lock()          # защита от гонки при инициализации
-_tg_parse_lock = asyncio.Lock()    # только один парсинг TG одновременно
+_tg_lock = asyncio.Lock()
+_tg_parse_lock = asyncio.Lock()
+_entity_cache: dict = {}
+
+# Локальный tg_flood_wait.json выведен из употребления 15.09 - все паузы
+# теперь пишутся/читаются из общей книжки идентичности (tg_identity),
+# общей с news_parser (один номер телефона на оба бота). На момент
+# переноса все 186 записей в JSON были уже просрочены - переносить было
+# нечего, см. /root/bots/shared/migrate_flood_wait_from_max.py
 
 
 async def get_tg_client(api_id: int, api_hash: str, phone: str,
                          session_name: str = "parser_session") -> "TelegramClient":
-    """Возвращает переиспользуемый TelegramClient, создаёт при первом вызове."""
     global _tg_client
     async with _tg_lock:
         if _tg_client is None or not _tg_client.is_connected():
@@ -64,25 +70,21 @@ class TGPost:
 
 
 class TelegramParser:
-    """
-    Парсер Telegram каналов через Telethon.
-    Использует синглтон TelegramClient (_tg_client) — одно подключение
-    на весь процесс, защищённое asyncio.Lock от параллельных парсингов.
-    """
-
     def __init__(self, api_id: int, api_hash: str, phone: str,
                  session_name: str = "parser_session",
                  media_path: str = None,
+                 video_path: str = None,
                  bot=None):
         self.api_id = api_id
         self.api_hash = api_hash
         self.phone = phone
         self.session_name = session_name
+        self.media_path = media_path
+        self.video_path = video_path or media_path  # куда класть видео
         self.bot = bot
         self.client: Optional[TelegramClient] = None
 
     async def __aenter__(self):
-        # Берём блокировку: пока один парсинг не завершится, второй ждёт
         await _tg_parse_lock.acquire()
         try:
             self.client = await get_tg_client(
@@ -94,7 +96,6 @@ class TelegramParser:
         return self
 
     async def __aexit__(self, *args):
-        # Клиент НЕ закрываем — он живёт весь процесс
         self.client = None
         _tg_parse_lock.release()
 
@@ -107,9 +108,6 @@ class TelegramParser:
         return channel_input
 
     async def _upload_to_telegraph(self, file_path: str) -> Optional[str]:
-        """
-        Загружает изображение на Telegraph, возвращает HTTPS URL.
-        """
         url = "https://telegra.ph/upload"
         try:
             with open(file_path, 'rb') as f:
@@ -144,7 +142,6 @@ class TelegramParser:
             logger.warning("[TG] upload_image_file вернул пустой payload")
             return None
 
-        # MAX возвращает {"photos": {"<id>": {"token": "..."}}}
         photos = payload.get('photos')
         if isinstance(photos, dict):
             first = next(iter(photos.values()), None)
@@ -155,28 +152,99 @@ class TelegramParser:
         logger.error(f"[TG] Неожиданная структура payload: {payload}")
         return None
 
+    async def _download_message_video(self, message, post_id: str, idx: int = 0,
+                                       max_duration: int = 90, max_size_mb: int = 50) -> Optional[str]:
+        """Скачивает видео из TG-сообщения локально. Возвращает путь или None."""
+        if not message.video and not (
+            message.document and getattr(message.document, 'mime_type', '').startswith('video')
+        ):
+            return None
+        try:
+            video = message.video or message.document
+            if not video:
+                return None
+
+            duration = None
+            for attr in getattr(video, 'attributes', []):
+                if isinstance(attr, DocumentAttributeVideo):
+                    duration = attr.duration
+                    break
+
+            size = getattr(video, 'size', None)
+            if duration and duration > max_duration:
+                logger.info(f"TG видео слишком длинное: {int(duration)}с > {max_duration}с")
+                return None
+            if size and size > max_size_mb * 1024 * 1024:
+                logger.info(f"TG видео слишком большое: {size // 1024 // 1024}MB > {max_size_mb}MB")
+                return None
+
+            save_dir = self.video_path or self.media_path or "media/telegram_video"
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+
+            file_hash = hashlib.md5(f"{post_id}_video_{idx}".encode()).hexdigest()[:12]
+            existing = next((
+                os.path.join(save_dir, f) for f in os.listdir(save_dir)
+                if f.startswith(file_hash)
+            ), None)
+            if existing:
+                return os.path.abspath(existing)
+
+            file_prefix = os.path.join(save_dir, file_hash)
+            logger.info(f"TG: скачиваю видео {int(duration or 0)}с для {post_id}...")
+            downloaded = await self.client.download_media(message.media, file=file_prefix)
+            if downloaded:
+                actual_size = os.path.getsize(downloaded)
+                if actual_size < 50 * 1024:
+                    logger.warning(
+                        f"TG видео для {post_id} скачалось не полностью "
+                        f"({actual_size} байт < 50KB) -- отбрасываем, удаляем огрызок"
+                    )
+                    try:
+                        os.remove(downloaded)
+                    except OSError:
+                        pass
+                    return None
+                logger.info(f"TG: видео скачано {os.path.basename(downloaded)}")
+                return os.path.abspath(downloaded)
+        except Exception as e:
+            logger.warning(f"Не удалось скачать TG видео: {e}")
+        return None
+
     async def _message_to_post(self, message: Message, channel_name: str, channel_username: str) -> Optional[TGPost]:
         try:
             if not message.text and not message.media and not message.photo:
                 return None
 
             text = message.text or message.message or ""
+            from utils.text_cleaner import clean_text, is_ad_post
+            if is_ad_post(text):
+                return None
+            text = clean_text(text)
             title = text.split("\n")[0][:100] if text else "Медиа"
             url = f"https://t.me/{channel_username}/{message.id}"
             post_id = f"tg_{channel_username}_{message.id}"
 
             media_urls = []
+
+            # Фото
             if message.photo:
-                https_url = await self._download_and_upload_photo(message, channel_username)
-                if https_url:
-                    media_urls.append(https_url)
+                token = await self._download_and_upload_photo(message, channel_username)
+                if token:
+                    media_urls.append(token)
                 else:
                     logger.warning(f"Не удалось получить фото для поста {post_id}")
 
-            if message.video and text:
-                text = text.rstrip() + "\n\n🎬 К посту прикреплено видео"
+            # Видео
+            if message.video or (message.document and getattr(message.document, 'mime_type', '').startswith('video')):
+                video_path = await self._download_message_video(message, post_id, 0)
+                if video_path:
+                    media_urls.append({'type': 'video', 'path': video_path})
 
-            image_url = media_urls[0] if media_urls else None
+            image_url = None
+            if media_urls:
+                first = media_urls[0]
+                image_url = first.get('path') if isinstance(first, dict) else first
+
             return TGPost(
                 post_id=post_id,
                 title=title,
@@ -202,25 +270,39 @@ class TelegramParser:
                 if m.text or m.message:
                     text = m.text or m.message
                     break
+            from utils.text_cleaner import clean_text, is_ad_post
+            if is_ad_post(text):
+                return None
+            text = clean_text(text)
             title = text.split("\n")[0][:100] if text else "Альбом"
             url = f"https://t.me/{channel_username}/{first.id}"
             post_id = f"tg_{channel_username}_{first.id}"
 
             media_urls = []
-            for msg in messages[:10]:
+
+            # Фото из всех сообщений альбома (до 9 — оставляем место для видео)
+            for msg in messages[:9]:
                 if msg.photo:
-                    https_url = await self._download_and_upload_photo(msg, channel_username)
-                    if https_url:
-                        media_urls.append(https_url)
+                    token = await self._download_and_upload_photo(msg, channel_username)
+                    if token:
+                        media_urls.append(token)
+
+            # Видео из альбома — первое найденное
+            for i, msg in enumerate(messages):
+                if msg.video or (msg.document and getattr(msg.document, 'mime_type', '').startswith('video')):
+                    video_path = await self._download_message_video(msg, post_id, i)
+                    if video_path:
+                        media_urls.append({'type': 'video', 'path': video_path})
+                    break
 
             if not text and not media_urls:
                 return None
 
-            has_video = any(m.video for m in messages)
-            if has_video and text:
-                text = text.rstrip() + "\n\n🎬 К посту прикреплено видео"
+            image_url = None
+            if media_urls:
+                first_media = media_urls[0]
+                image_url = first_media.get('path') if isinstance(first_media, dict) else first_media
 
-            image_url = media_urls[0] if media_urls else None
             return TGPost(
                 post_id=post_id,
                 title=title,
@@ -236,56 +318,110 @@ class TelegramParser:
             logger.error(f"Ошибка конвертации альбома: {e}")
             return None
 
-    async def get_channel_posts(self, channel: str, limit: int = 20) -> List[TGPost]:
-        username = self._extract_channel_username(channel)
-        try:
-            if username.startswith("joinchat/"):
-                invite_hash = username.split("/")[-1]
-                entity = await self.client.get_entity(f"https://t.me/joinchat/{invite_hash}")
-            else:
-                entity = await self.client.get_entity(username)
+    async def _get_entity(self, username: str):
+        """Резолв через локальный in-memory кеш процесса - теперь используется
+        только для invite-ссылок (joinchat/, +hash), которые не участвуют в
+        общей книжке идентичности (у них нет обычного username)."""
+        global _entity_cache
+        cache_key = username.strip().lstrip('@')
+        if cache_key in _entity_cache:
+            return _entity_cache[cache_key]
+        if username.startswith("joinchat/"):
+            invite_hash = username.split("/")[-1]
+            entity = await self.client.get_entity(f"https://t.me/joinchat/{invite_hash}")
+        elif username.startswith("+"):
+            # Формат +hash (invite link)
+            entity = await self.client.get_entity(f"https://t.me/joinchat/{username.lstrip('+')}")
+        else:
+            entity = await self.client.get_entity(username)
+        _entity_cache[cache_key] = entity
+        return entity
 
+    async def get_channel_posts(self, channel: str, limit: int = 20):
+        """Резолвинг username вынесен в общую книжку идентичности (tg_identity),
+        общую с news_parser - оба живут под одним номером телефона, значит
+        access_hash, полученный одним, действителен и для другого. Порядок:
+        1) invite-ссылки - как раньше, через _get_entity, не участвуют в
+        общей книжке; 2) уже был FloodWait по каналу - пропускаем без сети;
+        3) канал уже в книжке - строим InputPeerChannel локально, без
+        ResolveUsernameRequest; 4) холодный резолв - как раньше, но
+        результат сохраняем в общую книжку на оба бота сразу."""
+        username = self._extract_channel_username(channel)
+
+        if username.startswith("joinchat/") or username.startswith("+"):
+            try:
+                entity = await self._get_entity(username)
+                if not isinstance(entity, Channel):
+                    logger.warning(f"{channel} — не канал")
+                    return [], False
+                return await self._collect_posts(entity, entity.title, entity.username or str(entity.id), limit), False
+            except Exception as e:
+                logger.error(f"Ошибка парсинга {channel}: {e}")
+                return [], False
+
+        if tg_identity.is_in_flood_wait(username):
+            return [], False
+
+        cached = tg_identity.get_cached_peer(username)
+        if cached:
+            peer = InputPeerChannel(channel_id=cached.peer_id, access_hash=cached.access_hash)
+            try:
+                return await self._collect_posts(peer, cached.title or username, username, limit), False
+            except Exception as e:
+                logger.error(f"Ошибка парсинга {channel} (из кеша идентичности): {e}")
+                return [], False
+
+        try:
+            entity = await self._get_entity(username)
             if not isinstance(entity, Channel):
                 logger.warning(f"{channel} — не канал")
-                return []
-
-            channel_name = entity.title
-            channel_username = entity.username or str(entity.id)
-
-            all_messages = []
-            async for msg in self.client.iter_messages(entity, limit=limit * 3):
-                all_messages.append(msg)
-
-            albums = {}
-            singles = []
-            for msg in all_messages:
-                if msg.grouped_id:
-                    albums.setdefault(msg.grouped_id, []).append(msg)
-                else:
-                    singles.append(msg)
-
-            posts = []
-            for msg in singles:
-                post = await self._message_to_post(msg, channel_name, channel_username)
-                if post:
-                    posts.append(post)
-            for group_msgs in albums.values():
-                group_msgs.sort(key=lambda m: m.id)
-                post = await self._album_to_post(group_msgs, channel_name, channel_username)
-                if post:
-                    posts.append(post)
-
-            posts.sort(key=lambda p: p.published_at or datetime.min, reverse=True)
-            return posts[:limit]
+                return [], False
+            tg_identity.bump_daily_budget()
+            tg_identity.save_resolved(username, entity.id, entity.access_hash, entity.title, resolved_by="max_parser")
+            return await self._collect_posts(entity, entity.title, entity.username or str(entity.id), limit), False
+        except FloodWaitError as e:
+            tg_identity.save_flood_wait(username, e.seconds, resolved_by="max_parser")
+            logger.error(f"Ошибка парсинга {channel}: FloodWait {e.seconds}с при резолве")
+            return [], True
         except Exception as e:
             logger.error(f"Ошибка парсинга {channel}: {e}")
-            return []
+            return [], False
+
+    async def _collect_posts(self, entity, channel_name: str, channel_username: str, limit: int) -> List[TGPost]:
+        """Сбор и группировка сообщений в посты. entity может быть полным
+        Channel (холодный резолв) или InputPeerChannel (из книжки
+        идентичности) - iter_messages принимает оба одинаково."""
+        all_messages = []
+        async for msg in self.client.iter_messages(entity, limit=limit * 3):
+            all_messages.append(msg)
+
+        albums = {}
+        singles = []
+        for msg in all_messages:
+            if msg.grouped_id:
+                albums.setdefault(msg.grouped_id, []).append(msg)
+            else:
+                singles.append(msg)
+
+        posts = []
+        for msg in singles:
+            post = await self._message_to_post(msg, channel_name, channel_username)
+            if post:
+                posts.append(post)
+        for group_msgs in albums.values():
+            group_msgs.sort(key=lambda m: m.id)
+            post = await self._album_to_post(group_msgs, channel_name, channel_username)
+            if post:
+                posts.append(post)
+
+        posts.sort(key=lambda p: p.published_at or datetime.min, reverse=True)
+        return posts[:limit]
 
     async def parse_multiple_channels(self, channels: List[str], posts_per_channel: int = 10) -> List[TGPost]:
         all_posts = []
         for channel in channels:
             try:
-                posts = await self.get_channel_posts(channel, posts_per_channel)
+                posts, _ = await self.get_channel_posts(channel, posts_per_channel)
                 all_posts.extend(posts)
                 logger.info(f"✓ {channel}: {len(posts)} постов")
                 await asyncio.sleep(0.5)

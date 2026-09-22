@@ -24,10 +24,11 @@ ADMIN_ID = ADMIN_IDS[0] if ADMIN_IDS else 0   # первый админ для �
 # ==================== VK ====================
 
 VK_TOKEN = os.getenv("VK_TOKEN")
+VK_TOKEN_2 = os.getenv("VK_TOKEN_2")
 
 # ==================== ПАРСИНГ ====================
 
-PARSE_INTERVAL = 900       # 15 минут в секундах
+PARSE_INTERVAL = 3600       # 60 минут в секундах
 MAX_POSTS_PER_SOURCE = 10  # Максимум постов за один парсинг
 
 # ==================== БАЗА ДАННЫХ ====================
@@ -38,3 +39,4 @@ DATABASE_PATH = "data/news.db"
 
 MEDIA_PATH = "media/telegram"   # Скачанные фото из Telegram-каналов
 MEDIA_PATH_VK = "media/vk"      # Скачанные фото из VK
+MEDIA_PATH_TG = "media/telegram_video"  # Скачанные видео из Telegram

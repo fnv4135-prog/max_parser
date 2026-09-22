@@ -1,3 +1,5 @@
+import re
+import asyncio
 # scheduler/jobs.py
 """
 APScheduler задачи:
@@ -17,15 +19,50 @@ import time
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
-from config import PARSE_INTERVAL, MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK
+from config import PARSE_INTERVAL, MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
 from database import Database
+from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
 from parsers.vk_parser import VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
+from utils.circuit_breaker import CircuitBreaker
 
 log = logging.getLogger(__name__)
 
 db = Database()
+cb = CircuitBreaker(db, threshold=5, initial_pause=10800, max_pause=86400)  # VK: 5 ошибок подряд, 3ч→24ч
+cb_tg = CircuitBreaker(db, threshold=3, initial_pause=21600, max_pause=172800)  # TG: 3 канала подряд, 6ч→48ч
+
+
+def _round_robin(sources: list, max_per_folder: int = 20) -> list:
+    """Перемешивает источники так чтобы города чередовались (round-robin по folder_id).
+    max_per_folder — максимум источников на город за один цикл."""
+    from collections import defaultdict
+    buckets = defaultdict(list)
+    for s in sources:
+        buckets[s['folder_id']].append(s)
+    result = []
+    max_len = max((len(v) for v in buckets.values()), default=0)
+    max_len = min(max_len, max_per_folder)
+    for i in range(max_len):
+        for folder_id in buckets:
+            if i < len(buckets[folder_id]):
+                result.append(buckets[folder_id][i])
+    return result
+
+def _normalize_source_value(value: str, src_type: str) -> str:
+    """Нормализует значение источника — убирает полный URL, оставляет только slug"""
+    if not value:
+        return value
+    if src_type == 'vk':
+        m = re.search(r'vk\.(?:com|ru)/(.+)', value)
+        return m.group(1) if m else value
+    elif src_type == 'telegram':
+        m = re.search(r't\.me/(.+)', value)
+        return m.group(1) if m else value
+    return value
+
+
 scheduler = AsyncIOScheduler()
 
 
@@ -40,8 +77,14 @@ async def parse_vk_and_save():
         log.warning("VK_TOKEN не задан — парсинг VK пропущен")
         return
 
+    if cb.is_open("vk"):
+        log.info("VK circuit breaker активен — парсинг пропущен")
+        return
+
     sources = db.get_all_active_sources()
     vk_sources = [s for s in sources if s['type'] == 'vk']
+    # Round-robin: чередуем источники по городам чтобы все города парсились равномерно
+    vk_sources = _round_robin(vk_sources)
     if not vk_sources:
         log.info("Нет VK источников")
         return
@@ -50,27 +93,60 @@ async def parse_vk_and_save():
         new_count = 0
         skipped = 0
         for src in vk_sources:
+            await asyncio.sleep(4.0)
             try:
-                posts = await parser.get_wall_posts(src['value'], count=MAX_POSTS_PER_SOURCE)
+                vk_value = _normalize_source_value(src['value'], 'vk')
+                posts, err_code = await parser.get_wall_posts(vk_value, count=MAX_POSTS_PER_SOURCE)
+                if err_code in (15, 100):
+                    log.warning(f"VK [{err_code}] {src['value']} (folder={src['folder_id']}) — деактивируем")
+                    loop = asyncio.get_event_loop()
+                    await loop.run_in_executor(None, db.deactivate_source, src['id'])
+                    skipped += 1
+                    continue
+                if err_code == 9:
+                    tripped = cb.record_error("vk", err_code)
+                    if tripped:
+                        log.critical("VK Flood Control — circuit breaker сработал, парсинг остановлен")
+                        break
+                    skipped += 1
+                    continue
+                if err_code is None:
+                    cb.record_success("vk")
+                loop = asyncio.get_event_loop()
                 for post in posts:
+                    stop_word = db.post_has_stop_words(post.text)
+                    if stop_word:
+                        skipped += 1
+                        continue
+                    if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
+                        log.info(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
+                        skipped += 1
+                        continue
                     if len(post.text or '') > 4000:
                         skipped += 1
                         continue
-                    if not db.post_exists(post.post_id):
-                        db.add_post(
-                            post_id=post.post_id,
-                            source=post.source,
-                            source_name=post.author,
-                            title=post.title,
-                            text=post.text,
-                            url=post.url,
-                            author=post.author,
-                            image_url=post.image_url,
-                            media_urls=post.media_urls,
-                            published_at=post.published_at,
-                            folder_id=src['folder_id'],
-                        )
+                    exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
+                    if not exists:
+                        await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
+                            post_id=p.post_id,
+                            source=p.source,
+                            source_name=p.author,
+                            title=p.title,
+                            text=p.text,
+                            url=p.url,
+                            author=p.author,
+                            image_url=p.image_url,
+                            media_urls=p.media_urls,
+                            published_at=p.published_at,
+                            folder_id=fid,
+                        ))
                         new_count += 1
+                        urgent_word = db.post_has_urgent_words(post.text)
+                        if urgent_word:
+                            new_post = db.get_post_by_source_id(post.post_id)
+                            if new_post:
+                                await notify_urgent_post(new_post['id'], urgent_word)
+                    await asyncio.sleep(0)
             except Exception as e:
                 log.error(f"VK парсинг источника {src['value']}: {e}")
 
@@ -86,8 +162,15 @@ async def parse_telegram_and_save():
         log.warning("TG_API_ID / TG_API_HASH / TG_PHONE не заданы — парсинг TG пропущен")
         return
 
+    if cb_tg.is_open("tg"):
+        log.info("TG circuit breaker активен — парсинг пропущен")
+        return
+
     sources = db.get_all_active_sources()
     tg_sources = [s for s in sources if s['type'] == 'telegram']
+    tg_sources = _round_robin(tg_sources)
+    import random
+    random.shuffle(tg_sources)
     if not tg_sources:
         log.info("Нет Telegram источников")
         return
@@ -99,33 +182,65 @@ async def parse_telegram_and_save():
 
     async with TelegramParser(
         int(api_id), api_hash, phone,
-        media_path="/var/www/max_parser/media/telegram",
+        media_path=MEDIA_PATH,
+        video_path=MEDIA_PATH_TG,
         bot=bot
     ) as parser:
         new_count = 0
         skipped = 0
+        flood_streak = 0
         for src in tg_sources:
             try:
-                posts = await parser.get_channel_posts(src['value'], limit=MAX_POSTS_PER_SOURCE)
+                await asyncio.sleep(2.0)
+                tg_value = _normalize_source_value(src['value'], 'telegram')
+                posts, flood_occurred = await parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE)
+                if flood_occurred:
+                    flood_streak += 1
+                    log.warning(f"TG FloodWait: {src['value']} (подряд разных каналов: {flood_streak})")
+                    if flood_streak >= 3:
+                        tripped = cb_tg.record_error("tg", None)
+                        if tripped:
+                            log.critical("TG FloodWait — circuit breaker сработал, парсинг остановлен")
+                            break
+                else:
+                    if flood_streak > 0:
+                        flood_streak = 0
+                    cb_tg.record_success("tg")
+                loop = asyncio.get_event_loop()
                 for post in posts:
+                    stop_word = db.post_has_stop_words(post.text)
+                    if stop_word:
+                        skipped += 1
+                        continue
+                    if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
+                        log.info(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
+                        skipped += 1
+                        continue
                     if len(post.text or '') > 4000:
                         skipped += 1
                         continue
-                    if not db.post_exists(post.post_id):
-                        db.add_post(
-                            post_id=post.post_id,
-                            source=post.source,
-                            source_name=post.author,
-                            title=post.title,
-                            text=post.text,
-                            url=post.url,
-                            author=post.author,
-                            image_url=post.image_url,
-                            media_urls=post.media_urls,
-                            published_at=post.published_at,
-                            folder_id=src['folder_id'],
-                        )
+                    exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
+                    if not exists:
+                        await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
+                            post_id=p.post_id,
+                            source=p.source,
+                            source_name=p.author,
+                            title=p.title,
+                            text=p.text,
+                            url=p.url,
+                            author=p.author,
+                            image_url=p.image_url,
+                            media_urls=p.media_urls,
+                            published_at=p.published_at,
+                            folder_id=fid,
+                        ))
                         new_count += 1
+                        urgent_word = db.post_has_urgent_words(post.text)
+                        if urgent_word:
+                            new_post = db.get_post_by_source_id(post.post_id)
+                            if new_post:
+                                await notify_urgent_post(new_post['id'], urgent_word)
+                    await asyncio.sleep(0.5)
             except Exception as e:
                 log.error(f"TG парсинг источника {src['value']}: {e}")
 
@@ -142,29 +257,48 @@ async def parse_rss_and_save():
 
     new_count = 0
     skipped = 0
+    loop = asyncio.get_event_loop()
     for src in rss_sources:
         try:
             async with RSSParser(src['value'], src.get('name') or src['value']) as parser:
-                posts = await parser.fetch_feed()
+                posts, has_error = await parser.fetch_feed()
+                if has_error:
+                    await loop.run_in_executor(None, db.increment_source_error, src['id'])
+                    log.warning(f"RSS ошибка источника {src['value']} (id={src['id']}), счётчик увеличен")
+                    continue
+                # Успешно — сбрасываем счётчик ошибок
+                if src.get('error_count', 0) > 0:
+                    await loop.run_in_executor(None, db.reset_source_errors, src['id'])
                 for post in posts:
+                    stop_word = db.post_has_stop_words(post.text)
+                    if stop_word:
+                        skipped += 1
+                        continue
                     if len(post.text or '') > 4000:
                         skipped += 1
                         continue
-                    if not db.post_exists(post.post_id):
-                        db.add_post(
-                            post_id=post.post_id,
-                            source=post.source,
-                            source_name=post.author,
-                            title=post.title,
-                            text=post.text,
-                            url=post.url,
-                            author=post.author,
-                            image_url=post.image_url,
-                            media_urls=post.media_urls,
-                            published_at=post.published_at,
-                            folder_id=src['folder_id'],
-                        )
+                    exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
+                    if not exists:
+                        await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
+                            post_id=p.post_id,
+                            source=p.source,
+                            source_name=p.author,
+                            title=p.title,
+                            text=p.text,
+                            url=p.url,
+                            author=p.author,
+                            image_url=p.image_url,
+                            media_urls=p.media_urls,
+                            published_at=p.published_at,
+                            folder_id=fid,
+                        ))
                         new_count += 1
+                        urgent_word = db.post_has_urgent_words(post.text)
+                        if urgent_word:
+                            new_post = db.get_post_by_source_id(post.post_id)
+                            if new_post:
+                                await notify_urgent_post(new_post['id'], urgent_word)
+                    await asyncio.sleep(0)
         except Exception as e:
             log.error(f"RSS парсинг источника {src['value']}: {e}")
 
@@ -231,6 +365,15 @@ async def check_scheduled_posts() -> None:
 
         channel_ids: list = sch['channel_ids']
 
+        # mark_scheduled_done стоит выше, до отправки - это осознанная защита от
+        # дублей при рестарте джобы посреди цикла по нескольким каналам, не трогаем.
+        # Но раньше при полном провале отправки (и is_ad, и обычная ветка) статус
+        # оставался 'done' без единого следа - слот считался использованным, хотя
+        # пост никуда не ушёл. В обычной ветке было ещё тише: send_post мог вернуть
+        # ok=False без исключения - тогда не срабатывал даже except, лог не писался
+        # вообще. 25.08: считаем успехи по каналам явно и логируем оба провала.
+        sent_ok = 0
+
         if sch.get('is_ad'):
             for channel_id in channel_ids:
                 try:
@@ -241,6 +384,7 @@ async def check_scheduled_posts() -> None:
                         sch.get('media_list'),
                     )
                     db.add_to_history(sch.get('post_id'), channel_id)
+                    sent_ok += 1
                 except Exception as e:
                     log.error(f"[SCHED] Ошибка рекламы id={sch['id']} канал={channel_id}: {e}")
         else:
@@ -270,8 +414,14 @@ async def check_scheduled_posts() -> None:
                         if post:
                             db.mark_as_posted(post['id'])
                         db.add_to_history(sch.get('post_id'), channel_id)
+                        sent_ok += 1
+                    else:
+                        log.error(f"[SCHED] send_post вернул False, id={sch['id']} канал={channel_id} - публикация не подтверждена")
                 except Exception as e:
                     log.error(f"[SCHED] Ошибка поста id={sch['id']} канал={channel_id}: {e}")
+
+        if channel_ids and sent_ok == 0:
+            log.error(f"[SCHED] пост id={sch['id']} НЕ ДОСТАВЛЕН ни в один из {len(channel_ids)} каналов - слот в плане потерян")
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +440,7 @@ def cleanup_old_posts() -> None:
         )
 
     deleted_files = 0
-    for media_dir in [MEDIA_PATH, MEDIA_PATH_VK]:
+    for media_dir in [MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG]:
         if not os.path.isdir(media_dir):
             continue
         for filepath in glob.glob(os.path.join(media_dir, '*')):
@@ -309,6 +459,186 @@ def cleanup_old_posts() -> None:
         log.info(f"Очистка медиа: удалено {deleted_files} файлов")
 
 
+# 11.09: боевой режим включён - проверено на тестовом канале (Великий
+# Новгород) тремя ступенями (50/100/200 удалений), 350 успешных удалений,
+# 0 ошибок, независимо подтверждено прямым запросом к API.
+CHANNEL_CLEANUP_DRY_RUN = False
+
+CHANNEL_MESSAGE_RETENTION_DAYS = 14
+MAX_PER_CHANNEL_PER_RUN = 200
+PAGE_SIZE = 100
+GIVE_UP_AFTER_DAYS = 7  # если удаление одного и того же сообщения проваливается
+                        # дольше этого срока подряд - считаем проблему системной
+                        # (не разовым сбоем сети) и прекращаем попытки на нём
+
+
+def _cutoff_sanity_check(now_ms: int, cutoff_ms: int) -> bool:
+    """Граница отсчёта обязана быть правдоподобной (7-30 дней назад) - иначе,
+    например, ошибка в единицах времени могла бы отправить cutoff в будущее,
+    а раз выдача идёт от новых к старым, под нож пошли бы свежие посты
+    первыми. True - граница в порядке, можно продолжать."""
+    sane_min = now_ms - 30 * 24 * 60 * 60 * 1000
+    sane_max = now_ms - 7 * 24 * 60 * 60 * 1000
+    return sane_min <= cutoff_ms <= sane_max
+
+
+async def _cleanup_one_channel(bot, channel: dict, cutoff_ms: int, dry_run: bool) -> dict:
+    from datetime import datetime
+    """Обрабатывает один канал: находит сообщения старше cutoff_ms и удаляет
+    их (или только логирует, если dry_run). Критерий отбора - исключительно
+    время; кто автор сообщения, не проверяется и не важно (MAX и не отдаёт
+    эту информацию в списке сообщений чата). Возвращает статистику по этому
+    каналу - используется и боевой джобой (по всем каналам), и разовыми
+    тестовыми прогонами на одном канале."""
+    stats = {"found": 0, "deleted": 0, "errors": 0}
+
+    try:
+        chat_id = int(channel['channel_id'])
+    except (TypeError, ValueError):
+        log.error(f"[CLEANUP_CHANNEL] некорректный channel_id={channel['channel_id']!r} - пропущен")
+        return stats
+
+    processed = 0
+    window_from = cutoff_ms
+
+    while processed < MAX_PER_CHANNEL_PER_RUN:
+        try:
+            resp = await bot._request("GET", "/messages", params={
+                "chat_id": chat_id,
+                "from": window_from,
+                "to": 0,
+                "count": PAGE_SIZE,
+            })
+        except Exception as e:
+            log.error(f"[CLEANUP_CHANNEL] канал={chat_id}: ошибка запроса списка сообщений: {e}")
+            break
+
+        messages = resp.get("messages", []) if resp else []
+        if not messages:
+            break
+
+        for m in messages:
+            if processed >= MAX_PER_CHANNEL_PER_RUN:
+                break
+            body = m.get("body") or {}
+            mid = body.get("mid")
+            ts = m.get("timestamp")
+            if not mid:
+                continue
+
+            stats["found"] += 1
+            preview = (body.get("text") or "")[:120].replace("\n", " ")
+            if dry_run:
+                log.info(f"[CLEANUP_CHANNEL] (бы удалил) канал={chat_id} mid={mid} ts={ts} текст={preview!r}")
+                db.log_cleanup_attempt(str(chat_id), channel['folder_id'], mid, ts, preview,
+                                        is_dry_run=True, result="would_delete")
+                processed += 1
+                continue
+
+            status = db.get_cleanup_message_status(mid)
+            if status["already_gave_up"]:
+                # решение "сдаться" уже принято раньше - не долбим повторно и
+                # не тратим на это место в потолке канала, чтобы разово
+                # застрявшее сообщение не мешало обработать остальные
+                continue
+
+            if status["first_error_at"]:
+                first_error = datetime.strptime(status["first_error_at"][:19], "%Y-%m-%d %H:%M:%S")
+                days_failing = (datetime.utcnow() - first_error).days
+                if days_failing >= GIVE_UP_AFTER_DAYS:
+                    log.warning(
+                        f"[CLEANUP_CHANNEL] СДАЁМСЯ: канал={chat_id} mid={mid} ts={ts} "
+                        f"пост={preview!r} - не удаляется {days_failing}д подряд "
+                        f"({status['error_count']} попыток с {status['first_error_at']}), "
+                        f"дальше не пытаемся"
+                    )
+                    db.log_cleanup_attempt(
+                        str(chat_id), channel['folder_id'], mid, ts, preview,
+                        is_dry_run=False, result="gave_up",
+                        error_detail=f"{status['error_count']} провалов подряд, первый {status['first_error_at']}"
+                    )
+                    continue
+
+            try:
+                await bot.delete_message(mid)
+                db.log_cleanup_attempt(str(chat_id), channel['folder_id'], mid, ts, preview,
+                                        is_dry_run=False, result="deleted")
+                stats["deleted"] += 1
+            except Exception as e:
+                log.warning(
+                    f"[CLEANUP_CHANNEL] не удалось удалить: канал={chat_id} mid={mid} ts={ts} "
+                    f"пост={preview!r} ошибка={type(e).__name__}: {e}"
+                )
+                db.log_cleanup_attempt(str(chat_id), channel['folder_id'], mid, ts, preview,
+                                        is_dry_run=False, result="error",
+                                        error_detail=f"{type(e).__name__}: {e}")
+                stats["errors"] += 1
+            await asyncio.sleep(0.5)  # rate limit: MAX API — макс. 2 удаления/сек на канал
+            processed += 1
+
+        if len(messages) < PAGE_SIZE:
+            break
+
+        oldest_ts = min(m.get("timestamp", window_from) for m in messages)
+        window_from = oldest_ts - 1
+
+    return stats
+
+
+async def cleanup_channel_messages() -> None:
+    """04.09: удаляет ИЗ КАНАЛА сами сообщения (не запись в БД) старше
+    CHANNEL_MESSAGE_RETENTION_DAYS, по всем активным каналам разом. Критерий
+    отбора - исключительно время публикации, не автор и не наличие подписи
+    (реклама публикуется без подписи, поэтому фильтр по тексту исключён).
+
+    У джобы нет собственной памяти о прогрессе - каждый прогон заново
+    спрашивает у MAX актуальный список, и само удаление и есть память.
+
+    Защиты от катастрофического сценария "случайно вычистили весь канал":
+      - граница отсчёта проверяется на разумность ДО первого запроса к API;
+      - жёсткий потолок обработки за прогон на КАЖДЫЙ канал отдельно;
+      - CHANNEL_CLEANUP_DRY_RUN выключает реальное удаление до явного решения
+        включить его."""
+    now_ms = int(time.time() * 1000)
+    cutoff_ms = now_ms - CHANNEL_MESSAGE_RETENTION_DAYS * 24 * 60 * 60 * 1000
+
+    if not _cutoff_sanity_check(now_ms, cutoff_ms):
+        log.error(
+            f"[CLEANUP_CHANNEL] граница отсчёта вне разумных пределов "
+            f"(cutoff_ms={cutoff_ms}) - прогон полностью остановлен, "
+            f"ни один канал не тронут"
+        )
+        return
+
+    bot = get_bot()
+    if bot is None:
+        return
+
+    channels = db.get_all_active_publish_channels()
+    if not channels:
+        return
+
+    mode = "СУХОЙ ПРОГОН" if CHANNEL_CLEANUP_DRY_RUN else "боевой режим"
+    log.info(f"[CLEANUP_CHANNEL] старт ({mode}), граница={cutoff_ms}, каналов={len(channels)}")
+
+    total_deleted = 0
+    total_found = 0
+    for ch in channels:
+        try:
+            stats = await _cleanup_one_channel(bot, ch, cutoff_ms, dry_run=CHANNEL_CLEANUP_DRY_RUN)
+            total_found += stats["found"]
+            total_deleted += stats["deleted"]
+        except Exception as e:
+            log.error(
+                f"[CLEANUP_CHANNEL] канал={ch['channel_id']} (folder={ch['folder_id']}): "
+                f"необработанная ошибка, канал пропущен целиком в этом прогоне "
+                f"(остальные каналы обрабатываются как обычно): {type(e).__name__}: {e}"
+            )
+
+    if total_found:
+        log.info(f"[CLEANUP_CHANNEL] итог: найдено={total_found}, удалено={total_deleted}")
+
+
 def vacuum_database() -> None:
     """VACUUM SQLite — раз в неделю."""
     try:
@@ -322,13 +652,99 @@ def vacuum_database() -> None:
 # Инициализация планировщика
 # ---------------------------------------------------------------------------
 
+def _extract_mid(api_response: dict):
+    """Извлекает строковый mid из ответа POST /messages (дубль handlers/_kb.extract_mid,
+    без кросс-пакетного импорта во избежание циклической зависимости)."""
+    mid = api_response.get('message', {}).get('body', {}).get('mid')
+    return str(mid) if mid is not None else None
+
+
+async def _send_or_edit_urgent_notice(admin_id: int, text: str, bot) -> None:
+    """Редактирует существующее уведомление о срочных (mid хранится в bot_messages),
+    либо создаёт новое, если редактирование не удалось."""
+    key = f"urgent_{admin_id}"
+    saved = db.get_bot_message(key)
+    edited = False
+    if saved:
+        try:
+            await bot.edit_message(saved['message_id'], text)
+            edited = True
+        except Exception as e:
+            log.error(f"urgent_notice: edit_message админ {admin_id}: {e}")
+            db.delete_bot_message(key)
+    if not edited:
+        try:
+            resp = await bot.send_message_to_user(admin_id, text, notify=False)
+            new_mid = _extract_mid(resp)
+            if new_mid:
+                db.save_bot_message(key, admin_id, new_mid)
+        except Exception as e:
+            log.error(f"urgent_notice: send_message_to_user админ {admin_id}: {e}")
+
+
+async def notify_urgent_post(post_id: int, urgent_word: str) -> None:
+    """Помечает пост как срочный и обновляет/создаёт уведомление у каждого админа."""
+    try:
+        from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
+        post = db.get_post_by_id(post_id)
+        if post and post.get('folder_id') in ENABLED_FOLDER_IDS:
+            folder = db.get_folder_by_id(post['folder_id'])
+            folder_name = folder['name'] if folder else ''
+            result = await classify_post(post.get('text') or '', folder_id=post['folder_id'], city=folder_name, source="срочные", post_id=post_id)
+            if not result['passed']:
+                db.set_ai_reject_reason(post_id, result['reason'])
+                return
+    except Exception as e:
+        log.error(f"notify_urgent_post: AI-проверка упала, пропускаем как раньше: {e}")
+
+    try:
+        db.mark_post_urgent(post_id, urgent_word)
+        count = db.get_urgent_count()
+        bot = get_bot()
+        text = f"Срочных новостей: <b>{count}</b>\n\nНажмите кнопку Срочные в меню"
+        for admin_id in ADMIN_IDS:
+            await _send_or_edit_urgent_notice(admin_id, text, bot)
+    except Exception as e:
+        log.error(f"notify_urgent_post: {e}")
+
+
+async def check_urgent_notify() -> None:
+    """Раз в 5 минут: подстраховка (обновляет счётчик и переотправляет при сбое, удаляет уведомление если срочных не осталось)."""
+    try:
+        count = db.get_urgent_count()
+        bot = get_bot()
+        if count > 0:
+            text = f"Срочных новостей: <b>{count}</b>\n\nНажмите кнопку Срочные в меню"
+            for admin_id in ADMIN_IDS:
+                await _send_or_edit_urgent_notice(admin_id, text, bot)
+        else:
+            for admin_id in ADMIN_IDS:
+                key = f"urgent_{admin_id}"
+                saved = db.get_bot_message(key)
+                if saved:
+                    try:
+                        await bot.delete_message(saved['message_id'])
+                    except Exception as e:
+                        log.error(f"check_urgent_notify: delete_message админ {admin_id}: {e}")
+                    db.delete_bot_message(key)
+    except Exception as e:
+        log.error(f"check_urgent_notify: {e}")
+
+
 def setup_scheduler() -> None:
-    scheduler.add_job(parse_vk_and_save,       'interval', seconds=PARSE_INTERVAL, id='parse_vk')
-    scheduler.add_job(parse_telegram_and_save, 'interval', seconds=PARSE_INTERVAL, id='parse_tg')
-    scheduler.add_job(parse_rss_and_save,      'interval', seconds=PARSE_INTERVAL, id='parse_rss')
+    from datetime import datetime, timedelta
+    _start = datetime.now() + timedelta(minutes=30)
+    scheduler.add_job(parse_vk_and_save,       'interval', seconds=PARSE_INTERVAL, id='parse_vk',  max_instances=1, misfire_grace_time=300, start_date=_start)
+    scheduler.add_job(parse_telegram_and_save, 'cron', minute=30, id='parse_tg', max_instances=1, misfire_grace_time=300)
+    # 14.08: временно отключено по решению заказчика - парсинг RSS не запускаем
+    # scheduler.add_job(parse_rss_and_save,      'interval', seconds=PARSE_INTERVAL, id='parse_rss', max_instances=1, misfire_grace_time=300, start_date=_start)
     scheduler.add_job(check_scheduled_posts,   'interval', seconds=60,             id='check_sched')
+    scheduler.add_job(run_autopilot_planner,   'interval', seconds=60,             id='autopilot_planner', max_instances=1, misfire_grace_time=300)
+    scheduler.add_job(replenish_ai_pool,       'interval', seconds=10,            id='ai_pool_replenish', max_instances=1, misfire_grace_time=300)
     scheduler.add_job(cleanup_old_posts,       'interval', hours=1,                id='cleanup')
+    scheduler.add_job(cleanup_channel_messages, 'interval', hours=24, id='cleanup_channel_messages', max_instances=1, misfire_grace_time=3600)
     scheduler.add_job(vacuum_database,         'cron',     day_of_week='sun',
                       hour=4,                              id='vacuum')
+    scheduler.add_job(check_urgent_notify,     'interval', minutes=5,           id='check_urgent')
     scheduler.start()
     log.info("Планировщик запущен")

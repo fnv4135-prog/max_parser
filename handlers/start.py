@@ -1,6 +1,7 @@
 # handlers/start.py
+import asyncio
 import logging
-from max_api import MaxDispatcher
+from max_api import MaxDispatcher, inline_keyboard
 from handlers._kb import is_admin, extract_mid, open_menu, show_main, main_menu_kb
 from state import clear_state, user_posts_cache, user_pages, user_current_post, user_main_msg_id, \
     user_selected_channels, user_preview_msg_ids, user_list_msg_id
@@ -30,6 +31,8 @@ def register(dp: MaxDispatcher) -> None:
             return
         chat_id = bot.extract_chat_id(update) or user_id
         log.info(f"/start from user_id={user_id}")
+        from database import Database as _DB
+        _DB().save_admin_chat(user_id, chat_id)
 
         # Сброс FSM и кэша
         clear_state(user_id)
@@ -157,22 +160,78 @@ def register(dp: MaxDispatcher) -> None:
         from handlers.schedule import _show_scheduled_for_user
         await _show_scheduled_for_user(bot, update, user_id)
 
-    @dp.on_callback("menu_parse_now")
-    async def cb_menu_parse_now(update: dict, bot) -> None:
+    @dp.on_callback("menu_stopwords")
+    async def cb_menu_stopwords(update: dict, bot) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
-        import asyncio
-        from scheduler.jobs import parse_vk_and_save, parse_telegram_and_save, parse_rss_and_save
+        cb_id   = bot.extract_callback_id(update)
         msg_mid = bot.extract_message_id(update)
+        try:
+            from handlers.stopwords import _sw_text, _sw_kb
+            from database import Database as _DB
+            words = _DB().get_stop_words()
+            if msg_mid:
+                await bot.edit_message(
+                    msg_mid, _sw_text(words),
+                    attachments=[inline_keyboard(_sw_kb(words))],
+                    format="html",
+                )
+            await bot.answer_callback(cb_id)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).error(f"[menu_stopwords] {e}", exc_info=True)
+            await bot.answer_callback(cb_id, "Ошибка", notification=True)
+
+    @dp.on_callback("menu_urgent")
+    async def cb_menu_urgent(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        msg_mid = bot.extract_message_id(update)
+        chat_id = bot.extract_chat_id(update) or user_id
+        from handlers.urgent import _show_next_urgent, _ensure_defaults
+        from database import Database as _DB
+        _ensure_defaults()
+        count = _DB().get_urgent_count()
+        if count == 0:
+            await bot.answer_callback(cb_id, "Нет срочных новостей", notification=True)
+            return
+        await bot.answer_callback(cb_id)
+        await _show_next_urgent(bot, chat_id, msg_mid=msg_mid)
+
+    @dp.on_callback("menu_today")
+    async def cb_menu_today(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        import handlers.autopilot as _ap
+        await _ap.cmd_today_cb(update, bot)
+
+    @dp.on_callback("menu_autopilot")
+    async def cb_menu_autopilot(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id): return
+        cb_id   = bot.extract_callback_id(update)
+        chat_id = bot.extract_chat_id(update) or user_id
+        msg_mid = bot.extract_message_id(update)
+        from database import Database as _DB
+        from handlers._kb import build_list_kb, btn_close
+        from handlers.autopilot import _cities_kb
+        from max_api import inline_keyboard
+        _db = _DB()
+        folders = _db.get_folders()
+        if not folders:
+            await bot.answer_callback(cb_id, "Нет городов", notification=True)
+            return
         if msg_mid:
-            try: await bot.edit_message(msg_mid, "🔄 Парсинг запущен...", attachments=[])
+            try:
+                await bot.edit_message(
+                    msg_mid,
+                    "<b>Автопилот</b>\n\nВыберите город для настройки:",
+                    attachments=[inline_keyboard(_cities_kb(folders))],
+                    format="html",
+                )
             except Exception: pass
-        try: await bot.answer_callback(bot.extract_callback_id(update))
-        except Exception: pass
-        await asyncio.gather(
-            parse_vk_and_save(), parse_telegram_and_save(), parse_rss_and_save()
-        )
-        await show_main(bot, update, user_id)
+        await bot.answer_callback(cb_id)
 
     @dp.on_callback("menu_help")
     async def cb_menu_help(update: dict, bot) -> None:

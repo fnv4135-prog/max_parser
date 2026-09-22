@@ -400,7 +400,8 @@ def register(dp: MaxDispatcher) -> None:
 
         # FSM: ввод подписи канала
         if in_state(user_id, ChannelStates.waiting_signature):
-            signature = bot.extract_text(update).strip()
+            signature = bot.extract_text_with_markup(update).strip()
+            log.info(f"[SIG] raw body: {update.get('message',{}).get('body',{})}")
             cmd_mid   = bot.extract_message_id(update)
             chat_id   = bot.extract_chat_id(update) or user_id
 

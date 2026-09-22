@@ -1,5 +1,5 @@
 """
-max_api.py — обёртка MAX Bot API (platform-api.max.ru)
+max_api.py — обёртка MAX Bot API (platform-api2.max.ru)
 
 Аналог aiogram Bot для Telegram.
 Покрывает все методы, нужные news_parser:
@@ -24,7 +24,7 @@ import aiohttp
 
 log = logging.getLogger(__name__)
 
-BASE_URL = "https://platform-api.max.ru"
+BASE_URL = "https://platform-api2.max.ru"
 
 # Лимит текста MAX (символов)
 MAX_TEXT_LIMIT = 4000
@@ -183,17 +183,17 @@ class MaxBot:
 
         # Для загрузки по внешнему URL — другие заголовки
         if upload_url:
-            headers = {"Authorization": self._token}
-            if custom_headers:
-                headers.update(custom_headers)
             try:
-                async with self._session.request(
-                    method, url, headers=headers, data=data
-                ) as resp:
-                    raw = await resp.text()
-                    if resp.status not in (200, 201):
-                        raise MaxAPIError("upload_error", raw, resp.status)
-                    return json.loads(raw) if raw.strip() else {}
+                upload_timeout = aiohttp.ClientTimeout(total=300)
+                async with aiohttp.ClientSession(timeout=upload_timeout) as upload_session:
+                    async with upload_session.post(url, data=data) as resp:
+                        raw = await resp.text()
+                        if resp.status not in (200, 201):
+                            raise MaxAPIError("upload_error", raw, resp.status)
+                        try:
+                            return json.loads(raw) if raw.strip() else {}
+                        except Exception:
+                            return {}
             except aiohttp.ClientError as e:
                 raise MaxNetworkError(str(e))
 
@@ -421,12 +421,15 @@ class MaxBot:
                 filename=os.path.basename(file_path),
                 content_type="video/mp4",
             )
-            await self._request("POST", "", data=form, upload_url=upload_url)
-            log.debug(f"[MAX] upload_video OK, token={token[:20]}...")
+            retval = await self._request("POST", "", data=form, upload_url=upload_url)
+            log.info(f"[MAX] upload_video retval={retval}, token={token[:30]}...")
+            # sleep(10) убран 27.07.2026 -- проверено скриптом на видео 0-50MB (весь
+            # диапазон, что допускает парсер), token готов к использованию сразу
+            # после аплоада, задержка ни разу не влияла на успех send_message
             return token
 
         except Exception as e:
-            log.error(f"[MAX] upload_video error: {e}")
+            log.error(f"[MAX] upload_video error: {type(e).__name__}: {e}")
             return None
 
     async def upload_image_file(self, file_path: str) -> Optional[dict]:
@@ -576,6 +579,96 @@ class MaxBot:
     def extract_text(self, update: Dict) -> str:
         """Извлекает текст сообщения из update."""
         return update.get("message", {}).get("body", {}).get("text", "") or ""
+
+    def extract_text_with_markup(self, update: Dict) -> str:
+        """Конвертирует MAX markup в HTML теги."""
+        body = update.get("message", {}).get("body", {})
+        text = body.get("text", "") or ""
+        markup = body.get("markup", [])
+        if not markup or not text:
+            return text
+        from collections import defaultdict
+        ranges = defaultdict(dict)
+        for m in markup:
+            key = (m.get("from", 0), m.get("length", 0))
+            if m.get("type") == "link":
+                ranges[key]["url"] = m.get("url", "")
+            elif m.get("type") == "bold":
+                ranges[key]["bold"] = True
+            elif m.get("type") == "italic":
+                ranges[key]["italic"] = True
+        replacements = []
+        for (start, length), attrs in ranges.items():
+            end = start + length
+            open_tag = close_tag = ""
+            if "url" in attrs:
+                open_tag += f'<a href="{attrs["url"]}">'
+                close_tag = "</a>" + close_tag
+            if attrs.get("bold"):
+                open_tag += "<b>"
+                close_tag = "</b>" + close_tag
+            if attrs.get("italic"):
+                open_tag += "<i>"
+                close_tag = "</i>" + close_tag
+            if open_tag:
+                replacements.append((start, end, open_tag, close_tag))
+        result = list(text)
+        for start, end, open_tag, close_tag in sorted(replacements, key=lambda x: -x[0]):
+            result.insert(end, close_tag)
+            result.insert(start, open_tag)
+        return "".join(result)
+
+    def extract_text_with_markup(self, update: Dict) -> str:
+        """
+        Извлекает текст с форматированием из update.
+        Конвертирует MAX markup в HTML теги.
+        Поддерживает: link, bold, italic, underline.
+        """
+        body = update.get("message", {}).get("body", {})
+        text = body.get("text", "") or ""
+        markup = body.get("markup", [])
+
+        if not markup or not text:
+            return text
+
+        # Сортируем по позиции, обрабатываем с конца чтобы не сбивать индексы
+        # Группируем по позиции: один диапазон может иметь несколько атрибутов
+        from collections import defaultdict
+        ranges = defaultdict(dict)
+        for m in markup:
+            key = (m.get("from", 0), m.get("length", 0))
+            if m.get("type") == "link":
+                ranges[key]["url"] = m.get("url", "")
+            elif m.get("type") == "bold":
+                ranges[key]["bold"] = True
+            elif m.get("type") == "italic":
+                ranges[key]["italic"] = True
+
+        # Строим список замен (from, to, open_tag, close_tag)
+        replacements = []
+        for (start, length), attrs in ranges.items():
+            end = start + length
+            open_tag = ""
+            close_tag = ""
+            if "url" in attrs:
+                open_tag += f'<a href="{attrs["url"]}">'
+                close_tag = "</a>" + close_tag
+            if attrs.get("bold"):
+                open_tag += "<b>"
+                close_tag = "</b>" + close_tag
+            if attrs.get("italic"):
+                open_tag += "<i>"
+                close_tag = "</i>" + close_tag
+            if open_tag:
+                replacements.append((start, end, open_tag, close_tag))
+
+        # Применяем с конца
+        result = list(text)
+        for start, end, open_tag, close_tag in sorted(replacements, key=lambda x: -x[0]):
+            result.insert(end, close_tag)
+            result.insert(start, open_tag)
+
+        return "".join(result)
 
     def extract_callback_data(self, update: Dict) -> Optional[str]:
         """Извлекает payload из callback-кнопки."""

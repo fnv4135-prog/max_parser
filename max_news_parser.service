@@ -1,0 +1,16 @@
+[Unit]
+Description=MAX News Parser Bot
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/bots/max_news_parser
+ExecStart=/root/bots/max_news_parser/venv/bin/python main.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/root/bots/max_news_parser/logs/bot.log
+StandardError=append:/root/bots/max_news_parser/logs/bot_error.log
+
+[Install]
+WantedBy=multi-user.target

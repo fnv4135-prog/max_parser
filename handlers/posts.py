@@ -35,7 +35,7 @@ from handlers._kb import (
 )
 from database import Database
 from state import (
-    clear_state,
+    clear_state, in_state,
     user_posts_cache, user_pages,
     user_current_post, user_edited_text,
     user_selected_channels, user_selected_folder_for_publish,
@@ -74,7 +74,7 @@ async def _get_mixed_posts(folder_id: int) -> list:
         for src in ('vk', 'telegram', 'rss'):
             if i < len(buckets[src]):
                 mixed.append(buckets[src][i])
-    return mixed[:100]
+    return mixed[:300]
 
 
 async def _load_posts(user_id: int) -> list:
@@ -173,6 +173,18 @@ def _source_stats_kb(folder_id: int, post_id_suffix: str = "") -> Tuple[str, Lis
     return text, rows
 
 
+def _get_neighbors(user_id: int, post_id: int):
+    """Возвращает (prev_id, next_id) для поста в текущем кэше пользователя."""
+    posts = user_posts_cache.get(user_id, [])
+    ids = [p['id'] for p in posts]
+    if post_id not in ids:
+        return None, None
+    idx = ids.index(post_id)
+    prev_id = ids[idx - 1] if idx > 0 else None
+    next_id = ids[idx + 1] if idx < len(ids) - 1 else None
+    return prev_id, next_id
+
+
 async def _cleanup_all(bot, chat_id: int, user_id: int,
                        except_mid: str = None,
                        keep_list: bool = False) -> None:
@@ -198,6 +210,8 @@ async def _show_posts_for_user(bot, update: dict, user_id: int) -> None:
     from state import clear_state, user_main_msg_id
     from handlers._kb import open_menu
     clear_state(user_id)
+    user_posts_cache.pop(user_id, None)
+    user_pages.pop(user_id, None)
     chat_id = bot.extract_chat_id(update) or user_id
     await _cleanup_all(bot, chat_id, user_id)
     folders = db.get_folders()
@@ -547,18 +561,34 @@ def register(dp: MaxDispatcher) -> None:
 
         media_urls = get_media_urls(post)
         text       = post.get('text') or ''
-        preview    = text[:2000] + ('...' if len(text) > 2000 else '')
         src_icon   = {'vk': '📺 VK', 'telegram': '📱 TG', 'rss': '🌐 RSS'}.get(post.get('source'), '❓')
         media_hint = ''
         if len(media_urls) > 1:
             media_hint = f' · 🖼 {len(media_urls)} фото'
         elif len(media_urls) == 1:
             media_hint = ' · 🖼 фото'
+        def _u16(s: str) -> int:
+            """Длина в UTF-16 code units — так измеряет лимит MAX API, не в
+            питоновских кодпоинтах. Эмодзи вне BMP (📝📺📱🌐🖼 и т.п.) — 2 unit вместо 1."""
+            return len(s.encode('utf-16-le')) // 2
 
-        preview_text = (
-            f'📝 <b>Предпросмотр поста</b> [{src_icon}{media_hint}]\n\n'
-            f'{preview}\n\nВыберите действие:'
-        )
+        def _cut_to_u16(s: str, budget: int):
+            total = 0
+            for i, ch in enumerate(s):
+                total += 2 if ord(ch) > 0xFFFF else 1
+                if total > budget:
+                    return s[:i], True
+            return s, False
+
+        _header = f'📝 <b>Предпросмотр поста</b> [{src_icon}{media_hint}]\n\n'
+        _footer = '\n\nВыберите действие:'
+        _max_preview = 4000 - _u16(_header) - _u16(_footer) - len('...')
+        _body, _was_cut = _cut_to_u16(text, _max_preview)
+        preview = _body + ('...' if _was_cut else '')
+
+        preview_text = _header + preview + _footer
+
+        prev_id, next_id = _get_neighbors(user_id, post['id'])
 
         attachments = []
         if media_urls:
@@ -568,7 +598,7 @@ def register(dp: MaxDispatcher) -> None:
                 attachments.extend(photo_atts)
             except Exception as e:
                 log.warning(f"[PREVIEW] Не удалось загрузить медиа: {e} — показываем без фото")
-        attachments.append(inline_keyboard(post_preview_kb(post['id'])))
+        attachments.append(inline_keyboard(post_preview_kb(post['id'], prev_id, next_id)))
 
         list_mid_cur = user_list_msg_id.get(user_id)
         if list_mid_cur and not media_urls:
@@ -721,6 +751,9 @@ def register(dp: MaxDispatcher) -> None:
         if not user_id or not is_admin(user_id):
             return
 
+        from state import AutopilotStates
+        if in_state(user_id, AutopilotStates.waiting_edit_text):
+            return
         clear_state(user_id)
         chat_id = bot.extract_chat_id(update) or user_id
         cmd_mid = bot.extract_message_id(update)

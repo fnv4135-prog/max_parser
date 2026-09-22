@@ -12,7 +12,7 @@ import logging
 from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close
+from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, edit_or_send
 from database import Database
 from state import (
     ScheduleEditStates, set_state, clear_state, in_state,
@@ -87,8 +87,10 @@ def _sched_post_kb(sched_id: int) -> list:
     ])
 
 
-async def _show_list(bot, mid, folder_id, chat_id: int = None):
-    """Рендерит список отложенных постов. mid — редактирует, иначе отправляет."""
+async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
+    """Рендерит список отложенных постов. mid — редактирует, иначе отправляет (fallback при неудаче edit).
+    Всегда обновляет user_main_msg_id[user_id] финальным mid. Возвращает финальный mid."""
+    from state import user_main_msg_id
     if folder_id == "all":
         scheduled = db.get_all_scheduled()
         title = "Все города"
@@ -104,13 +106,24 @@ async def _show_list(bot, mid, folder_id, chat_id: int = None):
         text = f"📋 {title} — запланировано ({len(scheduled)}):\n\nНажмите на пост для управления."
         atts = [inline_keyboard(_sched_list_kb(scheduled))]
 
+    edited = False
     if mid:
         try:
             await bot.edit_message(mid, text, attachments=atts if atts else [])
+            edited = True
         except Exception:
             pass
-    elif chat_id:
-        await bot.send_message(chat_id=chat_id, text=text, attachments=atts or None)
+
+    final_mid = mid if edited else None
+    if not edited:
+        target_chat = chat_id or user_id
+        if target_chat:
+            resp = await bot.send_message(chat_id=target_chat, text=text, attachments=atts or None)
+            final_mid = extract_mid(resp)
+
+    if final_mid:
+        user_main_msg_id[user_id] = final_mid
+    return final_mid
 
 
 # ---------------------------------------------------------------------------
@@ -132,24 +145,20 @@ async def _show_scheduled_for_user(bot, update: dict, user_id: int) -> None:
         return
     if len(folder_counts) == 1:
         folder_id = list(folder_counts.keys())[0]
-        # _show_list отправляет своё сообщение — передаём msg_mid для редактирования
         msg_mid = bot.extract_message_id(update)
         old_mid = user_main_msg_id.get(user_id)
         target_mid = msg_mid or old_mid
-        await _show_list(bot, target_mid, folder_id, chat_id=chat_id)
-        if target_mid:
-            from state import user_main_msg_id as _ummi
-            _ummi[user_id] = target_mid
+        await _show_list(bot, target_mid, folder_id, user_id, chat_id=chat_id)
         return
     folders = db.get_folders()
     items = [
         btn_callback(
             f"{f['name']} ({folder_counts.get(f['id'], 0)})",
-            f"sched_folder_{f['id']}"
+            f"sched_city|{f['id']}"
         )
         for f in folders if f['id'] in folder_counts
     ]
-    kb = items + [[btn_callback("◀ Главное меню", "back_to_main_menu")]]
+    kb = build_list_kb(items, [btn_callback("◀ Главное меню", "back_to_main_menu")])
     await open_menu(bot, update, user_id, "🏙 Выберите город:", kb)
 
 
@@ -182,7 +191,7 @@ def register(dp: MaxDispatcher) -> None:
 
         if len(folder_counts) == 1:
             folder_id = list(folder_counts.keys())[0]
-            await _show_list(bot, None, folder_id, chat_id=chat_id)
+            await _show_list(bot, None, folder_id, user_id, chat_id=chat_id)
             return
 
         folders = db.get_folders()
@@ -202,7 +211,7 @@ def register(dp: MaxDispatcher) -> None:
         payload = bot.extract_callback_data(update) or ""
         folder_id = payload.split("|")[1]
         msg_mid   = bot.extract_message_id(update)
-        await _show_list(bot, msg_mid, folder_id)
+        await _show_list(bot, msg_mid, folder_id, user_id)
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("view_scheduled|")
@@ -277,11 +286,11 @@ def register(dp: MaxDispatcher) -> None:
         msg_mid = bot.extract_message_id(update)
         clear_state(user_id)
         user_editing_scheduled_id.pop(user_id, None)
+        chat_id = bot.extract_chat_id(update) or user_id
 
-        if msg_mid:
-            try: await bot.edit_message(msg_mid, "❌ Редактирование отменено.")
-            except Exception: pass
-            delete_message_later(bot, msg_mid, delay=3)
+        final_mid = await edit_or_send(bot, msg_mid, chat_id, "❌ Редактирование отменено.")
+        if final_mid:
+            delete_message_later(bot, final_mid, delay=3)
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("confirm_delete_sched|")
@@ -333,7 +342,13 @@ def register(dp: MaxDispatcher) -> None:
             return
         cb_id   = bot.extract_callback_id(update)
         msg_mid = bot.extract_message_id(update)
-        await _show_list(bot, msg_mid, "all")
+        sched_id = user_editing_scheduled_id.get(user_id)
+        folder_id = "all"
+        if sched_id:
+            sch = db.get_scheduled_by_id(sched_id)
+            if sch and sch.get('folder_id'):
+                folder_id = sch['folder_id']
+        await _show_list(bot, msg_mid, folder_id, user_id)
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("sched_back_to_cities")
@@ -378,6 +393,8 @@ def register(dp: MaxDispatcher) -> None:
         if msg_mid:
             try: await bot.delete_message(msg_mid)
             except Exception: pass
+        from state import user_main_msg_id
+        user_main_msg_id.pop(user_id, None)
         await bot.answer_callback(cb_id)
 
     # ------------------------------------------------------------------

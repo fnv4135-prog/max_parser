@@ -9,6 +9,8 @@
 - Автоконвертация RSS URL (Яндекс, Google News)
 """
 import logging
+import aiohttp
+import ssl
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main
 from database import Database
@@ -56,6 +58,28 @@ def _normalize_rss_url(url: str) -> str:
         if query:
             return f"https://news.google.com/rss/search?q={query}&hl=ru&gl=RU&ceid=RU:ru"
     return url
+
+
+async def _validate_rss_url(url: str) -> tuple:
+    """Проверяет что URL отдаёт валидный RSS. Возвращает (ok, error_text)."""
+    import feedparser
+    try:
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
+        connector = aiohttp.TCPConnector(ssl=ssl_context)
+        headers = {"User-Agent": "Mozilla/5.0"}
+        async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
+            async with session.get(url, timeout=10) as resp:
+                if resp.status != 200:
+                    return False, f"Сервер вернул {resp.status}"
+                text = await resp.text()
+        feed = feedparser.parse(text)
+        if not feed.entries:
+            return False, "RSS лента пуста или не является валидным RSS"
+        return True, None
+    except Exception as e:
+        return False, str(e)
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +578,29 @@ def register(dp: MaxDispatcher) -> None:
             if normalized != value:
                 log.info(f"[RSS] {value} -> {normalized}")
             value = normalized
+
+            # Лимит 10 RSS на город
+            rss_count = db.get_rss_sources_count(folder_id)
+            if rss_count >= 10:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text="❌ Достигнут лимит RSS источников (10) для этого города.",
+                )
+                return True
+
+            # Валидация RSS
+            wait_msg = await bot.send_message(chat_id=chat_id, text="⏳ Проверяю RSS ленту...")
+            wait_mid = extract_mid(wait_msg)
+            ok, err = await _validate_rss_url(value)
+            if wait_mid:
+                try: await bot.delete_message(wait_mid)
+                except Exception: pass
+            if not ok:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ Не удалось подключиться к RSS ленте:\n{err}\n\nПроверьте ссылку и попробуйте снова.",
+                )
+                return True
 
         db.add_source(folder_id, source_type, value, value)
         folder = db.get_folder_by_id(folder_id)

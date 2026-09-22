@@ -237,11 +237,18 @@ def register(dp: MaxDispatcher) -> None:
         city_id = int(payload.split("_")[3])
 
         db.delete_folder(city_id)
+        clear_state(user_id)
 
         msg_mid = bot.extract_message_id(update)
+        folders = db.get_folders()
+        text = "✅ Город удалён.\n\n🏙 Список городов:" if folders else "✅ Город удалён.\n\n📭 Нет добавленных городов."
         if msg_mid:
             try:
-                await bot.edit_message(msg_mid, "✅ Город удалён.")
+                await bot.edit_message(
+                    msg_mid,
+                    text,
+                    attachments=[inline_keyboard(_cities_kb(folders))],
+                )
             except Exception:
                 pass
         await bot.answer_callback(cb_id)

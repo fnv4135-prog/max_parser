@@ -29,7 +29,7 @@ from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import (
-    is_admin, extract_mid,
+    is_admin, extract_mid, edit_or_send,
     post_preview_kb, post_publish_kb,
 )
 from database import Database
@@ -119,19 +119,17 @@ def register(dp: MaxDispatcher) -> None:
 
         clear_state(user_id)
         post = user_current_post.get(user_id)
+        chat_id = bot.extract_chat_id(update) or user_id
 
-        if msg_mid:
-            try:
-                if post:
-                    await bot.edit_message(
-                        msg_mid,
-                        f"📝 <b>Предпросмотр поста</b>\n\n{_text_preview(post.get('text') or '')}\n\nВыберите действие:",
-                        attachments=[inline_keyboard(post_preview_kb(post['id']))],
-                        format="html",
-                    )
-                else:
-                    await bot.edit_message(msg_mid, "❌ Редактирование отменено.")
-            except Exception: pass
+        if post:
+            await edit_or_send(
+                bot, msg_mid, chat_id,
+                f"📝 <b>Предпросмотр поста</b>\n\n{_text_preview(post.get('text') or '')}\n\nВыберите действие:",
+                attachments=[inline_keyboard(post_preview_kb(post['id']))],
+                format="html",
+            )
+        else:
+            await edit_or_send(bot, msg_mid, chat_id, "❌ Редактирование отменено.")
         await bot.answer_callback(cb_id)
 
     @dp.on_message(None)
@@ -377,19 +375,17 @@ def register(dp: MaxDispatcher) -> None:
         clear_state(user_id)
         user_pending_media.pop(user_id, None)
         post = user_current_post.get(user_id)
+        chat_id = bot.extract_chat_id(update) or user_id
 
-        if msg_mid:
-            try:
-                if post:
-                    await bot.edit_message(
-                        msg_mid,
-                        f"📝 <b>Предпросмотр поста</b>\n\n{_text_preview(post.get('text') or '')}\n\nВыберите действие:",
-                        attachments=[inline_keyboard(post_preview_kb(post['id']))],
-                        format="html",
-                    )
-                else:
-                    await bot.edit_message(msg_mid, "❌ Замена медиа отменена.")
-            except Exception: pass
+        if post:
+            await edit_or_send(
+                bot, msg_mid, chat_id,
+                f"📝 <b>Предпросмотр поста</b>\n\n{_text_preview(post.get('text') or '')}\n\nВыберите действие:",
+                attachments=[inline_keyboard(post_preview_kb(post['id']))],
+                format="html",
+            )
+        else:
+            await edit_or_send(bot, msg_mid, chat_id, "❌ Замена медиа отменена.")
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("done_replace_media|")
@@ -583,18 +579,16 @@ def register(dp: MaxDispatcher) -> None:
         cur_sig = user_custom_signature.get(user_id)
         sig_line = (f"\n\n📝 Подпись: {cur_sig[:50]}{'...' if len(cur_sig) > 50 else ''}"
                     if cur_sig else "\n\n📝 Подпись: стандартная")
+        chat_id = bot.extract_chat_id(update) or user_id
 
-        if msg_mid:
-            try:
-                if post:
-                    await bot.edit_message(
-                        msg_mid,
-                        f"Выберите действие:{sig_line}",
-                        attachments=[inline_keyboard(post_publish_kb(post['id']))],
-                    )
-                else:
-                    await bot.edit_message(msg_mid, "❌ Редактирование подписи отменено.")
-            except Exception: pass
+        if post:
+            await edit_or_send(
+                bot, msg_mid, chat_id,
+                f"Выберите действие:{sig_line}",
+                attachments=[inline_keyboard(post_publish_kb(post['id']))],
+            )
+        else:
+            await edit_or_send(bot, msg_mid, chat_id, "❌ Редактирование подписи отменено.")
         await bot.answer_callback(cb_id)
 
     @dp.on_message(None)

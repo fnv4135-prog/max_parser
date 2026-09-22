@@ -1,15 +1,33 @@
 import sqlite3
 import json
+import logging
+
+log = logging.getLogger(__name__)
 from datetime import datetime
 from typing import List, Optional, Dict
 from pathlib import Path
 
 
 class Database:
+    # Миграции реально нужно выполнить один раз за жизнь процесса, а не при
+    # каждом создании Database() - 04.09: jobs.py, autopilot_jobs.py,
+    # handlers/urgent.py и другие создают свой Database() на уровне модуля,
+    # и при импорте всей цепочки на старте init_db() вызывался 13+ раз
+    # подряд для одного и того же файла. Раньше незаметно (миграции -
+    # мгновенная проверка "есть ли колонка"), но первая миграция с реальной
+    # работой (_migrate_posts_fingerprint) это вскрыла - лог показал
+    # "досчитано 472 строк" тринадцать раз подряд. Ключ по абсолютному
+    # пути - на случай, если что-то (тесты, скрипты) создаст Database()
+    # с другим db_path в том же процессе.
+    _migrated_paths: set = set()
+
     def __init__(self, db_path: str = "data/news.db"):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
-        self.init_db()
+        abs_path = str(Path(db_path).resolve())
+        if abs_path not in Database._migrated_paths:
+            self.init_db()
+            Database._migrated_paths.add(abs_path)
 
     def get_conn(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -121,7 +139,17 @@ class Database:
         # Миграции: добавляем недостающие колонки
         self._migrate_posts(cursor)
         self._migrate_scheduled_posts(cursor)
+        self._migrate_sources(cursor)
         self._migrate_initial_data(cursor)
+        self._migrate_stopwords(cursor)
+        self._migrate_bot_messages(cursor)
+        self._migrate_urgent(cursor)
+        self._migrate_autopilot(cursor)
+        self._migrate_ai_model(cursor)
+        self._migrate_dedup(cursor)
+        self._migrate_posts_fingerprint(cursor)
+        self._migrate_channel_cleanup(cursor)
+        self._migrate_circuit_breaker(cursor)
 
         # Индекс на posts.folder_id после миграции
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_folder ON posts(folder_id)')
@@ -144,6 +172,12 @@ class Database:
             """)
         if 'telegraph_url' not in columns:
             cursor.execute("ALTER TABLE posts ADD COLUMN telegraph_url TEXT")
+
+    def _migrate_sources(self, cursor):
+        cursor.execute("PRAGMA table_info(sources)")
+        columns = [col[1] for col in cursor.fetchall()]
+        if 'error_count' not in columns:
+            cursor.execute("ALTER TABLE sources ADD COLUMN error_count INTEGER DEFAULT 0")
 
     def _migrate_scheduled_posts(self, cursor):
         cursor.execute("PRAGMA table_info(scheduled_posts)")
@@ -235,19 +269,23 @@ class Database:
                 media_urls = [image_url]
             # Если есть media_urls — первое пишем и в image_url (для старых мест кода)
             if media_urls and not image_url:
-                image_url = media_urls[0]
+                first = media_urls[0]
+                image_url = first.get('path') if isinstance(first, dict) else first
             media_urls_json = json.dumps(media_urls) if media_urls else None
+
+            from utils.dedup import compute_fingerprint
+            fingerprint = compute_fingerprint(text)
 
             cursor.execute('''
                 INSERT OR IGNORE INTO posts 
-                (post_id, source, source_name, title, text, url, author, image_url, media_urls, published_at, folder_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (post_id, source, source_name, title, text, url, author, image_url, media_urls, published_at, folder_id, fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (post_id, source, source_name, title, text, url, author, image_url,
-                  media_urls_json, published_at, folder_id))
+                  media_urls_json, published_at, folder_id, fingerprint))
             conn.commit()
             return cursor.rowcount > 0
         except Exception as e:
-            print(f"Ошибка добавления поста: {e}")
+            log.error(f"Ошибка добавления поста: {e}")
             return False
         finally:
             conn.close()
@@ -289,9 +327,76 @@ class Database:
     def mark_as_posted(self, post_id: int):
         conn = self.get_conn()
         cursor = conn.cursor()
-        cursor.execute("UPDATE posts SET is_posted = 1 WHERE id = ?", (post_id,))
+        cursor.execute("SELECT folder_id, text FROM posts WHERE id = ?", (post_id,))
+        fp_row = cursor.fetchone()
+        cursor.execute(
+            "UPDATE posts SET is_posted = 1, "
+            "urgent_status = CASE WHEN is_urgent = 1 AND urgent_status = 'new' "
+            "THEN 'published' ELSE urgent_status END "
+            "WHERE id = ?",
+            (post_id,)
+        )
         conn.commit()
         conn.close()
+        if fp_row:
+            self._save_fingerprint(fp_row[0], fp_row[1])
+        self.replace_scheduled_by_post(post_id)
+
+    def replace_scheduled_by_post(self, post_id: int) -> int:
+        """Пост опубликован (откуда угодно -- Срочные, /posts, автопилот) -- если
+        он висел в чьём-то будущем pending-слоте, освобождаем слот и подставляем
+        туда другого кандидата того же города. Если замены не нашлось -- слот
+        удаляется целиком, не остаётся мёртвой записью с уже использованным
+        постом. Возвращает число обработанных слотов."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, folder_id FROM scheduled_posts
+            WHERE post_id = ? AND status = 'pending'
+        """, (post_id,))
+        rows = cursor.fetchall()
+        conn.close()
+
+        handled = 0
+        for scheduled_id, folder_id in rows:
+            candidates = self.get_posts_for_replacement(folder_id, limit=20)
+            replacement = next((c for c in candidates if c.get('text')), None)
+            if replacement:
+                self.update_scheduled_post(
+                    scheduled_id,
+                    post_id=replacement['id'],
+                    text=replacement.get('text'),
+                    image_url=replacement.get('image_url'),
+                    media_list=replacement.get('media_urls'),
+                )
+            else:
+                conn2 = self.get_conn()
+                conn2.execute("DELETE FROM scheduled_posts WHERE id = ?", (scheduled_id,))
+                conn2.commit()
+                conn2.close()
+                log.warning(f"[AUTOPILOT] Слот {scheduled_id} города {folder_id}: "
+                            f"пост {post_id} опубликован, замены не нашлось, слот удалён")
+            handled += 1
+        return handled
+
+    def dismiss_duplicate_urgent(self, post_id: int) -> int:
+        """При решении по одному экземпляру срочной новости (публикация или пропуск)
+        снимает из очереди остальные посты с идентичным текстом -- тот же контент из
+        разных источников/городов (сеть городских порталов дублирует часть новостей
+        по всем городам). Не публикует их, только переводит из 'new' в 'skipped'.
+        Возвращает число затронутых строк."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE posts SET urgent_status = 'skipped' "
+            "WHERE is_urgent = 1 AND urgent_status = 'new' AND id != ? "
+            "AND text = (SELECT text FROM posts WHERE id = ?)",
+            (post_id, post_id)
+        )
+        affected = cursor.rowcount
+        conn.commit()
+        conn.close()
+        return affected
 
     def update_telegraph_url(self, post_id: int, telegraph_url: str):
         """Сохраняет URL Telegraph статьи чтобы переиспользовать её при повторной публикации"""
@@ -335,12 +440,23 @@ class Database:
         """, (f'-{days} days',))
         deleted_images = [row[0] for row in cursor.fetchall()]
 
-        # Удаляем посты
+        # Удаляем опубликованные посты старше days дней
         cursor.execute("""
             DELETE FROM posts
-            WHERE parsed_at < datetime('now', ?)
+            WHERE is_posted = 1 AND parsed_at < datetime('now', ?)
         """, (f'-{days} days',))
-        deleted_posts = cursor.rowcount
+        deleted_posted = cursor.rowcount
+        # Удаляем непрочитанные посты старше 7 дней (кроме тех, что ещё pending в плане)
+        cursor.execute("""
+            DELETE FROM posts
+            WHERE is_posted = 0 AND parsed_at < datetime('now', '-7 days')
+            AND id NOT IN (
+                SELECT post_id FROM scheduled_posts
+                WHERE status = 'pending' AND post_id IS NOT NULL
+            )
+        """)
+        deleted_unread = cursor.rowcount
+        deleted_posts = deleted_posted + deleted_unread
 
         # Удаляем завершённые scheduled_posts старше N дней
         cursor.execute("""
@@ -357,13 +473,42 @@ class Database:
         """, (f'-{days} days',))
         deleted_history = cursor.rowcount
 
+        # Лимит 150 непрочитанных постов на город на каждый тип источника
+        cursor.execute("SELECT DISTINCT folder_id, source FROM posts WHERE is_posted = 0 AND folder_id IS NOT NULL")
+        folder_sources = [(row[0], row[1]) for row in cursor.fetchall()]
+        deleted_over_limit = 0
+        for folder_id, source in folder_sources:
+            cursor.execute("""
+                DELETE FROM posts
+                WHERE folder_id = ? AND source = ? AND is_posted = 0
+                AND id NOT IN (
+                    SELECT id FROM posts
+                    WHERE folder_id = ? AND source = ? AND is_posted = 0
+                    ORDER BY parsed_at DESC
+                    LIMIT 150
+                )
+                AND id NOT IN (
+                    SELECT post_id FROM scheduled_posts
+                    WHERE status = 'pending' AND post_id IS NOT NULL
+                )
+            """, (folder_id, source, folder_id, source))
+            deleted_over_limit += cursor.rowcount
+
+        # Отпечатки для дедупликации - своя ретеншен-политика (14 дней),
+        # не зависит от параметра days (тот регулирует хранение самих постов)
+        cursor.execute(
+            "DELETE FROM post_fingerprints WHERE posted_at < datetime('now', '-14 days')"
+        )
+        deleted_fingerprints = cursor.rowcount
+
         conn.commit()
         conn.close()
         return {
-            'posts': deleted_posts,
+            'posts': deleted_posts + deleted_over_limit,
             'scheduled': deleted_scheduled,
             'history': deleted_history,
-            'images': deleted_images
+            'images': deleted_images,
+            'fingerprints': deleted_fingerprints
         }
 
     def get_protected_media_paths(self) -> set:
@@ -378,6 +523,774 @@ class Database:
         paths = {row[0] for row in cursor.fetchall()}
         conn.close()
         return paths
+
+    def _migrate_stopwords(self, cursor):
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS stop_words (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                word TEXT UNIQUE NOT NULL
+            )
+        """)
+
+    def _migrate_bot_messages(self, cursor):
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS bot_messages (
+                key TEXT PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                message_id TEXT NOT NULL,
+                updated_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+
+    def _migrate_urgent(self, cursor):
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS urgent_words (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                word TEXT UNIQUE NOT NULL
+            )
+        """)
+        for col, default in [('is_urgent', '0'), ('urgent_status', "''"), ('urgent_word', "''")]:
+            try:
+                cursor.execute(f"ALTER TABLE posts ADD COLUMN {col} TEXT DEFAULT {default}")
+            except Exception:
+                pass
+
+    def _migrate_ai_model(self, cursor):
+        """Отметка, каким ИИ-классификатором проверен пост - в отличие от
+        ai_reject_reason (пишется только при отказе), это поле пишется при ЛЮБОМ
+        вердикте модели, чтобы отличать "прошёл проверку" от "ещё не проверялся".
+        14.08, часть работы над фоновой доклассификацией резерва для "Заменить"."""
+        try:
+            cursor.execute("ALTER TABLE posts ADD COLUMN ai_model TEXT DEFAULT NULL")
+        except Exception:
+            pass
+
+    def _migrate_dedup(self, cursor):
+        """Отпечатки опубликованных постов - защита от повторной публикации
+        буквально того же события другим источником или спустя время (не рерайт,
+        а прям тот же текст). 25.08, см. utils/dedup.py для нормализации и хэша.
+        Своя ретеншен-политика на 14 дней, отдельная от 3-дневной для posts -
+        отпечаток весит байты, есть смысл хранить дольше самих постов."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS post_fingerprints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL,
+                posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fingerprints_lookup "
+            "ON post_fingerprints(folder_id, fingerprint)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fingerprints_cleanup "
+            "ON post_fingerprints(posted_at)"
+        )
+
+    def _migrate_posts_fingerprint(self, cursor):
+        """04.09: закрывает дыру в дедупе - post_fingerprints знает только про
+        РЕШЁННЫЕ посты (опубликован/заменён/скипнут в срочных), а несколько
+        источников часто приносят один и тот же текст ДО того, как хоть один
+        из них решён - тогда post_fingerprints ещё пуст для этого текста, все
+        копии проходят входной чек чисто и годами лежат в posts как разные
+        "свежие" кандидаты. Обнаружено эмпирически - 200 групп дублей на 4219
+        постах с отпечатком на живой базе. Дальше уникальность (folder_id,
+        fingerprint) гарантирует сама БД, а не память о вызове post_is_duplicate
+        в каждом новом месте кода (включая будущую автопубликацию срочных).
+
+        Порядок ниже принципиален: UNIQUE INDEX нельзя создать поверх уже
+        существующих дублей - индекс упадёт и уронит весь старт процесса.
+        Сначала досчитываем колонку, потом чистим найденные дубли, только
+        потом создаём индекс. На уже чистой базе шаги 2 и 3 ничего не находят -
+        идемпотентно, безопасно гонять на каждом рестарте."""
+        cursor.execute("PRAGMA table_info(posts)")
+        columns = [col[1] for col in cursor.fetchall()]
+        if 'fingerprint' not in columns:
+            cursor.execute("ALTER TABLE posts ADD COLUMN fingerprint TEXT")
+
+        cursor.execute(
+            "SELECT id, text FROM posts WHERE fingerprint IS NULL AND text IS NOT NULL"
+        )
+        to_backfill = cursor.fetchall()
+        if to_backfill:
+            from utils.dedup import compute_fingerprint
+            for post_id, text in to_backfill:
+                fp = compute_fingerprint(text)
+                if fp:
+                    cursor.execute("UPDATE posts SET fingerprint = ? WHERE id = ?", (fp, post_id))
+            log.info(f"[MIGRATE] posts.fingerprint: досчитано {len(to_backfill)} строк")
+
+        cursor.execute("""
+            SELECT folder_id, fingerprint, GROUP_CONCAT(id) FROM posts
+            WHERE fingerprint IS NOT NULL
+            GROUP BY folder_id, fingerprint
+            HAVING COUNT(*) > 1
+        """)
+        dupe_groups = cursor.fetchall()
+        for folder_id, fp, ids_csv in dupe_groups:
+            ids = [int(x) for x in ids_csv.split(',')]
+            placeholders = ','.join('?' * len(ids))
+            cursor.execute(
+                f"SELECT DISTINCT post_id FROM scheduled_posts "
+                f"WHERE status='pending' AND post_id IN ({placeholders})",
+                ids
+            )
+            protected = {row[0] for row in cursor.fetchall()}
+            if protected:
+                losers = [i for i in ids if i not in protected]
+                survivors = protected
+            else:
+                cursor.execute(
+                    f"SELECT id FROM posts WHERE id IN ({placeholders}) "
+                    f"ORDER BY is_posted DESC, (ai_model IS NOT NULL) DESC, parsed_at ASC",
+                    ids
+                )
+                ordered = [row[0] for row in cursor.fetchall()]
+                survivors = {ordered[0]}
+                losers = ordered[1:]
+            for loser_id in losers:
+                cursor.execute("DELETE FROM posts WHERE id = ?", (loser_id,))
+            if losers:
+                cursor.execute(
+                    "INSERT INTO post_fingerprints (folder_id, fingerprint) VALUES (?, ?)",
+                    (folder_id, fp)
+                )
+                log.info(
+                    f"[MIGRATE] дедуп живого пула: folder={folder_id}, "
+                    f"отпечаток={fp[:12]}..., оставлены {sorted(survivors)}, удалены {losers}"
+                )
+
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_folder_fingerprint_unique "
+            "ON posts(folder_id, fingerprint) WHERE fingerprint IS NOT NULL"
+        )
+
+    def post_is_duplicate(self, folder_id: int, text: str, exclude_post_id: str = None) -> bool:
+        """True если пост с таким же (нормализованным) текстом уже был
+        опубликован в этой папке за последние 14 дней (post_fingerprints),
+        ИЛИ уже лежит в пуле прямо сейчас независимо от статуса решения -
+        04.09, вторая проверка закрывает дыру на входе, до того как UNIQUE
+        INDEX на posts успеет сработать сам по себе; экономит скачивание
+        медиа и вызов ollama на заведомом дубле. exclude_post_id - не считать
+        совпадением сам этот пост при повторном парсинге уже сохранённого
+        сообщения. Короткие тексты (см. MIN_WORDS_FOR_FINGERPRINT в
+        utils/dedup.py) не фингерпринтятся вообще - шаблонные рубрики вида
+        "Доброе утро, Вологда!" не должны считаться дублями, даже повторяясь
+        изо дня в день."""
+        from utils.dedup import compute_fingerprint
+        fp = compute_fingerprint(text)
+        if not fp:
+            return False
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT 1 FROM post_fingerprints WHERE folder_id = ? AND fingerprint = ? LIMIT 1",
+            (folder_id, fp)
+        )
+        if cursor.fetchone():
+            conn.close()
+            return True
+        query = "SELECT 1 FROM posts WHERE folder_id = ? AND fingerprint = ?"
+        params = [folder_id, fp]
+        if exclude_post_id is not None:
+            query += " AND post_id != ?"
+            params.append(exclude_post_id)
+        query += " LIMIT 1"
+        cursor.execute(query, params)
+        row = cursor.fetchone()
+        conn.close()
+        return row is not None
+
+    def _save_fingerprint(self, folder_id: int, text: str):
+        """Вызывается из mark_as_posted при подтверждённой публикации -
+        не в момент выбора в план, а в момент, когда пост реально ушёл."""
+        from utils.dedup import compute_fingerprint
+        fp = compute_fingerprint(text)
+        if not fp:
+            return
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO post_fingerprints (folder_id, fingerprint) VALUES (?, ?)",
+            (folder_id, fp)
+        )
+        conn.commit()
+        conn.close()
+
+    def _migrate_autopilot(self, cursor):
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS admin_chats (
+                user_id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL
+            )
+        """)
+        # Таблица для хранения mid сообщений сводки
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS autopilot_summary_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                folder_id INTEGER NOT NULL,
+                mid TEXT NOT NULL,
+                UNIQUE(user_id, folder_id)
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS autopilot_settings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER UNIQUE NOT NULL,
+                is_enabled INTEGER DEFAULT 0,
+                posts_per_day INTEGER DEFAULT 5,
+                slots TEXT DEFAULT '[]',
+                plan_time TEXT DEFAULT '08:00',
+                report_time TEXT DEFAULT '09:00',
+                FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE CASCADE
+            )
+        """)
+        # Миграция: добавляем report_time если нет
+        try:
+            cursor.execute("ALTER TABLE autopilot_settings ADD COLUMN report_time TEXT DEFAULT '09:00'")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Автопилот
+    # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Срочные новости
+    # ------------------------------------------------------------------
+
+    def get_post_by_source_id(self, post_id: str) -> Optional[Dict]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM posts WHERE post_id = ?", (post_id,))
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        columns = [desc[0] for desc in cursor.description]
+        item = dict(zip(columns, row))
+        if item.get('media_urls'):
+            try:
+                item['media_urls'] = json.loads(item['media_urls'])
+            except Exception:
+                pass
+        return item
+
+    def get_urgent_words(self) -> List[str]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT word FROM urgent_words ORDER BY word")
+        rows = cursor.fetchall()
+        conn.close()
+        return [r[0] for r in rows]
+
+    def add_urgent_word(self, word: str) -> bool:
+        conn = self.get_conn()
+        try:
+            conn.execute("INSERT INTO urgent_words (word) VALUES (?)", (word.lower().strip(),))
+            conn.commit()
+            return True
+        except Exception:
+            return False
+        finally:
+            conn.close()
+
+    def remove_urgent_word(self, word: str) -> bool:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM urgent_words WHERE word = ?", (word.lower().strip(),))
+        conn.commit()
+        deleted = cursor.rowcount > 0
+        conn.close()
+        return deleted
+
+    def post_has_urgent_words(self, text: str) -> Optional[str]:
+        if not text:
+            return None
+        words = self.get_urgent_words()
+        text_lower = text.lower()
+        for word in words:
+            if word in text_lower:
+                return word
+        return None
+
+    def mark_post_urgent(self, post_id: int, urgent_word: str):
+        conn = self.get_conn()
+        conn.execute(
+            "UPDATE posts SET is_urgent=1, urgent_status='new', urgent_word=? WHERE id=?",
+            (urgent_word, post_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def set_ai_reject_reason(self, post_id: int, reason: str):
+        conn = self.get_conn()
+        conn.execute(
+            "UPDATE posts SET ai_reject_reason=? WHERE id=?",
+            (reason, post_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def set_ai_model(self, post_id: int, model: str):
+        """Отмечает пост как проверенный ИИ-фильтром (успешно получен вердикт,
+        независимо от того, какой) - отличает "проверен и прошёл" от "ещё не
+        проверялся" (у обоих ai_reject_reason пуст)."""
+        conn = self.get_conn()
+        conn.execute(
+            "UPDATE posts SET ai_model=? WHERE id=?",
+            (model, post_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def get_next_urgent_post(self, after_parsed_at: str = None, after_id: int = None) -> Optional[Dict]:
+        """Следующий срочный пост в очереди (status='new'). Без anchor -- самый
+        новый (точка входа в раздел). С anchor -- первый строго старше
+        (parsed_at, id) anchor'а. Keyset-навигация: не зависит от того, сколько
+        новых срочных прилетело в очередь между вызовами -- работает от
+        конкретной строки, не от позиции в списке (см. баг с дрейфом индекса,
+        27.07.2026)."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        if after_parsed_at is None:
+            cursor.execute("""
+                SELECT * FROM posts WHERE is_urgent=1 AND urgent_status='new'
+                ORDER BY parsed_at DESC, id DESC LIMIT 1
+            """)
+        else:
+            cursor.execute("""
+                SELECT * FROM posts WHERE is_urgent=1 AND urgent_status='new'
+                  AND (parsed_at < ? OR (parsed_at = ? AND id < ?))
+                ORDER BY parsed_at DESC, id DESC LIMIT 1
+            """, (after_parsed_at, after_parsed_at, after_id))
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        columns = [d[0] for d in cursor.description]
+        item = dict(zip(columns, row))
+        if item.get('media_urls'):
+            try:
+                item['media_urls'] = json.loads(item['media_urls'])
+            except (json.JSONDecodeError, TypeError):
+                pass
+        return item
+
+    def get_urgent_posts(self, status: str = 'new') -> List[Dict]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM posts WHERE is_urgent=1 AND urgent_status=? ORDER BY parsed_at DESC",
+            (status,)
+        )
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            item = dict(zip(columns, row))
+            if item.get('media_urls'):
+                try:
+                    item['media_urls'] = json.loads(item['media_urls'])
+                except Exception:
+                    pass
+            result.append(item)
+        return result
+
+    def get_urgent_count(self) -> int:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM posts WHERE is_urgent=1 AND urgent_status='new'")
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    def get_urgent_count_recent(self, minutes: int = 30) -> int:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM posts WHERE is_urgent=1 AND urgent_status='new' "
+            "AND parsed_at >= datetime('now', ?)",
+            (f'-{minutes} minutes',)
+        )
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    def set_urgent_status(self, post_id: int, status: str):
+        conn = self.get_conn()
+        conn.execute("UPDATE posts SET urgent_status=? WHERE id=?", (status, post_id))
+        conn.commit()
+        conn.close()
+
+    # ------------------------------------------------------------------
+    # Стоп-слова
+    # ------------------------------------------------------------------
+
+    def get_stop_words(self) -> List[str]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT word FROM stop_words ORDER BY word")
+        rows = cursor.fetchall()
+        conn.close()
+        return [r[0] for r in rows]
+
+    def add_stop_word(self, word: str) -> bool:
+        conn = self.get_conn()
+        try:
+            conn.execute("INSERT INTO stop_words (word) VALUES (?)", (word.lower().strip(),))
+            conn.commit()
+            return True
+        except Exception:
+            return False
+        finally:
+            conn.close()
+
+    def remove_stop_word(self, word: str) -> bool:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM stop_words WHERE word = ?", (word.lower().strip(),))
+        conn.commit()
+        deleted = cursor.rowcount > 0
+        conn.close()
+        return deleted
+
+    def post_has_stop_words(self, text: str) -> Optional[str]:
+        if not text:
+            return None
+        words = self.get_stop_words()
+        text_lower = text.lower()
+        for word in words:
+            if word in text_lower:
+                return word
+        return None
+
+    def save_bot_message(self, key: str, chat_id: int, message_id: str):
+        conn = self.get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_messages (key, chat_id, message_id) VALUES (?, ?, ?)",
+            (key, chat_id, message_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def get_bot_message(self, key: str) -> Optional[Dict]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT chat_id, message_id FROM bot_messages WHERE key=?", (key,))
+        row = cursor.fetchone()
+        conn.close()
+        return {'chat_id': row[0], 'message_id': row[1]} if row else None
+
+    def delete_bot_message(self, key: str):
+        conn = self.get_conn()
+        conn.execute("DELETE FROM bot_messages WHERE key=?", (key,))
+        conn.commit()
+        conn.close()
+
+    def save_admin_chat(self, user_id: int, chat_id: int):
+        conn = self.get_conn()
+        conn.execute("""
+            INSERT INTO admin_chats (user_id, chat_id)
+            VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id
+        """, (user_id, chat_id))
+        conn.commit()
+        conn.close()
+
+    def get_admin_chat(self, user_id: int) -> Optional[int]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT chat_id FROM admin_chats WHERE user_id=?", (user_id,))
+        row = cursor.fetchone()
+        conn.close()
+        return row[0] if row else None
+
+    def save_summary_mid(self, user_id: int, folder_id: int, mid: str):
+        conn = self.get_conn()
+        conn.execute("""
+            INSERT INTO autopilot_summary_messages (user_id, folder_id, mid)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id, folder_id) DO UPDATE SET mid=excluded.mid
+        """, (user_id, folder_id, mid))
+        conn.commit()
+        conn.close()
+
+    def get_summary_mid(self, user_id: int, folder_id: int) -> Optional[str]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT mid FROM autopilot_summary_messages WHERE user_id=? AND folder_id=?",
+            (user_id, folder_id)
+        )
+        row = cursor.fetchone()
+        conn.close()
+        return row[0] if row else None
+
+    def get_all_summary_mids(self, folder_id: int) -> List[Dict]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT user_id, mid FROM autopilot_summary_messages WHERE folder_id=?",
+            (folder_id,)
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [{'user_id': r[0], 'mid': r[1]} for r in rows]
+
+    def get_autopilot_settings(self, folder_id: int) -> Optional[Dict]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM autopilot_settings WHERE folder_id = ?", (folder_id,)
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+        columns = [desc[0] for desc in cursor.description]
+        result = dict(zip(columns, row))
+        result['slots'] = json.loads(result['slots'])
+        return result
+
+    def save_autopilot_settings(self, folder_id: int, is_enabled: int = None,
+                                 posts_per_day: int = None, slots: list = None,
+                                 plan_time: str = None, report_time: str = None):
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM autopilot_settings WHERE folder_id = ?", (folder_id,)
+        )
+        exists = cursor.fetchone()
+        if not exists:
+            cursor.execute(
+                "INSERT INTO autopilot_settings (folder_id) VALUES (?)", (folder_id,)
+            )
+            conn.commit()
+        updates = []
+        values = []
+        if is_enabled is not None:
+            updates.append("is_enabled = ?"); values.append(is_enabled)
+        if posts_per_day is not None:
+            updates.append("posts_per_day = ?"); values.append(posts_per_day)
+        if slots is not None:
+            updates.append("slots = ?"); values.append(json.dumps(slots))
+        if plan_time is not None:
+            updates.append("plan_time = ?"); values.append(plan_time)
+        if report_time is not None:
+            updates.append("report_time = ?"); values.append(report_time)
+        if updates:
+            values.append(folder_id)
+            cursor.execute(
+                f"UPDATE autopilot_settings SET {', '.join(updates)} WHERE folder_id = ?",
+                values
+            )
+            conn.commit()
+        conn.close()
+
+    def get_all_autopilot_settings(self) -> List[Dict]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM autopilot_settings WHERE is_enabled = 1")
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            item = dict(zip(columns, row))
+            item['slots'] = json.loads(item['slots'])
+            result.append(item)
+        return result
+
+    def get_ai_pool_count(self, folder_id: int) -> int:
+        """Сколько уже проверенных ИИ-фильтром и одобренных постов доступно для
+        этого города прямо сейчас (не в плане, не отклонены) - размер готового
+        пула, из которого мгновенно берут "Заменить" и будущее переформирование."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT COUNT(*) FROM posts
+            WHERE folder_id = ? AND is_posted = 0
+              AND ai_model IS NOT NULL
+              AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
+              AND id NOT IN (
+                  SELECT post_id FROM scheduled_posts
+                  WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+              )
+        """, (folder_id, folder_id))
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    def get_unclassified_posts_for_autopilot(self, folder_id: int, limit: int = 50) -> List[Dict]:
+        """Посты, которые ИИ-фильтр ещё вообще не видел (ai_model IS NULL) -
+        отдельно от get_posts_for_autopilot, чтобы фоновая доливка пула
+        (replenish_ai_pool) не тратила выборку на уже одобренные посты,
+        которые и так уже учтены в get_ai_pool_count."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM posts
+            WHERE folder_id = ? AND is_posted = 0
+              AND ai_model IS NULL
+              AND text IS NOT NULL
+              AND TRIM(text, ' ' || char(9) || char(10) || char(13)) <> ''
+              AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
+              AND id NOT IN (
+                  SELECT post_id FROM scheduled_posts
+                  WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+              )
+            ORDER BY parsed_at DESC
+            LIMIT ?
+        """, (folder_id, folder_id, limit))
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            item = dict(zip(columns, row))
+            if item.get('media_urls'):
+                try:
+                    item['media_urls'] = json.loads(item['media_urls'])
+                except Exception:
+                    pass
+            result.append(item)
+        return result
+
+    def get_posts_for_autopilot(self, folder_id: int, limit: int = 50) -> List[Dict]:
+        """Свежие непрочитанные посты для автопилота."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM posts
+            WHERE folder_id = ? AND is_posted = 0
+              AND text IS NOT NULL
+              AND TRIM(text, ' ' || char(9) || char(10) || char(13)) <> ''
+              AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
+              AND id NOT IN (
+                  SELECT post_id FROM scheduled_posts
+                  WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+              )
+            ORDER BY parsed_at DESC
+            LIMIT ?
+        """, (folder_id, folder_id, limit))
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            item = dict(zip(columns, row))
+            if item.get('media_urls'):
+                try:
+                    item['media_urls'] = json.loads(item['media_urls'])
+                except Exception:
+                    pass
+            result.append(item)
+        return result
+
+    def get_posts_for_replacement(self, folder_id: int, limit: int = 100) -> List[Dict]:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT p.* FROM posts p
+            WHERE p.folder_id = ?
+              AND p.is_posted = 0
+              AND p.text IS NOT NULL
+              AND TRIM(p.text, ' ' || char(9) || char(10) || char(13)) <> ''
+              AND (p.ai_reject_reason IS NULL OR p.ai_reject_reason = '')
+              AND p.id NOT IN (
+                  SELECT post_id FROM scheduled_posts
+                  WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+              )
+            ORDER BY (p.ai_model IS NULL) ASC, RANDOM()
+            LIMIT ?
+        """, (folder_id, folder_id, limit))
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            item = dict(zip(columns, row))
+            if item.get('media_urls'):
+                try:
+                    item['media_urls'] = json.loads(item['media_urls'])
+                except Exception:
+                    pass
+            result.append(item)
+        return result
+
+    def update_scheduled_post(self, scheduled_id: int, post_id: int,
+                               text: str, image_url: str, media_list):
+        import json as _json
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE scheduled_posts
+            SET post_id = ?, text = ?, image_url = ?, media_list = ?
+            WHERE id = ?
+        """, (
+            post_id,
+            text,
+            image_url,
+            _json.dumps(media_list) if isinstance(media_list, list) else media_list,
+            scheduled_id
+        ))
+        conn.commit()
+        conn.close()
+
+    def get_scheduled_slots_today(self, folder_id: int, target_date: str = None) -> List[str]:
+        """Возвращает занятые слоты (МСК) для города на указанную дату (или сегодня)."""
+        from datetime import datetime, timedelta
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        now_msk = datetime.utcnow() + timedelta(hours=3)
+        if not target_date:
+            target_date = now_msk.strftime("%Y-%m-%d")
+        cursor.execute("""
+            SELECT scheduled_at FROM scheduled_posts
+            WHERE folder_id = ? AND status = 'pending'
+            AND date(datetime(scheduled_at, '+3 hours')) = ?
+        """, (folder_id, target_date))
+        rows = cursor.fetchall()
+        conn.close()
+        slots = []
+        for row in rows:
+            try:
+                dt_utc = datetime.strptime(row[0][:16], "%Y-%m-%d %H:%M")
+                dt_msk = dt_utc + timedelta(hours=3)
+                slots.append(dt_msk.strftime("%H:%M"))
+            except Exception:
+                pass
+        return slots
+
+    def get_scheduled_times_today(self, folder_id: int, target_date: str = None) -> list:
+        """Полные datetime UTC уже занятых pending-постов для города на указанную дату."""
+        from datetime import datetime, timedelta
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        now_msk = datetime.utcnow() + timedelta(hours=3)
+        if not target_date:
+            target_date = now_msk.strftime("%Y-%m-%d")
+        cursor.execute("""
+            SELECT scheduled_at FROM scheduled_posts
+            WHERE folder_id = ? AND status = 'pending'
+            AND date(datetime(scheduled_at, '+3 hours')) = ?
+        """, (folder_id, target_date))
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            if not row[0]:
+                continue
+            try:
+                dt = datetime.strptime(row[0][:16], "%Y-%m-%d %H:%M")
+                result.append(dt)
+            except Exception:
+                pass
+        return result
 
     def vacuum(self):
         """Сжимает БД — освобождает место на диске после удалений."""
@@ -460,6 +1373,12 @@ class Database:
     def delete_folder(self, folder_id: int):
         conn = self.get_conn()
         cursor = conn.cursor()
+        cursor.execute("DELETE FROM posts WHERE folder_id = ?", (folder_id,))
+        cursor.execute("DELETE FROM sources WHERE folder_id = ?", (folder_id,))
+        cursor.execute("DELETE FROM autopilot_settings WHERE folder_id = ?", (folder_id,))
+        cursor.execute("DELETE FROM autopilot_summary_messages WHERE folder_id = ?", (folder_id,))
+        cursor.execute("DELETE FROM publish_channels WHERE folder_id = ?", (folder_id,))
+        cursor.execute("DELETE FROM scheduled_posts WHERE folder_id = ?", (folder_id,))
         cursor.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
         conn.commit()
         conn.close()
@@ -505,6 +1424,50 @@ class Database:
         cursor.execute("DELETE FROM sources WHERE id = ?", (source_id,))
         conn.commit()
         conn.close()
+
+    def deactivate_source(self, source_id: int):
+        """Деактивирует источник (is_active=0)."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("UPDATE sources SET is_active=0 WHERE id=?", (source_id,))
+        conn.commit()
+        conn.close()
+
+    def increment_source_error(self, source_id: int, max_errors: int = 5):
+        """Увеличивает счётчик ошибок источника. При достижении max_errors деактивирует его."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("UPDATE sources SET error_count = error_count + 1 WHERE id = ?", (source_id,))
+        cursor.execute("SELECT error_count, value FROM sources WHERE id = ?", (source_id,))
+        row = cursor.fetchone()
+        if row and row[0] >= max_errors:
+            cursor.execute("UPDATE sources SET is_active = 0 WHERE id = ?", (source_id,))
+            import logging
+            logging.getLogger(__name__).warning(
+                f"[RSS] Источник {row[1]} деактивирован после {row[0]} ошибок"
+            )
+        conn.commit()
+        conn.close()
+
+    def reset_source_errors(self, source_id: int):
+        """Сбрасывает счётчик ошибок при успешном парсинге."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("UPDATE sources SET error_count = 0 WHERE id = ?", (source_id,))
+        conn.commit()
+        conn.close()
+
+    def get_rss_sources_count(self, folder_id: int) -> int:
+        """Возвращает количество активных RSS источников для города."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM sources WHERE folder_id = ? AND type = 'rss' AND is_active = 1",
+            (folder_id,)
+        )
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
 
     # ==================== КАНАЛЫ ПУБЛИКАЦИИ ====================
     def add_publish_channel(self, folder_id: int, channel_id: str, channel_name: str = None,
@@ -624,15 +1587,23 @@ class Database:
         conn.close()
         return posts
 
-    def get_scheduled_by_folder(self, folder_id: int) -> List[Dict]:
-        """Получить запланированные посты для конкретного города"""
+    def get_scheduled_by_folder(self, folder_id: int, target_date: str = None) -> List[Dict]:
+        """Получить запланированные посты для конкретного города, опционально за дату (МСК)."""
         conn = self.get_conn()
         cursor = conn.cursor()
-        cursor.execute('''
-            SELECT * FROM scheduled_posts 
-            WHERE status = 'pending' AND folder_id = ?
-            ORDER BY scheduled_at ASC
-        ''', (folder_id,))
+        if target_date:
+            cursor.execute('''
+                SELECT * FROM scheduled_posts
+                WHERE status = 'pending' AND folder_id = ?
+                AND date(datetime(scheduled_at, '+3 hours')) = ?
+                ORDER BY scheduled_at ASC
+            ''', (folder_id, target_date))
+        else:
+            cursor.execute('''
+                SELECT * FROM scheduled_posts
+                WHERE status = 'pending' AND folder_id = ?
+                ORDER BY scheduled_at ASC
+            ''', (folder_id,))
         columns = [desc[0] for desc in cursor.description]
         posts = []
         for row in cursor.fetchall():
@@ -670,6 +1641,44 @@ class Database:
         conn.commit()
         conn.close()
 
+    def delete_post(self, post_id: int) -> None:
+        """Удаляет пост целиком - строку в posts и, если среди медиа реальный
+        файл на диске (TG-видео, item['type']=='video' с path), сам файл тоже.
+        VK/TG-фото и MAX video-токены - ссылки/id на чужой сервер, физически
+        удалять нечего, трогаем только запись в БД.
+        16.08: используется в cb_replace - пост, с которого сняли "Заменить",
+        удаляется сразу, а не остаётся висеть в posts до часовой cleanup_old_posts.
+        01.09: перед удалением сохраняем отпечаток текста (folder_id + text) -
+        та же таблица post_fingerprints, что и для опубликованных постов
+        (см. mark_as_posted/_save_fingerprint). Раньше отклонённый через
+        "Заменить" пост не оставлял следа и мог прийти повторно от другого
+        источника - теперь любое удаление через delete_post() защищено
+        одинаково, независимо от того, кто и почему его вызвал."""
+        import os
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT folder_id, text, media_urls FROM posts WHERE id = ?", (post_id,))
+        row = cursor.fetchone()
+        if row and row[2]:
+            try:
+                media_urls = json.loads(row[2]) if isinstance(row[2], str) else row[2]
+            except (json.JSONDecodeError, TypeError):
+                media_urls = []
+            if isinstance(media_urls, list):
+                for item in media_urls:
+                    if isinstance(item, dict) and item.get('type') == 'video':
+                        path = item.get('path', '')
+                        if path and os.path.isfile(path):
+                            try:
+                                os.remove(path)
+                            except OSError as e:
+                                log.warning(f"delete_post: не удалось удалить файл {path}: {e}")
+        cursor.execute("DELETE FROM posts WHERE id = ?", (post_id,))
+        conn.commit()
+        conn.close()
+        if row and row[0] is not None and row[1]:
+            self._save_fingerprint(row[0], row[1])
+
     def get_scheduled_by_id(self, scheduled_id: int) -> Optional[Dict]:
         """Получить отложенный пост по ID"""
         conn = self.get_conn()
@@ -705,3 +1714,163 @@ class Database:
         ''', (post_id, channel_id, message_id))
         conn.commit()
         conn.close()
+
+    def _migrate_channel_cleanup(self, cursor):
+        """04.09: журнал попыток удаления сообщений ИЗ КАНАЛА (не записей в
+        БД) старше двух недель - см. scheduler.jobs.cleanup_channel_messages.
+        Не участвует в логике самого удаления (у неё нет своей памяти о
+        прогрессе - каждый прогон заново спрашивает у MAX актуальный список,
+        и само удаление и есть память), это чисто журнал на случай, если
+        что-то пойдёт не так - что и когда реально стёрлось или было бы
+        стёрто в сухом прогоне."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS channel_cleanup_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT NOT NULL,
+                folder_id INTEGER,
+                message_id TEXT NOT NULL,
+                message_timestamp INTEGER,
+                text_preview TEXT,
+                is_dry_run INTEGER NOT NULL,
+                result TEXT NOT NULL,
+                error_detail TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_channel_cleanup_log_channel "
+            "ON channel_cleanup_log(channel_id)"
+        )
+
+    def _migrate_circuit_breaker(self, cursor):
+        """16.09: таблица состояния circuit breaker для защиты от
+        бесконечных запросов при блокировке API (VK Flood Control и т.п.).
+        Хранит состояние (closed/open/half_open), счётчик ошибок подряд,
+        время паузы и время возобновления."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS circuit_breaker_state (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_type TEXT UNIQUE NOT NULL,
+                state TEXT NOT NULL DEFAULT 'closed',
+                consecutive_errors INTEGER DEFAULT 0,
+                opened_at TIMESTAMP,
+                pause_seconds INTEGER DEFAULT 10800,
+                resume_at TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+    def get_all_active_publish_channels(self) -> List[Dict]:
+        """Все настроенные каналы публикации across все города - нужно
+        cleanup_channel_messages, которая работает по всем городам разом,
+        а не по одному folder_id, как get_publish_channels_by_folder."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, folder_id, channel_id, channel_name, channel_username, signature
+            FROM publish_channels WHERE is_active = 1
+        """)
+        columns = [desc[0] for desc in cursor.description]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        conn.close()
+        return rows
+
+    def log_cleanup_attempt(self, channel_id: str, folder_id: int, message_id: str,
+                             message_timestamp: int, text_preview: str,
+                             is_dry_run: bool, result: str, error_detail: str = None) -> None:
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO channel_cleanup_log
+            (channel_id, folder_id, message_id, message_timestamp, text_preview, is_dry_run, result, error_detail)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (channel_id, folder_id, message_id, message_timestamp, text_preview,
+              1 if is_dry_run else 0, result, error_detail))
+        conn.commit()
+        conn.close()
+
+    def get_cleanup_message_status(self, message_id: str) -> dict:
+        """11.09: история попыток удаления ОДНОГО конкретного сообщения -
+        нужно, чтобы не долбить бесконечно то, что стабильно не удаляется
+        (сетевой сбой сам по себе не причина сдаваться - это может быть
+        разово, но если проваливается день за днём - что-то системно не так
+        с этим конкретным сообщением, и дальнейшие попытки только копят шум).
+        already_gave_up=True - решение "сдаться" уже было принято раньше,
+        не пытаемся снова и не логируем повторно каждый день."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT MIN(CASE WHEN result='error' THEN created_at END) AS first_error,
+                   SUM(CASE WHEN result='error' THEN 1 ELSE 0 END) AS error_count,
+                   SUM(CASE WHEN result='gave_up' THEN 1 ELSE 0 END) AS gave_up_count
+            FROM channel_cleanup_log
+            WHERE message_id = ?
+        """, (message_id,))
+        row = cursor.fetchone()
+        conn.close()
+        return {
+            "first_error_at": row[0],
+            "error_count": row[1] or 0,
+            "already_gave_up": bool(row[2]),
+        }
+
+    # ─── Circuit Breaker ────────────────────────────────────────────
+
+    def get_circuit_breaker_state(self, source_type: str) -> Dict:
+        """Получить текущее состояние circuit breaker для типа источника."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT state, consecutive_errors, opened_at, pause_seconds, resume_at "
+            "FROM circuit_breaker_state WHERE source_type = ?",
+            (source_type,)
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return {
+                "state": "closed",
+                "consecutive_errors": 0,
+                "opened_at": None,
+                "pause_seconds": 10800,
+                "resume_at": None,
+            }
+        return {
+            "state": row[0],
+            "consecutive_errors": row[1],
+            "opened_at": row[2],
+            "pause_seconds": row[3],
+            "resume_at": row[4],
+        }
+
+    def update_circuit_breaker(self, source_type: str, state: str,
+                                consecutive_errors: int, pause_seconds: int,
+                                opened_at: str = None, resume_at: str = None) -> None:
+        """Обновить состояние circuit breaker (INSERT OR REPLACE)."""
+        conn = self.get_conn()
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO circuit_breaker_state
+                (source_type, state, consecutive_errors, pause_seconds, opened_at, resume_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(source_type) DO UPDATE SET
+                state = excluded.state,
+                consecutive_errors = excluded.consecutive_errors,
+                pause_seconds = excluded.pause_seconds,
+                opened_at = excluded.opened_at,
+                resume_at = excluded.resume_at,
+                updated_at = CURRENT_TIMESTAMP
+        """, (source_type, state, consecutive_errors, pause_seconds, opened_at, resume_at))
+        conn.commit()
+        conn.close()
+
+    def reset_circuit_breaker(self, source_type: str) -> None:
+        """Сбросить circuit breaker в закрытое состояние."""
+        self.update_circuit_breaker(
+            source_type=source_type,
+            state="closed",
+            consecutive_errors=0,
+            pause_seconds=10800,
+            opened_at=None,
+            resume_at=None,
+        )

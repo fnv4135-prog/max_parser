@@ -51,6 +51,21 @@ class FolderStates:
     waiting_edit_name = "FolderStates:waiting_edit_name"  # Новое название города
 
 
+class StopWordStates:
+    waiting_add = "StopWordStates:waiting_add"
+
+
+class UrgentStates:
+    waiting_edit_text = "UrgentStates:waiting_edit_text"  # Редактирование текста срочного поста
+
+
+class AutopilotStates:
+    waiting_slots     = "AutopilotStates:waiting_slots"      # Ввод слотов времени
+    waiting_posts_per_day = "AutopilotStates:waiting_posts_per_day"  # Кол-во постов в день
+    waiting_plan_time = "AutopilotStates:waiting_plan_time"  # Время формирования плана
+    waiting_edit_text = "AutopilotStates:waiting_edit_text"  # Редактирование текста поста
+
+
 class AdStates:
     waiting_text     = "AdStates:waiting_text"      # Текст рекламы
     waiting_media    = "AdStates:waiting_media"     # Медиа для рекламы
@@ -142,6 +157,7 @@ user_ad_data: Dict[int, dict] = {}
 
 # {user_id: scheduled_post_id} — какой отложенный пост редактируем
 user_editing_scheduled_id: Dict[int, int] = {}
+user_editing_urgent_id: Dict[int, dict] = {}
 
 # ---------------------------------------------------------------------------
 # Вспомогательные данные для SourceStates / ChannelStates / FolderStates
@@ -158,6 +174,9 @@ user_editing_channel: Dict[int, str] = {}
 
 # {user_id: folder_id} — город, который переименовываем
 user_editing_folder: Dict[int, int] = {}
+
+# {user_id: folder_id} — город для которого настраиваем автопилот
+user_autopilot_folder: Dict[int, int] = {}
 
 # ---------------------------------------------------------------------------
 # Временные данные для PostEditStates.waiting_time

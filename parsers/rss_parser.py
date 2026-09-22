@@ -26,10 +26,15 @@ class RSSPost:
         if self.media_urls is None:
             self.media_urls = [self.image_url] if self.image_url else []
 
+log = logging.getLogger(__name__)
+
 class RSSParser:
-    def __init__(self, feed_url: str, source_name: str):
+    MIN_TEXT_LENGTH = 500
+
+    def __init__(self, feed_url: str, source_name: str, fetch_full_text: bool = True):
         self.feed_url = feed_url
         self.source_name = source_name
+        self.fetch_full_text = fetch_full_text
         self.session: Optional[aiohttp.ClientSession] = None
 
     async def __aenter__(self):
@@ -49,27 +54,55 @@ class RSSParser:
         if self.session:
             await self.session.close()
 
-    async def fetch_feed(self) -> List[RSSPost]:
+    async def fetch_feed(self) -> tuple:
+        """Возвращает (posts, has_error). has_error=True если запрос не удался."""
         try:
             async with self.session.get(self.feed_url, timeout=30) as resp:
                 if resp.status != 200:
                     logging.error(f"RSS {self.feed_url} вернул {resp.status}")
-                    return []
+                    return [], True
                 text = await resp.text()
                 feed = feedparser.parse(text)
-                if feed.bozo:
-                    logging.warning(f"Feedparser warning: {feed.bozo_exception}")
+                if feed.bozo and not feed.entries:
+                    logging.warning(f"RSS {self.feed_url} bozo без записей: {feed.bozo_exception}")
+                    return [], True
                 posts = []
                 for entry in feed.entries[:20]:
-                    post = self._entry_to_post(entry)
+                    post = await self._entry_to_post(entry)
                     if post:
                         posts.append(post)
-                return posts
+                return posts, False
         except Exception as e:
             logging.error(f"Ошибка парсинга RSS {self.feed_url}: {e}")
-            return []
+            return [], True
 
-    def _entry_to_post(self, entry) -> Optional[RSSPost]:
+    async def _fetch_full_text(self, url: str):
+        """Получает полный текст статьи по URL через readability."""
+        try:
+            async with self.session.get(url, timeout=15) as resp:
+                if resp.status != 200:
+                    return None
+                html = await resp.text()
+                try:
+                    from readability import Document
+                    doc = Document(html)
+                    text = re.sub(r'<[^>]+>', ' ', doc.summary())
+                    text = re.sub(r'&nbsp;', ' ', text)
+                    text = re.sub(r'&amp;', '&', text)
+                    text = re.sub(r'&lt;', '<', text)
+                    text = re.sub(r'&gt;', '>', text)
+                    text = re.sub(r'&quot;', '"', text)
+                    text = re.sub(r'\s+', ' ', text).strip()
+                    if len(text) > 100:
+                        return text
+                except Exception as e:
+                    log.warning(f"readability failed for {url}: {e}")
+                return None
+        except Exception as e:
+            log.warning(f"Не удалось получить полный текст {url}: {e}")
+            return None
+
+    async def _entry_to_post(self, entry) -> Optional[RSSPost]:
         try:
             post_id = f"rss_{self.source_name}_{entry.get('id', entry.get('link', ''))}"
             title = entry.get('title', 'Без заголовка')
@@ -85,6 +118,14 @@ class RSSParser:
                 text = re.sub(r'\n{3,}', '\n\n', text)
                 text = text.strip()
             url = entry.get('link', '')
+
+            # Получаем полный текст если фид даёт мало
+            if self.fetch_full_text and url and len(text) < self.MIN_TEXT_LENGTH:
+                full_text = await self._fetch_full_text(url)
+                if full_text and len(full_text) > len(text):
+                    text = full_text
+                    log.debug(f"Получен полный текст для {url[:60]}: {len(text)} символов")
+
             # Дата
             published = None
             if 'published_parsed' in entry and entry.published_parsed:
