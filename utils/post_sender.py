@@ -1,0 +1,169 @@
+"""
+utils/post_sender.py — единая логика публикации постов в MAX-каналы.
+
+Особенности MAX API:
+  - Текст и подпись к фото — одно поле text, лимит 4000 символов.
+  - Нет media_group: несколько фото — несколько attachments в одном сообщении.
+  - Медиа загружается через двухшаговый upload (payload) или по URL (если публичный).
+  - Для изображений payload — JSON-объект от MAX после загрузки.
+  - Для видео — токен (строка).
+
+Два сценария отправки:
+  1. Нет медиа, текст ≤ 4000       → обычное сообщение
+  2. Есть медиа, full_text ≤ 4000  → фото(ы) + текст одним сообщением
+"""
+
+import json
+import logging
+import os
+from typing import List, Optional, Union
+
+from max_api import MaxBot, attachment_image, attachment_video
+
+log = logging.getLogger(__name__)
+
+TEXT_LIMIT = 4000
+
+
+# ---------------------------------------------------------------------------
+# Вспомогательные функции
+# ---------------------------------------------------------------------------
+
+def get_media_urls(post: dict) -> List[Union[str, dict]]:
+    """
+    Извлекает список медиа из поста.
+    Элемент может быть:
+      - строка (URL, токен, payload JSON)
+      - dict (например, {"type":"video","id":"..."})
+    """
+    media_urls_raw = post.get('media_urls')
+    if media_urls_raw:
+        try:
+            urls = (json.loads(media_urls_raw)
+                    if isinstance(media_urls_raw, str)
+                    else media_urls_raw)
+            if isinstance(urls, list) and urls:
+                return urls
+        except (json.JSONDecodeError, TypeError):
+            pass
+    image_url = post.get('image_url')
+    return [image_url] if image_url else []
+
+
+def _is_video(item) -> bool:
+    return isinstance(item, dict) and item.get('type') == 'video'
+
+
+def _media_id(item) -> str:
+    if isinstance(item, dict):
+        return item.get('id', item.get('file_id', ''))
+    return str(item) if item else ''
+
+
+# ---------------------------------------------------------------------------
+# Загрузка медиа в MAX (двухшаговая для изображений)
+# ---------------------------------------------------------------------------
+
+async def _upload_item(bot: MaxBot, item: Union[str, dict]) -> Optional[dict]:
+    if isinstance(item, dict):
+        return attachment_image(item)
+
+    if isinstance(item, str):
+        if item.startswith('http'):
+            return attachment_image(item)
+        return attachment_image(item)
+
+    return None
+
+
+async def _upload_all(bot: MaxBot, media_urls: List) -> List[dict]:
+    """Загружает все медиа поста. Максимум 10 вложений. Retry при ошибке."""
+    result = []
+    for item in media_urls[:10]:
+        att = None
+        for attempt in range(2):
+            try:
+                att = await _upload_item(bot, item)
+                if att:
+                    break
+            except Exception as e:
+                log.warning(f"[UPLOAD_ALL] attempt {attempt+1} error: {e}")
+                if attempt == 0:
+                    import asyncio
+                    await asyncio.sleep(1)
+        if att:
+            result.append(att)
+        else:
+            log.warning(f"[UPLOAD_ALL] Не удалось загрузить: {str(item)[:80]}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Главная функция публикации
+# ---------------------------------------------------------------------------
+
+async def send_post(
+    bot: MaxBot,
+    channel_id: int,
+    post: dict,
+    signature: str = None,
+) -> bool:
+    """Публикует пост в MAX-канал. Возвращает True при успехе."""
+    media_urls = get_media_urls(post)
+    text = post.get('text') or ''
+    sig_part = f"\n\n{signature}" if signature else ""
+    full_text = text + sig_part
+
+    log.info(f"[SEND] post_id={post.get('id')}, channel={channel_id}, "
+             f"text_len={len(text)}, full_len={len(full_text)}, media={len(media_urls)}")
+
+    if len(full_text) > TEXT_LIMIT:
+        log.warning(f"[SEND] Пропущен: full_text {len(full_text)} > {TEXT_LIMIT}")
+        return False
+
+    try:
+        if not media_urls:
+            await bot.send_message(chat_id=channel_id, text=full_text,
+                                   format="html", disable_link_preview=True)
+            return True
+
+        attachments = await _upload_all(bot, media_urls)
+        if not attachments:
+            log.warning("[SEND] Медиа не загружено — шлём только текст")
+            await bot.send_message(chat_id=channel_id, text=full_text,
+                                   format="html", disable_link_preview=True)
+            return True
+
+        await bot.send_message(chat_id=channel_id, text=full_text,
+                               attachments=attachments, format="html")
+        return True
+    except Exception as e:
+        log.error(f"[SEND] Ошибка отправки в {channel_id}: {e}")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Предпросмотр медиа в чате администратора
+# ---------------------------------------------------------------------------
+
+async def send_preview_media(
+    bot: MaxBot,
+    chat_id: int,
+    media_urls: List,
+) -> List[str]:
+    """Отправляет медиа в чат админа для предпросмотра. Возвращает список mid."""
+    if not media_urls:
+        return []
+    try:
+        attachments = await _upload_all(bot, media_urls)
+        if not attachments:
+            return []
+        result = await bot.send_message(chat_id=chat_id, text="", attachments=attachments)
+        mid = result.get('message', {}).get('body', {}).get('mid')
+        if mid:
+            log.debug(f"[SEND] preview media sent, mid={mid}")
+            return [str(mid)]
+        return []
+    except Exception as e:
+        log.warning(f"[SEND] send_preview_media error: {e}")
+        return []

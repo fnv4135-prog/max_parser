@@ -1,0 +1,162 @@
+# main.py
+"""
+Точка входа MAX News Parser.
+
+Запуск:
+    python main.py
+
+Остановка:
+    systemctl stop max_news_parser   (или Ctrl+C)
+
+Порядок загрузки:
+    1. Загружаем .env
+    2. Настраиваем логирование
+    3. Создаём MaxBot (старая обёртка для хэндлеров), сохраняем синглтон
+    4. Регистрируем все хэндлеры
+    5. Запускаем APScheduler (в нём используется новый upload через umaxbot)
+    6. Запускаем long polling (блокирует до остановки)
+    7. При остановке — корректно закрываем сессию
+"""
+import asyncio
+import logging
+import os
+import sys
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Настраиваем логирование ДО импорта остальных модулей
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+os.makedirs("logs", exist_ok=True)
+_file_handler = logging.FileHandler("logs/bot_error.log", encoding="utf-8")
+_file_handler.setLevel(logging.INFO)
+_file_handler.setFormatter(logging.Formatter(
+    "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+))
+logging.getLogger().addHandler(_file_handler)
+
+log = logging.getLogger(__name__)
+
+from max_api import MaxBot, MaxDispatcher
+from bot_instance import set_bot
+from config import MAX_TOKEN, ADMIN_ID
+from scheduler.jobs import setup_scheduler
+
+# Хэндлеры — импортируем после логирования и конфига
+from handlers import (
+    start,
+    help,
+    posts,
+    post_edit,
+    post_channels,
+    publish_channels,
+    ad,
+    sources,
+    schedule,
+    parse_now,
+    folders,
+)
+
+
+def _check_config() -> None:
+    """Проверяет наличие обязательных переменных окружения."""
+    errors = []
+    if not MAX_TOKEN:
+        errors.append("MAX_TOKEN не задан в .env")
+    if not ADMIN_ID:
+        errors.append("ADMIN_ID не задан в .env")
+    if errors:
+        for e in errors:
+            log.critical(e)
+        sys.exit(1)
+
+
+def _build_dispatcher(bot: MaxBot) -> MaxDispatcher:
+    """
+    Создаёт диспетчер и регистрирует все хэндлеры.
+
+    Порядок критически важен:
+
+    FSM-модули (on_message None) — первыми:
+      1. post_edit     — waiting_text, waiting_time, waiting_image, waiting_signature
+      2. ad            — waiting_text, waiting_media, waiting_time
+      3. schedule      — waiting_new_time
+
+    Затем остальные команды и callback-хэндлеры:
+      4. post_channels — choose_publish_city → pub_city → pub_ch → publish_now
+      5. publish_channels, sources, folders — управление каналами/источниками
+      6. parse_now, help, start
+
+    Последним — posts: содержит единственный fallback on_message(None)
+    который сбрасывает FSM если пользователь написал что-то неожиданное.
+    """
+    dp = MaxDispatcher(bot)
+
+    # FSM-модули — первыми
+    post_edit.register(dp)
+    ad.register(dp)
+    schedule.register(dp)
+
+    # Callback-модули
+    post_channels.register(dp)
+    publish_channels.register(dp)
+    sources.register(dp)
+    folders.register(dp)
+    parse_now.register(dp)
+    help.register(dp)
+    start.register(dp)
+
+    # posts — последним: fallback on_message + catch_stale_buttons
+    posts.register(dp)
+
+    return dp
+
+
+async def main() -> None:
+    _check_config()
+
+    log.info("=== MAX News Parser запускается ===")
+    log.info(f"ADMIN_ID={ADMIN_ID}")
+
+    bot = MaxBot(token=MAX_TOKEN)
+    await bot.start()
+    set_bot(bot)
+
+    # Проверяем связь с MAX API
+    try:
+        me = await bot.get_me()
+        log.info(f"Бот авторизован: @{me.get('username')} (id={me.get('user_id')})")
+    except Exception as e:
+        log.critical(f"Не удалось подключиться к MAX API: {e}")
+        await bot.close()
+        sys.exit(1)
+
+    # Запускаем планировщик задач (парсинг, отложенные посты)
+    setup_scheduler()
+
+    dp = _build_dispatcher(bot)
+
+    try:
+        await dp.start_polling(
+            timeout=30,
+            allowed_types=[
+                "message_created",
+                "message_callback",
+                "bot_started",
+            ],
+        )
+    finally:
+        log.info("=== MAX News Parser останавливается ===")
+        await bot.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Остановлен вручную (KeyboardInterrupt)")
