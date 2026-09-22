@@ -18,3 +18,4 @@ media/
 # Ручные бэкапы — их заменяет история git
 *.bak
 *.bak_*
+test_vk_token.py
