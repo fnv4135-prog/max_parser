@@ -964,7 +964,6 @@ def register(dp: MaxDispatcher) -> None:
     # ------------------------------------------------------------------
 
     @dp.on_message(None)
-    @dp.on_message(None)
     async def fsm_autopilot_edit(update: dict, bot) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
