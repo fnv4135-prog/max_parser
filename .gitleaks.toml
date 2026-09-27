@@ -1,0 +1,25 @@
+# gitleaks config: default rules + one of our own.
+#
+# Why the extra rule: gitleaks' default rules do not flag a password
+# embedded in a connection URL ("postgresql://user:PASSWORD@host/db").
+# The bot uses SQLite today, but a move to PostgreSQL is planned, and such
+# URLs tend to end up in comments, scripts and docs. The rule closes that gap.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "connection-url-credentials"
+description = "Password embedded in a connection URL (postgresql://user:password@host)"
+regex = '''[a-z][a-z0-9+.-]*://[^\s:/@'"]+:([^\s@'"]{3,})@'''
+secretGroup = 1
+keywords = ["://"]
+
+  # Placeholders that are not secrets: template values and values filled
+  # in from environment variables.
+  [[rules.allowlists]]
+  regexTarget = "secret"
+  regexes = [
+    '''(?i)^(postgres|password|pass|secret|changeme)$''',
+    '''^\$\{?[A-Z_]+\}?$''',
+  ]

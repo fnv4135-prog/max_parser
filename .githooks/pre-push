@@ -1,0 +1,23 @@
+#!/bin/sh
+# Blocks direct pushes to main: every change goes through a branch and a
+# pull request, so it is reviewed and checked before it reaches main.
+#
+# GitHub branch protection would enforce this on the server side, but on the
+# free plan it is available for public repositories only. This hook is the
+# local equivalent. Deliberate bypass: git push --no-verify
+#
+# Git passes one line per ref being pushed:
+#   <local ref> <local sha> <remote ref> <remote sha>
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+        echo "" >&2
+        echo "Direct push to main is blocked." >&2
+        echo "Work in a branch and open a pull request:" >&2
+        echo "    git switch -c feat/short-description" >&2
+        echo "" >&2
+        exit 1
+    fi
+done
+
+exit 0

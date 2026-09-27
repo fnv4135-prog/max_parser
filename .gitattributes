@@ -1,0 +1,4 @@
+# Keep every text file with LF line endings, in the repository and on disk,
+# on any OS. The bot runs on Linux; a Windows editor must not turn files
+# into CRLF. Binary files are detected automatically and left untouched.
+* text=auto eol=lf

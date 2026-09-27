@@ -1,0 +1,2 @@
+# Development and CI tools. Not needed to run the bot.
+ruff==0.16.9
