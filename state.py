@@ -71,7 +71,6 @@ class AdStates:
     waiting_media    = "AdStates:waiting_media"     # Медиа для рекламы
     waiting_city     = "AdStates:waiting_city"      # Выбор города
     waiting_channels = "AdStates:waiting_channels"  # Выбор каналов
-    waiting_time     = "AdStates:waiting_time"      # Время публикации рекламы
 
 
 # ---------------------------------------------------------------------------

@@ -111,7 +111,7 @@ def _build_dispatcher(bot: MaxBot) -> MaxDispatcher:
 
     FSM-модули (on_message None) — первыми:
       1. post_edit     — waiting_text, waiting_time, waiting_image, waiting_signature
-      2. ad            — waiting_text, waiting_media, waiting_time
+      2. ad            — waiting_text, waiting_media
       3. schedule      — waiting_new_time
 
     Затем остальные команды и callback-хэндлеры:
