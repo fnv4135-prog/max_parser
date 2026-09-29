@@ -7,9 +7,12 @@ set up here, before any project module is imported: every test run works on
 its own temporary database and never touches data/news.db of a real bot.
 """
 import os
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -17,3 +20,39 @@ sys.path.insert(0, str(ROOT))
 os.environ["ADMIN_ID"] = "1"
 _workdir = tempfile.mkdtemp(prefix="max_parser_tests_")
 os.chdir(_workdir)
+sys.path.insert(0, str(ROOT / "tests"))    # shared test doubles: tests/fakes.py
+
+
+@pytest.fixture(autouse=True)
+def clean_state_and_db():
+    """Every test starts from empty in-memory state and the same small
+    database: one city with two publish channels."""
+    import state
+    from database import Database
+
+    for name, value in vars(state).items():
+        if name.startswith("user_") and isinstance(value, dict):
+            value.clear()
+    conn = sqlite3.connect(Database().db_path)
+    for table in ("scheduled_posts", "publish_channels", "folders"):
+        conn.execute(f"DELETE FROM {table}")
+    conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
+    conn.executemany(
+        "INSERT INTO publish_channels (folder_id, channel_id, channel_name, signature) VALUES (1, ?, ?, ?)",
+        [("-501", "Канал А", "Подпись А"), ("-502", "Канал Б", None)],
+    )
+    conn.commit()
+    conn.close()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def bot_touches_only_its_own_messages():
+    """MAX refuses to edit or delete a user's message in a dialog. Handlers
+    catch that error, so it would pass unnoticed; this makes it a failure (#36)."""
+    from fakes import FakeBot
+
+    FakeBot.instances.clear()
+    yield
+    denied = [d for bot in FakeBot.instances for d in bot.denied]
+    assert not denied, f"bot tried to change messages it did not send: {denied}"

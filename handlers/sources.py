@@ -558,7 +558,6 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         value = bot.extract_text(update).strip()
-        cmd_mid = bot.extract_message_id(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         if not value:
@@ -606,10 +605,6 @@ def register(dp: MaxDispatcher) -> None:
         folder = db.get_folder_by_id(folder_id)
         type_name = _TYPE_NAMES.get(source_type, source_type)
         icon = _TYPE_ICONS.get(source_type, '')
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         resp = await bot.send_message(
             chat_id=chat_id,

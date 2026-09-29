@@ -131,10 +131,6 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         chat_id = bot.extract_chat_id(update) or user_id
-        cmd_mid = bot.extract_message_id(update)
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
         _ensure_defaults()
         count = db.get_urgent_count()
         if count == 0:
@@ -349,7 +345,6 @@ def register(dp: MaxDispatcher) -> None:
 
         text    = (bot.extract_text(update) or "").strip()
         chat_id = bot.extract_chat_id(update) or user_id
-        cmd_mid = bot.extract_message_id(update)
 
         data       = user_editing_urgent_id.pop(user_id, {})
         post_id    = data.get('post_id')
@@ -368,10 +363,6 @@ def register(dp: MaxDispatcher) -> None:
         except Exception as e:
             log.error(f"[URGENT_FSM] Ошибка UPDATE: {e}")
             return True
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         if prompt_mid:
             try: await bot.delete_message(prompt_mid)

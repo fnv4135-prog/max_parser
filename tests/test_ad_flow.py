@@ -8,7 +8,6 @@ channels -> signature -> preview -> publish or schedule.
 The central promise checked here: what the preview shows is exactly what the
 channels receive.
 """
-import asyncio
 import json
 import sqlite3
 from datetime import datetime
@@ -16,128 +15,7 @@ from datetime import datetime
 import pytest
 
 import handlers.ad as ad
-from max_api import MaxBot, MaxDispatcher
-from state import user_ad_data, user_ad_msg_id, user_state
-
-ADMIN = 1
-CHAT = 100
-
-
-class FakeBot(MaxBot):
-    """MaxBot with the network replaced by a call log. The extract_* helpers
-    are the real ones, so updates are parsed exactly as in production."""
-
-    def __init__(self, fail_channels=()):
-        self.calls = []
-        self.fail_channels = set(fail_channels)
-        self._next_mid = 0
-
-    def _mid(self):
-        self._next_mid += 1
-        return f"mid{self._next_mid}"
-
-    async def send_message(self, chat_id, text, attachments=None, format="html", **kwargs):
-        if chat_id in self.fail_channels:
-            raise RuntimeError("channel is not available")
-        mid = self._mid()
-        self.calls.append(("send", chat_id, text, attachments, mid))
-        return {"message": {"body": {"mid": mid}}}
-
-    async def edit_message(self, message_id, text, attachments=None, format="html"):
-        self.calls.append(("edit", message_id, text, attachments))
-        return {}
-
-    async def delete_message(self, message_id):
-        self.calls.append(("delete", message_id))
-        return {}
-
-    async def answer_callback(self, callback_id, text=None, notification=False):
-        self.calls.append(("answer", callback_id, text))
-        return {}
-
-    # helpers for assertions
-    def sends_to(self, chat_id):
-        return [c for c in self.calls if c[0] == "send" and c[1] == chat_id]
-
-    def last_screen(self):
-        """Text and buttons of the last message the flow drew for the admin."""
-        for call in reversed(self.calls):
-            if call[0] == "edit" or (call[0] == "send" and call[1] == CHAT):
-                text, attachments = call[2], call[3]
-                buttons = []
-                for att in attachments or []:
-                    if att.get("type") == "inline_keyboard":
-                        buttons = att["payload"]["buttons"]
-                return text, buttons
-        raise AssertionError("nothing was shown to the admin")
-
-    def answers(self):
-        return [c[2] for c in self.calls if c[0] == "answer" and c[2]]
-
-
-def payloads(buttons):
-    return [b["payload"] for row in buttons for b in row]
-
-
-def labels(buttons):
-    return [b["text"] for row in buttons for b in row]
-
-
-class Admin:
-    """Drives the dispatcher the way an admin would."""
-
-    def __init__(self, bot):
-        self.bot = bot
-        self.dp = MaxDispatcher(bot)
-        ad.register(self.dp)
-        self._mid = 1000
-
-    def _next(self):
-        self._mid += 1
-        return f"u{self._mid}"
-
-    def run(self, update):
-        asyncio.run(self.dp._dispatch(update))
-
-    def say(self, text="", attachments=None):
-        self.run({
-            "update_type": "message_created",
-            "message": {
-                "sender": {"user_id": ADMIN},
-                "recipient": {"chat_id": CHAT},
-                "body": {"mid": self._next(), "text": text, "attachments": attachments or []},
-            },
-        })
-
-    def press(self, payload):
-        mid = user_ad_msg_id.get(ADMIN) or "flow"
-        self.run({
-            "update_type": "message_callback",
-            "callback": {"callback_id": f"cb-{payload}", "payload": payload, "user": {"user_id": ADMIN}},
-            "message": {"recipient": {"chat_id": CHAT}, "body": {"mid": mid}},
-        })
-
-
-def photo(token):
-    return {"type": "image", "payload": {"token": token}}
-
-
-@pytest.fixture(autouse=True)
-def clean_state_and_db():
-    user_ad_data.clear()
-    user_ad_msg_id.clear()
-    user_state.clear()
-    conn = sqlite3.connect(ad.db.db_path)
-    for table in ("scheduled_posts", "publish_channels", "folders"):
-        conn.execute(f"DELETE FROM {table}")
-    conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
-    conn.executemany(
-        "INSERT INTO publish_channels (folder_id, channel_id, channel_name, signature) VALUES (1, ?, ?, ?)",
-        [("-501", "Канал А", "Подпись А"), ("-502", "Канал Б", None)],
-    )
-    conn.commit()
-    conn.close()
-    yield
+from fakes import CHAT, Admin, FakeBot, labels, payloads, photo
 
 
 def reach_preview(admin, signature=False):

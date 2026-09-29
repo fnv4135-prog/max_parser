@@ -172,10 +172,6 @@ def register(dp: MaxDispatcher) -> None:
         chat_id = bot.extract_chat_id(update) or user_id
         clear_state(user_id)
 
-        cmd_mid = bot.extract_message_id(update)
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         folder_counts = db.get_scheduled_count_by_folder()
         total = sum(folder_counts.values())
@@ -410,7 +406,6 @@ def register(dp: MaxDispatcher) -> None:
             return   # не наше — не возвращаем True, передаём следующему
 
         text    = bot.extract_text(update).strip()
-        cmd_mid = bot.extract_message_id(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         try:
@@ -440,10 +435,6 @@ def register(dp: MaxDispatcher) -> None:
             msg = f"✅ Время изменено на {new_time_msk.strftime('%Y-%m-%d %H:%M')} (МСК)"
         else:
             msg = "❌ Ошибка: пост не найден в памяти"
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         resp = await bot.send_message(chat_id=chat_id, text=msg)
         done_mid = extract_mid(resp)

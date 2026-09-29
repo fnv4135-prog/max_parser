@@ -401,7 +401,6 @@ def register(dp: MaxDispatcher) -> None:
         if in_state(user_id, ChannelStates.waiting_signature):
             signature = bot.extract_text_with_markup(update).strip()
             log.info(f"[SIG] raw body: {update.get('message',{}).get('body',{})}")
-            cmd_mid   = bot.extract_message_id(update)
             chat_id   = bot.extract_chat_id(update) or user_id
 
             ch_db_id_str = user_editing_channel.pop(user_id, None)
@@ -409,10 +408,6 @@ def register(dp: MaxDispatcher) -> None:
 
             if ch_db_id_str:
                 db.update_publish_channel_signature(int(ch_db_id_str), signature)
-
-            if cmd_mid:
-                try: await bot.delete_message(cmd_mid)
-                except Exception: pass
 
             sig_preview = signature[:80] + "..." if len(signature) > 80 else signature
             resp = await bot.send_message(
@@ -428,7 +423,6 @@ def register(dp: MaxDispatcher) -> None:
         # FSM: ввод chat_id нового канала
         if in_state(user_id, ChannelStates.waiting_username):
             raw       = bot.extract_text(update).strip()
-            cmd_mid   = bot.extract_message_id(update)
             chat_id   = bot.extract_chat_id(update) or user_id
 
             # Принимаем только числовой chat_id
@@ -461,10 +455,6 @@ def register(dp: MaxDispatcher) -> None:
                 signature=None,
             )
             folder = db.get_folder_by_id(folder_id)
-
-            if cmd_mid:
-                try: await bot.delete_message(cmd_mid)
-                except Exception: pass
 
             resp = await bot.send_message(
                 chat_id=chat_id,

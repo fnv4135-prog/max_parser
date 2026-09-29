@@ -40,10 +40,6 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         chat_id = bot.extract_chat_id(update) or user_id
-        cmd_mid = bot.extract_message_id(update)
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
         words = db.get_stop_words()
         await bot.send_message(
             chat_id=chat_id,
@@ -130,13 +126,8 @@ def register(dp: MaxDispatcher) -> None:
 
         text    = (bot.extract_text(update) or "").strip()
         chat_id = bot.extract_chat_id(update) or user_id
-        cmd_mid = bot.extract_message_id(update)
 
         clear_state(user_id)
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         if not text:
             return True

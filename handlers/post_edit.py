@@ -141,7 +141,6 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         text    = bot.extract_text(update).strip()
-        cmd_mid = bot.extract_message_id(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         if not text:
@@ -158,10 +157,6 @@ def register(dp: MaxDispatcher) -> None:
         post['text'] = text
         user_current_post[user_id] = post
         user_edited_text[user_id]  = text
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         resp = await bot.send_message(
             chat_id=chat_id,
@@ -252,7 +247,6 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         text    = bot.extract_text(update).strip()
-        cmd_mid = bot.extract_message_id(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         try:
@@ -306,10 +300,6 @@ def register(dp: MaxDispatcher) -> None:
             else:
                 user_posts_cache.pop(user_id, None)
                 user_pages.pop(user_id, None)
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         await bot.send_message(
             chat_id=chat_id,
@@ -463,7 +453,6 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         chat_id     = bot.extract_chat_id(update) or user_id
-        cmd_mid     = bot.extract_message_id(update)
         attachments = bot.extract_attachments(update)
         media_atts  = [a for a in attachments if a.get("type") in ("image", "video")]
 
@@ -483,10 +472,6 @@ def register(dp: MaxDispatcher) -> None:
             token = (att.get("payload") or {}).get("token")
             if token:
                 buf.append({"type": att["type"], "token": token})
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         count = len(buf)
         resp  = await bot.send_message(
@@ -599,7 +584,6 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         signature = bot.extract_text(update).strip()
-        cmd_mid   = bot.extract_message_id(update)
         chat_id   = bot.extract_chat_id(update) or user_id
 
         if not signature:
@@ -609,10 +593,6 @@ def register(dp: MaxDispatcher) -> None:
         clear_state(user_id)
         user_custom_signature[user_id] = signature
         post = user_current_post.get(user_id)
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         sig_preview = signature[:50] + ("..." if len(signature) > 50 else "")
         resp = await bot.send_message(

@@ -318,7 +318,13 @@ class MaxBot:
         )
 
     async def delete_message(self, message_id: str) -> Dict:
-        """DELETE /messages — удалить сообщение по message_id (query param)."""
+        """DELETE /messages — удалить сообщение по message_id (query param).
+
+        Правило MAX: в личном диалоге бот удаляет только свои сообщения,
+        сообщения пользователя - нет (403 access.denied). В группах и каналах,
+        где бот администратор, - любые. Не больше 2 удалений в секунду в одном
+        диалоге. https://dev.max.ru/docs-api/methods/DELETE/messages (#36)
+        """
         return await self._request(
             "DELETE", "/messages",
             params={"message_id": str(message_id)},
