@@ -11,7 +11,6 @@ APScheduler задачи:
   - vacuum_database         — VACUUM каждое воскресенье в 4:00
 """
 import glob
-import json
 import logging
 import os
 import time
@@ -25,6 +24,7 @@ from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
 from parsers.vk_parser import VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
+from utils import ad_media
 from utils.circuit_breaker import CircuitBreaker
 
 log = logging.getLogger(__name__)
@@ -317,37 +317,15 @@ async def parse_rss_and_save():
 async def _send_scheduled_ad(bot, channel_id: int, text: str, media_list_json: str) -> None:
     """
     Отправка рекламного поста в MAX.
+
+    Реклама хранит готовые токены MAX, поэтому вложения собираются из них
+    напрямую, как при "Опубликовать сейчас". Общий загрузчик новостей не
+    подходит: он ищет файл на диске, и видео из рекламы у него пропадало (#35).
     """
-    from utils.post_sender import _upload_all
-
-    text = (text or '')[:4000]
-
-    if not media_list_json:
-        await bot.send_message(chat_id=channel_id, text=text, format="html")
-        return
-
-    try:
-        media_list = json.loads(media_list_json)
-    except (json.JSONDecodeError, TypeError):
-        log.error(f"[AD] Невалидный media_list_json: {media_list_json!r}")
-        await bot.send_message(chat_id=channel_id, text=text, format="html")
-        return
-
-    # Нормализуем к формату post_sender: str или {"type":"video","id":...}
-    normalized = []
-    for m in media_list:
-        if not isinstance(m, dict):
-            continue
-        if m.get('type') in ('video',):
-            normalized.append({'type': 'video', 'id': m.get('file_id', m.get('id', ''))})
-        else:
-            normalized.append(m.get('file_id', m.get('id', m.get('url', ''))))
-
-    attachments = await _upload_all(bot, normalized)
-
+    attachments = ad_media.to_attachments(ad_media.load(media_list_json))
     await bot.send_message(
         chat_id=channel_id,
-        text=text,
+        text=(text or '')[:4000],
         attachments=attachments or None,
         format="html",
     )
