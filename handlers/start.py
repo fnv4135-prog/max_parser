@@ -2,8 +2,10 @@
 import logging
 from max_api import MaxDispatcher, inline_keyboard
 from handlers._kb import is_admin, open_menu, show_main
-from state import clear_state, user_posts_cache, user_pages, user_current_post, user_main_msg_id, \
-    user_selected_channels, user_preview_msg_ids, user_list_msg_id
+from state import (
+    clear_state, user_posts_cache, user_pages, user_current_post,
+    user_selected_channels, user_preview_msg_ids, user_list_msg_id,
+)
 
 log = logging.getLogger(__name__)
 
@@ -132,22 +134,8 @@ def register(dp: MaxDispatcher) -> None:
     async def cb_menu_ad(update: dict, bot) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
-        from state import clear_state, set_state, AdStates, user_ad_data, user_ad_msg_id
-        from handlers._kb import btn_cancel
-        clear_state(user_id)
-        user_ad_data.pop(user_id, None)
-        user_ad_msg_id.pop(user_id, None)
-        set_state(user_id, AdStates.waiting_text)
-        mid = await open_menu(bot, update, user_id,
-            "📢 Отправьте текст рекламного сообщения.\n\n"
-            "Поддерживается HTML-форматирование:\n"
-            "• <b>жирный</b>, <i>курсив</i>\n"
-            "• <a href=\"https://example.com\">ссылки</a>",
-            [[btn_cancel("ad_cancel")]], fmt="html")
-        if not mid:
-            mid = user_main_msg_id.get(user_id)
-        if mid:
-            user_ad_msg_id[user_id] = mid
+        from handlers.ad import start_ad_flow
+        await start_ad_flow(bot, update, user_id)
 
     @dp.on_callback("menu_scheduled")
     async def cb_menu_scheduled(update: dict, bot) -> None:

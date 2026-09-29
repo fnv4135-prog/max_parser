@@ -28,6 +28,22 @@ jobs:
       # Scope and rules live in ruff.toml, not here.
       - run: ruff check .
 
+  tests:
+    name: Tests (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"   # same as the server
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      # The bot's own dependencies, so the tests import the real modules.
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q tests
+
   secrets:
     name: Secret scan (gitleaks, full history)
     runs-on: ubuntu-latest
