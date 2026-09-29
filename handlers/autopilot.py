@@ -3,11 +3,10 @@ import logging
 from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, show_main
+from handlers._kb import is_admin, extract_mid, build_list_kb, show_main
 from database import Database
 from state import (
-    AutopilotStates, set_state, clear_state, in_state, get_state,
-    user_autopilot_folder, user_editing_scheduled_id,
+    AutopilotStates, set_state, clear_state, in_state, user_autopilot_folder, user_editing_scheduled_id,
 )
 
 log = logging.getLogger(__name__)
@@ -180,7 +179,6 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
     index = max(0, min(index, total - 1))
     sch   = scheduled[index]
 
-    from datetime import datetime, timedelta
     sched_time = sch['scheduled_at']
     if isinstance(sched_time, str):
         sched_time = datetime.strptime(sched_time[:16], "%Y-%m-%d %H:%M")
@@ -228,7 +226,6 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
     folder  = db.get_folder_by_id(folder_id)
     fname   = folder['name'] if folder else f"Город #{folder_id}"
 
-    from datetime import datetime, timedelta
     scheduled = db.get_scheduled_by_folder(folder_id, target_date=date_str)
     if not scheduled:
         if msg_mid:
@@ -681,7 +678,6 @@ def register(dp: MaxDispatcher) -> None:
         folder_id = int(payload.split("|")[1])
         msg_mid = bot.extract_message_id(update)
 
-        from datetime import datetime, timedelta
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
         now_msk = datetime.utcnow() + timedelta(hours=3)
@@ -737,7 +733,6 @@ def register(dp: MaxDispatcher) -> None:
         folder_id    = int(parts[1])
         scheduled_id = int(parts[2])
         index        = int(parts[3]) if len(parts) > 3 else 0
-        from datetime import datetime, timedelta
         date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
         candidates   = db.get_posts_for_replacement(folder_id, limit=100)
         from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
@@ -811,7 +806,6 @@ def register(dp: MaxDispatcher) -> None:
         scheduled_id = int(parts[1])
         folder_id    = int(parts[2])
         index        = int(parts[3]) if len(parts) > 3 else 0
-        from datetime import datetime, timedelta
         date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
         old_scheduled = db.get_scheduled_by_id(scheduled_id)
         old_post_id = old_scheduled.get('post_id') if old_scheduled else None
@@ -837,7 +831,6 @@ def register(dp: MaxDispatcher) -> None:
         scheduled_id = int(parts[1])
         folder_id    = int(parts[2]) if len(parts) > 2 else None
         index        = int(parts[3]) if len(parts) > 3 else 0
-        from datetime import datetime, timedelta
         date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
         msg_mid      = bot.extract_message_id(update)
         chat_id      = bot.extract_chat_id(update) or user_id
@@ -899,7 +892,6 @@ def register(dp: MaxDispatcher) -> None:
         parts   = payload.split("|")
         folder_id = int(parts[2]) if len(parts) > 2 and parts[2] != "None" else None
         index     = int(parts[3]) if len(parts) > 3 else 0
-        from datetime import datetime, timedelta
         date_str  = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
         clear_state(user_id)
         user_editing_scheduled_id.pop(user_id, None)

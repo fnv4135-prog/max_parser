@@ -9,7 +9,7 @@
 """
 import asyncio
 import logging
-from typing import List, Optional, Union
+from typing import List, Union
 
 log = logging.getLogger(__name__)
 

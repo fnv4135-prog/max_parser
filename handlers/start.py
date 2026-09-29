@@ -1,8 +1,7 @@
 # handlers/start.py
-import asyncio
 import logging
 from max_api import MaxDispatcher, inline_keyboard
-from handlers._kb import is_admin, extract_mid, open_menu, show_main, main_menu_kb
+from handlers._kb import is_admin, open_menu, show_main
 from state import clear_state, user_posts_cache, user_pages, user_current_post, user_main_msg_id, \
     user_selected_channels, user_preview_msg_ids, user_list_msg_id
 
@@ -19,7 +18,6 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
         log.info(f"bot_started from user_id={user_id}")
         clear_state(user_id)
         await show_main(bot, update, user_id)
@@ -134,7 +132,7 @@ def register(dp: MaxDispatcher) -> None:
     async def cb_menu_ad(update: dict, bot) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
-        from state import clear_state, set_state, AdStates, user_ad_data, user_ad_msg_id, user_main_msg_id
+        from state import clear_state, set_state, AdStates, user_ad_data, user_ad_msg_id
         from handlers._kb import btn_cancel
         clear_state(user_id)
         user_ad_data.pop(user_id, None)
@@ -211,10 +209,8 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         cb_id   = bot.extract_callback_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
         msg_mid = bot.extract_message_id(update)
         from database import Database as _DB
-        from handlers._kb import build_list_kb, btn_close
         from handlers.autopilot import _cities_kb
         from max_api import inline_keyboard
         _db = _DB()

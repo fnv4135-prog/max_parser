@@ -1,10 +1,10 @@
 # handlers/parse_now.py
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from max_api import MaxDispatcher
 from handlers._kb import is_admin, extract_mid
-from scheduler.jobs import parse_vk_and_save, parse_rss_and_save, scheduler
+from scheduler.jobs import parse_vk_and_save, parse_rss_and_save
 from state import clear_state
 from database import Database
 

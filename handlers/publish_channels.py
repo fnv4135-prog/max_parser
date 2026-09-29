@@ -8,7 +8,6 @@
   сообщению. В MAX такого нет — администратор вводит числовой chat_id
   канала напрямую. Бот должен быть добавлен в канал как администратор.
 """
-import asyncio
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main

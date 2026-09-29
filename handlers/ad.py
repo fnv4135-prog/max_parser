@@ -31,7 +31,7 @@ import logging
 from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard, attachment_image, attachment_video
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, open_menu, show_main, open_menu, show_main
+from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, open_menu, show_main
 from database import Database
 from state import user_ad_msg_id
 from state import (
@@ -142,7 +142,6 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
         log.info(f"/ad from user_id={user_id}")
 
         # Сбрасываем предыдущую сессию
@@ -175,9 +174,6 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
-
         clear_state(user_id)
         user_ad_data.pop(user_id, None)
         user_ad_msg_id.pop(user_id, None)
@@ -337,7 +333,6 @@ def register(dp: MaxDispatcher) -> None:
         cb_id   = bot.extract_callback_id(update)
         payload = bot.extract_callback_data(update) or ""
         msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
 
         raw_city = payload.split("|")[1]   # "all" или число
 
@@ -503,7 +498,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await _send_ad_to_channel(bot, ch_id, text, media)
                 success.append(ch_id)
-            except Exception as e:
+            except Exception:
                 errors.append(str(ch_id))
 
         result = f"✅ Реклама опубликована в {len(success)} канал(ов)."
@@ -631,7 +626,7 @@ def register(dp: MaxDispatcher) -> None:
             try: await bot.delete_message(cmd_mid)
             except Exception: pass
 
-        resp = await bot.send_message(
+        await bot.send_message(
             chat_id=chat_id,
             text=(
                 f"✅ Реклама запланирована!\n\n"

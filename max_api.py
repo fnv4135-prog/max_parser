@@ -454,7 +454,7 @@ class MaxBot:
                 filename=os.path.basename(file_path),
                 content_type="video/mp4",
             )
-            retval = await self._request("POST", "", data=form, upload_url=upload_url)
+            await self._request("POST", "", data=form, upload_url=upload_url)
             # sleep(10) убран 27.07.2026 -- проверено скриптом на видео 0-50MB (весь
             # диапазон, что допускает парсер), token готов к использованию сразу
             # после аплоада, задержка ни разу не влияла на успех send_message
@@ -613,48 +613,10 @@ class MaxBot:
         return update.get("message", {}).get("body", {}).get("text", "") or ""
 
     def extract_text_with_markup(self, update: Dict) -> str:
-        """Конвертирует MAX markup в HTML теги."""
-        body = update.get("message", {}).get("body", {})
-        text = body.get("text", "") or ""
-        markup = body.get("markup", [])
-        if not markup or not text:
-            return text
-        from collections import defaultdict
-        ranges = defaultdict(dict)
-        for m in markup:
-            key = (m.get("from", 0), m.get("length", 0))
-            if m.get("type") == "link":
-                ranges[key]["url"] = m.get("url", "")
-            elif m.get("type") == "bold":
-                ranges[key]["bold"] = True
-            elif m.get("type") == "italic":
-                ranges[key]["italic"] = True
-        replacements = []
-        for (start, length), attrs in ranges.items():
-            end = start + length
-            open_tag = close_tag = ""
-            if "url" in attrs:
-                open_tag += f'<a href="{attrs["url"]}">'
-                close_tag = "</a>" + close_tag
-            if attrs.get("bold"):
-                open_tag += "<b>"
-                close_tag = "</b>" + close_tag
-            if attrs.get("italic"):
-                open_tag += "<i>"
-                close_tag = "</i>" + close_tag
-            if open_tag:
-                replacements.append((start, end, open_tag, close_tag))
-        result = list(text)
-        for start, end, open_tag, close_tag in sorted(replacements, key=lambda x: -x[0]):
-            result.insert(end, close_tag)
-            result.insert(start, open_tag)
-        return "".join(result)
-
-    def extract_text_with_markup(self, update: Dict) -> str:
         """
         Извлекает текст с форматированием из update.
         Конвертирует MAX markup в HTML теги.
-        Поддерживает: link, bold, italic, underline.
+        Поддерживает: link, bold, italic.
         """
         body = update.get("message", {}).get("body", {})
         text = body.get("text", "") or ""
