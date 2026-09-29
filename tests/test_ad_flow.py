@@ -283,6 +283,40 @@ def test_confirm_refuses_a_time_that_has_passed(monkeypatch):
     assert "Это время уже прошло. Выберите другое." in bot.answers()
 
 
+def finish_by_publishing(admin):
+    admin.press("ad_publish_now")
+
+
+def finish_by_scheduling(admin):
+    admin.press("ad_schedule")
+    admin.press("ad_date|2026-10-05")
+    admin.press("ad_hour|15")
+    admin.press("ad_min|30")
+    admin.press("ad_confirm")
+
+
+@pytest.mark.parametrize("finish", [finish_by_publishing, finish_by_scheduling])
+def test_result_leads_back_to_main_menu(monkeypatch, finish):
+    """Issue #33: after scheduling, the result had only a Close button that left
+    the chat empty. Both endings now keep the result and offer the main menu."""
+    import handlers.start as start
+    from handlers._kb import MAIN_MENU_TEXT
+
+    monkeypatch.setattr(ad, "now_msk", lambda: datetime(2026, 9, 30, 12, 0))
+    bot = FakeBot()
+    admin = Admin(bot)
+    start.register(admin.dp)
+    reach_preview(admin)
+    finish(admin)
+
+    _, buttons = bot.last_screen()
+    assert payloads(buttons) == ["back_to_main_menu"]
+    assert labels(buttons) == ["Главное меню"]
+    admin.press("back_to_main_menu")
+    text, _ = bot.last_screen()
+    assert text == MAIN_MENU_TEXT
+
+
 def test_publish_error_is_reported_by_channel_name():
     bot = FakeBot(fail_channels={-502})
     admin = Admin(bot)

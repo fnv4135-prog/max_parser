@@ -144,6 +144,12 @@ def _btn_cancel() -> dict:
     return btn_callback("Отмена", "ad_cancel")
 
 
+def _result_kb() -> list:
+    """Итог публикации или планирования: сообщение остаётся на экране,
+    до главного меню одно нажатие."""
+    return [[btn_callback("Главное меню", "back_to_main_menu")]]
+
+
 def _noop(text: str) -> dict:
     return btn_callback(text, "ad_noop")
 
@@ -719,8 +725,7 @@ def register(dp: MaxDispatcher) -> None:
         await _show(bot, chat_id, user_id, "Публикую...", [])
         published, failed = await _publish_now(bot, data)
         await _delete_preview(bot, data)
-        await _show(bot, chat_id, user_id, _result_text(published, failed),
-                    [[btn_callback("Главное меню", "back_to_main_menu")]])
+        await _show(bot, chat_id, user_id, _result_text(published, failed), _result_kb())
         user_ad_msg_id.pop(user_id, None)
 
     # --- 7. Время -----------------------------------------------------------
@@ -833,18 +838,5 @@ def register(dp: MaxDispatcher) -> None:
         await _delete_preview(bot, data)
         await _show(bot, chat_id, user_id,
                     f"Реклама запланирована на {moment:%d.%m.%Y %H:%M} (МСК), каналов: {count}.",
-                    [[btn_callback("Закрыть", "ad_done")]])
+                    _result_kb())
         user_ad_msg_id.pop(user_id, None)
-
-    @dp.on_callback("ad_done")
-    async def cb_ad_done(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
-        if not user_id or not is_admin(user_id):
-            return
-        msg_mid = bot.extract_message_id(update)
-        if msg_mid:
-            try:
-                await bot.delete_message(msg_mid)
-            except Exception as e:
-                log.warning(f"[AD] could not delete result message {msg_mid}: {e}")
-        await _answer(bot, bot.extract_callback_id(update))
