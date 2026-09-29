@@ -11,6 +11,7 @@ each case:
 /parse_now is left out: it starts real VK and RSS parsing over the network.
 """
 import logging
+import sqlite3
 import sys
 import types
 
@@ -21,6 +22,7 @@ import pytest
 sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
+from database import Database  # noqa: E402
 import state  # noqa: E402
 from fakes import ADMIN, Admin, FakeBot, photo  # noqa: E402
 
@@ -34,12 +36,6 @@ def registered_commands():
     return sorted(p for p, _ in dp._message_handlers if p and p not in NETWORK_COMMANDS)
 
 
-# Known crash, tracked as a separate issue: the source input state without the
-# city and type saved by the previous steps (the two dicts are shared with the
-# channel flow) crashes on a NOT NULL constraint instead of asking to start over.
-KNOWN_CRASHES = {("SourceStates:waiting_value", "text")}
-
-
 def input_states():
     return sorted(
         value
@@ -48,15 +44,6 @@ def input_states():
         for name, value in vars(cls).items()
         if not name.startswith("_") and isinstance(value, str)
     )
-
-
-def input_cases():
-    for input_state in input_states():
-        for message in ("text", "photo"):
-            marks = []
-            if (input_state, message) in KNOWN_CRASHES:
-                marks = [pytest.mark.xfail(strict=True, reason="known crash, separate issue")]
-            yield pytest.param(input_state, message, marks=marks, id=f"{input_state}-{message}")
 
 
 @pytest.fixture
@@ -84,7 +71,8 @@ def test_command(admin, caplog, command):
     assert admin.bot.calls, f"{command} did not answer"
 
 
-@pytest.mark.parametrize("input_state,message", input_cases())
+@pytest.mark.parametrize("input_state", input_states())
+@pytest.mark.parametrize("message", ["text", "photo"])
 def test_input_state(admin, caplog, input_state, message):
     caplog.set_level(logging.ERROR)
     state.set_state(ADMIN, input_state)
@@ -112,3 +100,20 @@ def test_add_source_with_its_saved_steps(admin, caplog):
     assert_no_crash(caplog)
     text, _ = admin.bot.last_screen()
     assert "Источник добавлен" in text
+
+
+def test_add_source_without_its_saved_steps(admin, caplog):
+    """Issue #42: city and type are missing (the dict is shared with the channel
+    flow). The admin is asked to start over; nothing is written, so the failed
+    INSERT cannot leave the database locked for other writers."""
+    caplog.set_level(logging.ERROR)
+    state.set_state(ADMIN, state.SourceStates.waiting_value)
+    admin.say("https://vk.com/club1")
+    assert_no_crash(caplog)
+    text, _ = admin.bot.last_screen()
+    assert "Начните заново через /add_source" in text
+    conn = sqlite3.connect(Database().db_path, timeout=0.1)
+    assert conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] == 0
+    conn.execute("DELETE FROM sources")      # the database is free for writing
+    conn.commit()
+    conn.close()
