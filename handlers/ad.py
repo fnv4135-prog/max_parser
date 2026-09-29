@@ -30,10 +30,10 @@
 
 Отложенная реклама сохраняется в scheduled_posts по записи на канал; подпись,
 если выбрана, вшивается в текст сразу (signature=None в записи), публикует её
-scheduler/jobs.py -> _send_scheduled_ad.
+scheduler/jobs.py -> _send_scheduled_ad. Формат медиа в записи и сборку
+вложений из токенов ведёт utils/ad_media.py (один владелец для записи и чтения).
 """
 import calendar
-import json
 import logging
 from datetime import date, datetime, timedelta, timezone
 
@@ -41,12 +41,11 @@ from database import Database
 from handlers._kb import extract_mid, is_admin, open_menu, show_main
 from max_api import (
     MaxDispatcher,
-    attachment_image,
-    attachment_video,
     btn_callback,
     inline_keyboard,
 )
 from state import AdStates, clear_state, in_state, set_state, user_ad_data, user_ad_msg_id
+from utils import ad_media
 
 log = logging.getLogger(__name__)
 db = Database()
@@ -109,13 +108,6 @@ def compose_text(text: str, signature: str | None) -> str:
 
 def _channel_signature(data: dict, channel_id: str) -> str | None:
     return db.get_publish_channel_signature(channel_id) if data.get("signature") else None
-
-
-def _media_attachments(media: list) -> list:
-    return [
-        attachment_video(m["token"]) if m.get("type") == "video" else attachment_image(m["token"])
-        for m in media
-    ]
 
 
 def _channel_name(channel_id: str) -> str:
@@ -383,7 +375,7 @@ async def _show_preview(bot, chat_id: int, user_id: int) -> None:
 
     first = data["channels"][0]
     post_text = compose_text(data["text"], _channel_signature(data, first))
-    attachments = _media_attachments(data["media"])
+    attachments = ad_media.to_attachments(data["media"])
     resp = await bot.send_message(chat_id=chat_id, text=post_text,
                                   attachments=attachments or None, format="html")
     preview_mid = extract_mid(resp)
@@ -429,7 +421,7 @@ async def _ask_hour(bot, chat_id: int, user_id: int) -> None:
 
 async def _publish_now(bot, data: dict) -> tuple:
     published, failed = [], []
-    attachments = _media_attachments(data["media"])
+    attachments = ad_media.to_attachments(data["media"])
     for channel_id in data["channels"]:
         name = _channel_name(channel_id)
         try:
@@ -447,7 +439,7 @@ async def _publish_now(bot, data: dict) -> tuple:
 
 
 def _schedule(data: dict, moment_msk: datetime) -> int:
-    media_json = json.dumps([{"type": m["type"], "file_id": m["token"]} for m in data["media"]]) if data["media"] else None
+    media_json = ad_media.dump(data["media"])
     city_id = data.get("city_id")
     for channel_id in data["channels"]:
         db.add_scheduled_post(
