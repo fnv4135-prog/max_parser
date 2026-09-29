@@ -34,6 +34,7 @@ def schedule_in_the_past(monkeypatch, admin, attachments):
     admin.say(attachments=attachments)
     admin.press("ad_media_done")
     admin.press("ad_city|1")
+    admin.press("ad_cities_done")
     admin.press("ad_toggle|-501")
     admin.press("ad_channels_done")
     admin.press("ad_preview")

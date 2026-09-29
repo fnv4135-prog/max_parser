@@ -24,6 +24,7 @@ def reach_preview(admin, signature=False):
     admin.say(attachments=[photo("tok-1")])
     admin.press("ad_media_done")
     admin.press("ad_city|1")
+    admin.press("ad_cities_done")
     admin.press("ad_toggle|-501")
     admin.press("ad_toggle|-502")
     admin.press("ad_channels_done")
@@ -74,6 +75,7 @@ def test_signature_toggle_marks_the_choice():
     admin.say("Текст")
     admin.press("ad_media_skip")
     admin.press("ad_city|1")
+    admin.press("ad_cities_done")
     admin.press("ad_toggle|-501")
     admin.press("ad_channels_done")
     _, buttons = bot.last_screen()
@@ -230,7 +232,7 @@ def test_old_media_commands_still_work():
     admin.say("Текст")
     admin.say("/skip")
     text, buttons = bot.last_screen()
-    assert text == "Выберите город для рекламы:"
+    assert text == ad.CITIES_PROMPT
     assert "ad_city|1" in payloads(buttons)
 
 
