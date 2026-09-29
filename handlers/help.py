@@ -49,11 +49,5 @@ def register(dp: MaxDispatcher) -> None:
         chat_id = bot.extract_chat_id(update) or user_id
         log.info(f"/help from user_id={user_id}")
 
-        cmd_mid = bot.extract_message_id(update)
-        if cmd_mid:
-            try:
-                await bot.delete_message(cmd_mid)
-            except Exception:
-                pass
 
         await bot.send_message(chat_id=chat_id, text=_HELP_TEXT, format="html")

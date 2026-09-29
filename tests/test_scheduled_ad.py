@@ -16,12 +16,8 @@ from datetime import datetime
 sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import scheduler.jobs as jobs  # noqa: E402
-from test_ad_flow import CHAT, Admin, FakeBot, clean_state_and_db, photo  # noqa: E402,F401
+from fakes import CHAT, Admin, FakeBot, photo, video  # noqa: E402
 from utils import ad_media  # noqa: E402
-
-
-def video(token):
-    return {"type": "video", "payload": {"token": token}}
 
 
 def run_scheduler(monkeypatch, bot):

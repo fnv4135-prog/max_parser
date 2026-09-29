@@ -269,13 +269,6 @@ def register(dp: MaxDispatcher) -> None:
 
             clear_state(user_id)
 
-            cmd_mid = bot.extract_message_id(update)
-            if cmd_mid:
-                try:
-                    await bot.delete_message(cmd_mid)
-                except Exception:
-                    pass
-
             # Чистим старые сообщения из предыдущей сессии
             await _cleanup_all(bot, chat_id, user_id)
 
@@ -754,11 +747,6 @@ def register(dp: MaxDispatcher) -> None:
             return
         clear_state(user_id)
         chat_id = bot.extract_chat_id(update) or user_id
-        cmd_mid = bot.extract_message_id(update)
-
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
 
         await bot.send_message(
             chat_id=chat_id,

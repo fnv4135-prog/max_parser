@@ -42,12 +42,6 @@ def register(dp: MaxDispatcher) -> None:
         chat_id = bot.extract_chat_id(update) or user_id
         log.info(f"/parse_now from user_id={user_id}")
         clear_state(user_id)
-        cmd_mid = bot.extract_message_id(update)
-        if cmd_mid:
-            try:
-                await bot.delete_message(cmd_mid)
-            except Exception:
-                pass
 
         tg_info = _last_tg_parse_info()
 

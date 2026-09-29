@@ -503,12 +503,6 @@ def register(dp: MaxDispatcher) -> None:
             return
         text = bot.extract_text(update).strip()
         chat_id = bot.extract_chat_id(update) or user_id
-        msg_mid = bot.extract_message_id(update)
-        if msg_mid:
-            try:
-                await bot.delete_message(msg_mid)
-            except Exception as e:
-                log.warning(f"[AD] could not delete admin message {msg_mid}: {e}")
         if not text:
             await _show(bot, chat_id, user_id, "Текст не может быть пустым.\n\n" + TEXT_PROMPT, [[_btn_cancel()]])
             return True
@@ -525,15 +519,9 @@ def register(dp: MaxDispatcher) -> None:
             return
         chat_id = bot.extract_chat_id(update) or user_id
         text = bot.extract_text(update).strip()
-        msg_mid = bot.extract_message_id(update)
 
         # Старые команды продолжают работать наравне с кнопками.
         if text in ("/done", "/skip"):
-            if msg_mid:
-                try:
-                    await bot.delete_message(msg_mid)
-                except Exception as e:
-                    log.warning(f"[AD] could not delete admin message {msg_mid}: {e}")
             await _ask_city(bot, chat_id, user_id)
             return True
 
@@ -547,13 +535,6 @@ def register(dp: MaxDispatcher) -> None:
             token = (att.get("payload") or {}).get("token")
             if token and len(data["media"]) < MAX_MEDIA:
                 data["media"].append({"type": att["type"], "token": token})
-        # Файл уже загружен в MAX, токен сохранён - сообщение админа убираем,
-        # чтобы чат не засорялся.
-        if msg_mid:
-            try:
-                await bot.delete_message(msg_mid)
-            except Exception as e:
-                log.warning(f"[AD] could not delete admin message {msg_mid}: {e}")
 
         if len(data["media"]) >= MAX_MEDIA:
             await _ask_city(bot, chat_id, user_id)

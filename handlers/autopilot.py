@@ -353,10 +353,6 @@ def register(dp: MaxDispatcher) -> None:
         if not user_id or not is_admin(user_id): return
         chat_id = bot.extract_chat_id(update) or user_id
         clear_state(user_id)
-        cmd_mid = bot.extract_message_id(update)
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
         folders = db.get_folders()
         if not folders:
             await bot.send_message(chat_id=chat_id, text="Нет городов.")
@@ -937,10 +933,6 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         chat_id = bot.extract_chat_id(update) or user_id
-        cmd_mid = bot.extract_message_id(update)
-        if cmd_mid:
-            try: await bot.delete_message(cmd_mid)
-            except Exception: pass
         kb = _today_cities_kb()
         if kb is None:
             await bot.send_message(chat_id=chat_id, text="Нет городов с включённым автопилотом.")
@@ -964,7 +956,6 @@ def register(dp: MaxDispatcher) -> None:
 
         text    = (bot.extract_text(update) or "").strip()
         chat_id = bot.extract_chat_id(update) or user_id
-        cmd_mid = bot.extract_message_id(update)
 
         data         = user_editing_scheduled_id.pop(user_id, {})
         scheduled_id = data.get('scheduled_id')
@@ -986,12 +977,6 @@ def register(dp: MaxDispatcher) -> None:
         except Exception as e:
             log.error(f"[AP_FSM] Ошибка UPDATE: {e}")
             return True
-
-        if cmd_mid:
-            try:
-                await bot.delete_message(cmd_mid)
-            except Exception:
-                pass
 
         if prompt_mid:
             try:

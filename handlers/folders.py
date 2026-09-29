@@ -300,7 +300,6 @@ def register(dp: MaxDispatcher) -> None:
         # waiting_name — добавление города
         if in_state(user_id, FolderStates.waiting_name):
             text = bot.extract_text(update).strip()
-            cmd_mid = bot.extract_message_id(update)
             chat_id = bot.extract_chat_id(update) or user_id
 
             if not text:
@@ -310,18 +309,12 @@ def register(dp: MaxDispatcher) -> None:
             clear_state(user_id)
             db.add_folder(text)
 
-            if cmd_mid:
-                try:
-                    await bot.delete_message(cmd_mid)
-                except Exception:
-                    pass
             await bot.send_message(chat_id=chat_id, text=f"✅ Город «{text}» добавлен!")
             return True
 
         # waiting_edit_name — переименование
         if in_state(user_id, FolderStates.waiting_edit_name):
             text = bot.extract_text(update).strip()
-            cmd_mid = bot.extract_message_id(update)
             chat_id = bot.extract_chat_id(update) or user_id
 
             if not text:
@@ -334,10 +327,5 @@ def register(dp: MaxDispatcher) -> None:
             if city_id:
                 db.update_folder_name(city_id, text)
 
-            if cmd_mid:
-                try:
-                    await bot.delete_message(cmd_mid)
-                except Exception:
-                    pass
             await bot.send_message(chat_id=chat_id, text=f"✅ Город переименован в «{text}»!")
             return True

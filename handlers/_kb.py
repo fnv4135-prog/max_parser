@@ -184,9 +184,11 @@ async def show_main(bot, update: dict, user_id: int) -> None:
         try: await bot.answer_callback(cb_id)
         except Exception: pass
 
-    # Команда — удаляем её и старое меню, всегда шлём новое меню внизу чата
+    # Новое меню внизу чата. Если это была кнопка и правка не удалась, убираем
+    # сообщение бота с этой кнопкой. Команду админа не трогаем: в диалоге MAX
+    # даёт боту удалять только свои сообщения (#36).
     chat_id = bot.extract_chat_id(update) or user_id
-    if msg_mid:
+    if cb_id and msg_mid:
         try: await bot.delete_message(msg_mid)
         except Exception: pass
 
@@ -207,8 +209,9 @@ async def open_menu(bot, update: dict, user_id: int,
     """
     Переиспользует сообщения по стратегии:
     - callback: редактируем то сообщение, на котором нажали кнопку (msg_mid)
-    - команда (/cities и т.д.): удаляем команду, редактируем old_mid если знаем,
-      иначе шлём новое и удаляем предыдущее главное сообщение бота
+    - команда (/cities и т.д.): редактируем old_mid если знаем, иначе шлём
+      новое и удаляем предыдущее главное сообщение бота. Саму команду админа
+      не удаляем: в диалоге MAX даёт боту удалять только свои сообщения (#36)
     """
     from state import user_main_msg_id
     from max_api import inline_keyboard as _ik
@@ -248,12 +251,7 @@ async def open_menu(bot, update: dict, user_id: int,
         try: await bot.answer_callback(cb_id)
         except Exception: pass
     else:
-        # Текстовая команда: удаляем команду пользователя
-        if msg_mid:
-            try: await bot.delete_message(msg_mid)
-            except Exception: pass
-
-        # Редактируем старое главное сообщение если знаем его
+        # Текстовая команда: редактируем старое главное сообщение если знаем его
         old_mid = user_main_msg_id.get(user_id)
         if old_mid:
             try:
