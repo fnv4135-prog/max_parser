@@ -2,11 +2,11 @@
 """
 /ad - создание и публикация рекламы.
 
-Сценарий (переделан 30.09.2026, задача #13):
+Сценарий (переделан 30.09.2026, задача #13; несколько городов - #40):
   1. Текст                (FSM waiting_text, сообщение)
   2. Медиа, до 10 файлов  (FSM waiting_media, сообщения + кнопки "Готово" / "Без медиа")
-  3. Город                (кнопки)
-  4. Каналы               (кнопки-переключатели)
+  3. Города               (галочки, можно несколько, "Выбрать все", "Далее")
+  4. Каналы               (галочки по каналам выбранных городов, "Выбрать все", "Далее")
   5. Подпись канала       (по умолчанию БЕЗ подписи, переключатель "С подписью")
   6. Предпросмотр         (админу приходит ровно тот пост, что уйдёт в первый канал)
      -> "Опубликовать сейчас" | "Запланировать" | "Назад" | "Отмена"
@@ -21,8 +21,8 @@
 Данные между шагами - user_ad_data[user_id]:
     text       str                                    текст рекламы (HTML)
     media      [{"type": "image"|"video", "token"}]   токены загруженных файлов
-    city_id    int | "all"
-    channels   [channel_id, ...]                      выбранные каналы (str)
+    cities     [folder_id, ...]                       выбранные города
+    channels   [channel_id, ...]                      выбранные каналы (str), только из выбранных городов
     signature  bool                                   добавлять ли подпись канала
     date       "YYYY-MM-DD"                           выбранная дата (МСК)
     hour, minute int                                  выбранное время (МСК)
@@ -55,6 +55,8 @@ TEXT_LIMIT = 4000     # лимит текста сообщения MAX
 MSK = timezone(timedelta(hours=3))   # Москва без перехода на летнее время с 2014 года
 HOURS = range(8, 24)                 # часы публикации 08-23 (решено 30.09)
 MINUTES = (0, 15, 30, 45)
+KB_MAX_ROWS = 30                     # лимиты клавиатуры MAX: 30 рядов, 7 кнопок в ряду, 210 кнопок
+KB_MAX_PER_ROW = 7
 CALENDAR_MONTHS_AHEAD = 12
 
 MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль",
@@ -68,6 +70,8 @@ TEXT_PROMPT = (
     '<a href="https://example.com">ссылки</a>'
 )
 STALE = "Данные рекламы потеряны (бот перезапускался). Начните заново: /ad"
+CITIES_PROMPT = "Отметьте города для рекламы и нажмите «Далее»."
+CHANNELS_PROMPT = "Отметьте каналы для публикации и нажмите «Далее»."
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +114,10 @@ def _channel_signature(data: dict, channel_id: str) -> str | None:
     return db.get_publish_channel_signature(channel_id) if data.get("signature") else None
 
 
+def _channel_folder(channel_id: str) -> int | None:
+    return (db.get_publish_channel_by_channel_id(channel_id) or {}).get("folder_id")
+
+
 def _channel_name(channel_id: str) -> str:
     channel = db.get_publish_channel_by_channel_id(channel_id)
     return (channel or {}).get("channel_name") or str(channel_id)
@@ -118,7 +126,7 @@ def _channel_name(channel_id: str) -> str:
 def _ad_data(user_id: int) -> dict:
     if user_id not in user_ad_data:
         user_ad_data[user_id] = {
-            "text": "", "media": [], "city_id": None, "channels": [],
+            "text": "", "media": [], "cities": [], "channels": [],
             "signature": False, "preview_mids": [],
         }
     return user_ad_data[user_id]
@@ -151,20 +159,30 @@ def _media_kb(count: int) -> list:
     return [[first], [_btn_cancel()]]
 
 
-def _city_kb(folders: list) -> list:
-    rows = [[btn_callback(f["name"], f"ad_city|{f['id']}")] for f in folders]
-    return rows + [[btn_callback("Все города", "ad_city|all")], [_btn_cancel()]]
+def _grid(buttons: list, footer_rows: int) -> list:
+    """Раскладывает кнопки выбора по рядам: по одной, пока влезают в лимит MAX
+    по рядам, иначе в несколько столбцов (до 7). footer_rows - сколько рядов
+    займут кнопки под списком."""
+    free = KB_MAX_ROWS - footer_rows
+    per_row = min(KB_MAX_PER_ROW, max(1, -(-len(buttons) // free)))
+    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
 
 
-def _channels_kb(channels: list, selected: set) -> list:
-    rows = [
-        [btn_callback(
-            f"✓ {ch['channel_name']}" if ch["channel_id"] in selected else ch["channel_name"],
-            f"ad_toggle|{ch['channel_id']}",
-        )]
-        for ch in channels
+def _checkbox(label: str, checked: bool) -> str:
+    return f"✓ {label}" if checked else label
+
+
+def _pick_kb(items: list, selected: set, prefix: str, done: str, back: str | None) -> list:
+    """Экран выбора галочками: список, "Выбрать все" / "Снять все", "Далее",
+    "Назад" (если есть) и "Отмена". items - [(id, подпись)]."""
+    buttons = [btn_callback(_checkbox(label, key in selected), f"{prefix}|{key}") for key, label in items]
+    all_selected = bool(items) and all(key in selected for key, _ in items)
+    footer = [
+        [btn_callback("Снять все" if all_selected else "Выбрать все", f"{prefix}|all")],
+        [btn_callback("Далее", done)],
+        [btn_callback("Назад", back), _btn_cancel()] if back else [_btn_cancel()],
     ]
-    return rows + [[btn_callback("Далее", "ad_channels_done")], [_btn_cancel()]]
+    return _grid(buttons, len(footer)) + footer
 
 
 def _signature_kb(with_signature: bool) -> list:
@@ -286,6 +304,28 @@ async def _answer(bot, cb_id, text: str | None = None) -> None:
         log.warning(f"[AD] answer_callback failed: {e}")
 
 
+def _cities_with_channels() -> list:
+    """Города, в которых есть активные каналы: в остальные рекламу не отправить."""
+    return [f for f in db.get_folders() if db.get_publish_channels_by_folder(f["id"])]
+
+
+def _channels_of(cities: list) -> list:
+    """Каналы выбранных городов в порядке городов на экране, а не в порядке
+    нажатий: список не прыгает от того, какой город отметили первым."""
+    channels = []
+    for folder in db.get_folders():
+        if folder["id"] in cities:
+            channels.extend(db.get_publish_channels_by_folder(folder["id"]))
+    return channels
+
+
+def _toggle(selected: list, key, all_keys: list) -> list:
+    """Галочка: key - переключить один пункт, "all" - выбрать все или снять все."""
+    if key == "all":
+        return [] if all(k in selected for k in all_keys) else list(all_keys)
+    return [k for k in selected if k != key] if key in selected else selected + [key]
+
+
 def _selected_names(data: dict) -> list:
     return [_channel_name(ch) for ch in data.get("channels", [])]
 
@@ -333,28 +373,24 @@ async def _ask_media(bot, chat_id: int, user_id: int, note: str = "") -> None:
 
 
 async def _ask_city(bot, chat_id: int, user_id: int) -> None:
-    folders = db.get_folders()
+    folders = _cities_with_channels()
     if not folders:
         clear_state(user_id)
         user_ad_data.pop(user_id, None)
-        await _show(bot, chat_id, user_id, "Нет добавленных городов. Сначала создайте город.", [[_btn_cancel()]])
+        await _show(bot, chat_id, user_id, "Нет городов с каналами. Сначала добавьте канал.", [[_btn_cancel()]])
         return
     set_state(user_id, AdStates.waiting_city)
-    await _show(bot, chat_id, user_id, "Выберите город для рекламы:", _city_kb(folders))
+    items = [(f["id"], f["name"]) for f in folders]
+    kb = _pick_kb(items, set(_ad_data(user_id)["cities"]), "ad_city", "ad_cities_done", None)
+    await _show(bot, chat_id, user_id, CITIES_PROMPT, kb)
 
 
 async def _ask_channels(bot, chat_id: int, user_id: int) -> None:
     data = _ad_data(user_id)
     set_state(user_id, AdStates.waiting_channels)
-    if data.get("city_id") == "all":
-        names = "\n".join(_selected_names(data))
-        text = f"Выбраны все каналы ({len(data['channels'])}):\n{names}"
-        kb = [[btn_callback("Далее", "ad_channels_done")], [_btn_cancel()]]
-    else:
-        channels = db.get_publish_channels_by_folder(data["city_id"])
-        text = "Выберите каналы для публикации (можно несколько):"
-        kb = _channels_kb(channels, set(data["channels"]))
-    await _show(bot, chat_id, user_id, text, kb)
+    items = [(ch["channel_id"], ch["channel_name"]) for ch in _channels_of(data["cities"])]
+    kb = _pick_kb(items, set(data["channels"]), "ad_toggle", "ad_channels_done", "ad_back|cities")
+    await _show(bot, chat_id, user_id, CHANNELS_PROMPT, kb)
 
 
 async def _ask_signature(bot, chat_id: int, user_id: int) -> None:
@@ -440,7 +476,6 @@ async def _publish_now(bot, data: dict) -> tuple:
 
 def _schedule(data: dict, moment_msk: datetime) -> int:
     media_json = ad_media.dump(data["media"])
-    city_id = data.get("city_id")
     for channel_id in data["channels"]:
         db.add_scheduled_post(
             post_id=-1,                       # -1 = реклама, записи в posts нет
@@ -450,7 +485,7 @@ def _schedule(data: dict, moment_msk: datetime) -> int:
             image_url=None,
             signature=None,                   # подпись, если выбрана, уже в тексте
             is_ad=1,
-            folder_id=city_id if isinstance(city_id, int) else None,
+            folder_id=_channel_folder(channel_id),  # город самого канала: запись на канал
             media_list=media_json,
         )
     return len(data["channels"])
@@ -561,38 +596,42 @@ def register(dp: MaxDispatcher) -> None:
         await _answer(bot, cb_id)
         await _ask_city(bot, bot.extract_chat_id(update) or user_id, user_id)
 
-    # --- 3. Город -----------------------------------------------------------
+    # --- 3. Города -----------------------------------------------------------
     @dp.on_callback("ad_city|")
     async def cb_ad_city(update: dict, bot) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id):
             return
         cb_id = bot.extract_callback_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
         data = _ad_data(user_id)
         if not data.get("text"):
             await _answer(bot, cb_id, STALE)
             return
         raw = (bot.extract_callback_data(update) or "").split("|")[1]
-
-        if raw == "all":
-            channels = []
-            for folder in db.get_folders():
-                channels.extend(db.get_publish_channels_by_folder(folder["id"]))
-            if not channels:
-                await _answer(bot, cb_id, "Нет каналов ни в одном городе.")
-                return
-            data["city_id"] = "all"
-            data["channels"] = [ch["channel_id"] for ch in channels]
-        else:
-            city_id = int(raw)
-            if not db.get_publish_channels_by_folder(city_id):
-                await _answer(bot, cb_id, "В этом городе нет каналов.")
-                return
-            data["city_id"] = city_id
-            data["channels"] = []
+        all_ids = [f["id"] for f in _cities_with_channels()]
+        key = raw if raw == "all" else int(raw)
+        data["cities"] = [c for c in _toggle(data["cities"], key, all_ids) if c in all_ids]
+        # Каналы снятых городов больше не выбраны.
+        allowed = {ch["channel_id"] for ch in _channels_of(data["cities"])}
+        data["channels"] = [ch for ch in data["channels"] if ch in allowed]
         await _answer(bot, cb_id)
-        await _ask_channels(bot, chat_id, user_id)
+        await _ask_city(bot, bot.extract_chat_id(update) or user_id, user_id)
+
+    @dp.on_callback("ad_cities_done")
+    async def cb_ad_cities_done(update: dict, bot) -> None:
+        user_id = bot.extract_user_id(update)
+        if not user_id or not is_admin(user_id):
+            return
+        cb_id = bot.extract_callback_id(update)
+        data = _ad_data(user_id)
+        if not data.get("text"):
+            await _answer(bot, cb_id, STALE)
+            return
+        if not data["cities"]:
+            await _answer(bot, cb_id, "Отметьте хотя бы один город.")
+            return
+        await _answer(bot, cb_id)
+        await _ask_channels(bot, bot.extract_chat_id(update) or user_id, user_id)
 
     # --- 4. Каналы ----------------------------------------------------------
     @dp.on_callback("ad_toggle|")
@@ -602,16 +641,12 @@ def register(dp: MaxDispatcher) -> None:
             return
         cb_id = bot.extract_callback_id(update)
         data = _ad_data(user_id)
-        if not isinstance(data.get("city_id"), int):
+        if not data.get("text") or not data["cities"]:
             await _answer(bot, cb_id, STALE)
             return
-        channel_id = (bot.extract_callback_data(update) or "").split("|")[1]
-        selected = list(data["channels"])
-        if channel_id in selected:
-            selected.remove(channel_id)
-        else:
-            selected.append(channel_id)
-        data["channels"] = selected
+        key = (bot.extract_callback_data(update) or "").split("|")[1]
+        all_ids = [ch["channel_id"] for ch in _channels_of(data["cities"])]
+        data["channels"] = [ch for ch in _toggle(data["channels"], key, all_ids) if ch in all_ids]
         await _answer(bot, cb_id)
         await _ask_channels(bot, bot.extract_chat_id(update) or user_id, user_id)
 
@@ -667,12 +702,16 @@ def register(dp: MaxDispatcher) -> None:
         cb_id = bot.extract_callback_id(update)
         chat_id = bot.extract_chat_id(update) or user_id
         data = _ad_data(user_id)
-        if not _is_complete(data):
+        target = (bot.extract_callback_data(update) or "").split("|")[1]
+        # С экрана каналов назад к городам можно, даже если ни один канал не отмечен.
+        ready = data.get("text") if target == "cities" else _is_complete(data)
+        if not ready:
             await _answer(bot, cb_id, STALE)
             return
-        target = (bot.extract_callback_data(update) or "").split("|")[1]
         await _answer(bot, cb_id)
-        if target == "channels":
+        if target == "cities":
+            await _ask_city(bot, chat_id, user_id)
+        elif target == "channels":
             await _ask_channels(bot, chat_id, user_id)
         elif target == "signature":
             await _delete_preview(bot, data)
