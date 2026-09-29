@@ -34,7 +34,7 @@ def clean_state_and_db():
         if name.startswith("user_") and isinstance(value, dict):
             value.clear()
     conn = sqlite3.connect(Database().db_path)
-    for table in ("scheduled_posts", "publish_channels", "folders"):
+    for table in ("scheduled_posts", "publish_channels", "sources", "folders"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
     conn.executemany(

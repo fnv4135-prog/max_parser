@@ -571,6 +571,13 @@ def register(dp: MaxDispatcher) -> None:
         source_type = user_source_type.pop(user_id, None)
         clear_state(user_id)
 
+        # Город и тип сохраняют предыдущие шаги. Если их нет (словарь
+        # user_target_folder общий со сценарием каналов), запись в базу упала бы
+        # на NOT NULL и оставила бы базу заблокированной на запись (#42).
+        if folder_id is None or source_type is None:
+            await bot.send_message(chat_id=chat_id, text="⚠️ Данные потеряны. Начните заново через /add_source")
+            return True
+
         # Нормализация RSS
         if source_type == 'rss':
             normalized = _normalize_rss_url(value)
