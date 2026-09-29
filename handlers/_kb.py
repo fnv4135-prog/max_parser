@@ -6,7 +6,7 @@
   - Извлечение mid из ответа MAX API
 """
 from typing import List, Optional
-from max_api import btn_callback, btn_link, inline_keyboard
+from max_api import btn_callback
 from config import ADMIN_IDS
 
 

@@ -1,17 +1,16 @@
 # Lint rules are tightened step by step ("ratchet"): start with the rules
 # the code already passes, tighten after each cleanup, never loosen.
 #
-# Step 1 (now): fatal errors only - syntax errors, invalid comparisons and
-# statements, undefined names. Undefined names are the class of bug that
-# broke parsers/vk_parser.py on 16.09.2026.
-# Step 2: all pyflakes rules ("F") after the unused imports and variables
-# are cleaned up.
+# Step 1 (27.09.2026): fatal errors only - syntax errors, invalid comparisons
+# and statements, undefined names (the class of bug that broke
+# parsers/vk_parser.py on 16.09.2026).
+# Step 2 (30.09.2026, now): all pyflakes rules, after the cleanup of unused
+# imports and variables.
 target-version = "py312"
 
 [lint]
 select = [
     "E9",   # syntax errors
-    "F63",  # invalid comparisons (e.g. `is` with a literal)
-    "F7",   # statements in the wrong place (e.g. `return` outside a function)
-    "F82",  # undefined names
+    "F",    # all pyflakes rules: undefined names, unused imports and variables,
+            # redefinitions, invalid comparisons (step 2, 30.09.2026)
 ]

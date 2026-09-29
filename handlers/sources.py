@@ -233,7 +233,7 @@ def register(dp: MaxDispatcher) -> None:
                     msg_mid, text,
                     attachments=[inline_keyboard(_sources_list_kb(sources, folder_id))],
                 )
-            except Exception as e:
+            except Exception:
                 pass
         await bot.answer_callback(cb_id)
 
@@ -530,7 +530,7 @@ def register(dp: MaxDispatcher) -> None:
                     attachments=[inline_keyboard([[btn_cancel("cancel_add_source")]])],
                     format="html",
                 )
-            except Exception as e: pass
+            except Exception: pass
         await bot.answer_callback(cb_id)
 
     # ------------------------------------------------------------------

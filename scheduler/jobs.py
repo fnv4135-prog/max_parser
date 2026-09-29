@@ -19,7 +19,7 @@ import time
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
-from config import PARSE_INTERVAL, MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
+from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
 from database import Database
 from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
 from parsers.vk_parser import VKParser
@@ -319,7 +319,6 @@ async def _send_scheduled_ad(bot, channel_id: int, text: str, media_list_json: s
     Отправка рекламного поста в MAX.
     """
     from utils.post_sender import _upload_all
-    from max_api import attachment_image, attachment_video
 
     text = (text or '')[:4000]
 

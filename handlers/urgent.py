@@ -11,7 +11,7 @@
 """
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, show_main
+from handlers._kb import is_admin, extract_mid, show_main
 from database import Database
 from state import set_state, clear_state, in_state, UrgentStates, user_editing_urgent_id
 from utils.delete_utils import delete_message_later

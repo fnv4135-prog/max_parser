@@ -4,7 +4,6 @@ import os
 import hashlib
 import sys
 import tempfile
-import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -146,7 +145,7 @@ class TelegramParser:
         if isinstance(photos, dict):
             first = next(iter(photos.values()), None)
             if isinstance(first, dict) and first.get('token'):
-                logger.info(f"[TG] Фото загружено, token получен")
+                logger.info("[TG] Фото загружено, token получен")
                 return first['token']
 
         logger.error(f"[TG] Неожиданная структура payload: {payload}")
@@ -322,7 +321,6 @@ class TelegramParser:
         """Резолв через локальный in-memory кеш процесса - теперь используется
         только для invite-ссылок (joinchat/, +hash), которые не участвуют в
         общей книжке идентичности (у них нет обычного username)."""
-        global _entity_cache
         cache_key = username.strip().lstrip('@')
         if cache_key in _entity_cache:
             return _entity_cache[cache_key]

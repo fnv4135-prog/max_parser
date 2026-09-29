@@ -476,7 +476,6 @@ def register(dp: MaxDispatcher) -> None:
             return True
 
         buf = user_pending_media.setdefault(user_id, [])
-        post = user_current_post.get(user_id)
 
         for att in media_atts:
             if len(buf) >= 10:

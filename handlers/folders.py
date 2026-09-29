@@ -7,7 +7,7 @@ FSM-состояния: FolderStates.waiting_name, FolderStates.waiting_edit_nam
 """
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, btn_close, open_menu, show_main
+from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, btn_close, open_menu, show_main
 from database import Database
 from state import (
     FolderStates, set_state, clear_state, in_state,

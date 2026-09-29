@@ -27,7 +27,7 @@ import logging
 from datetime import datetime
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, post_publish_kb, post_restart_kb
+from handlers._kb import is_admin, build_list_kb, post_publish_kb, post_restart_kb
 from database import Database
 from state import (
     clear_state,
@@ -38,8 +38,7 @@ from state import (
     user_preview_msg_ids, user_list_msg_id,
 )
 from utils.post_sender import send_post
-from utils.delete_utils import delete_message_later
-from handlers.post_edit import _validate_post_id, _text_preview
+from handlers.post_edit import _validate_post_id
 
 log = logging.getLogger(__name__)
 db = Database()

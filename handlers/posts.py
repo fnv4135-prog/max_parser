@@ -42,7 +42,7 @@ from state import (
     user_source_filter,
     user_preview_msg_ids, user_list_msg_id,
 )
-from utils.post_sender import send_preview_media, get_media_urls
+from utils.post_sender import get_media_urls
 
 log = logging.getLogger(__name__)
 db  = Database()
@@ -208,7 +208,6 @@ async def _cleanup_all(bot, chat_id: int, user_id: int,
 async def _show_posts_for_user(bot, update: dict, user_id: int) -> None:
     """Общая логика показа постов — вызывается из cmd_posts и menu_posts."""
     from state import clear_state, user_main_msg_id
-    from handlers._kb import open_menu
     clear_state(user_id)
     user_posts_cache.pop(user_id, None)
     user_pages.pop(user_id, None)
@@ -413,7 +412,7 @@ def register(dp: MaxDispatcher) -> None:
                 user_list_msg_id[user_id] = msg_mid
             else:
                 await bot.answer_callback(cb_id)
-        except Exception as e:
+        except Exception:
             try:
                 await bot.answer_callback(bot.extract_callback_id(update), "❌ Ошибка", notification=True)
             except Exception:
@@ -515,7 +514,6 @@ def register(dp: MaxDispatcher) -> None:
             return
         cb_id   = bot.extract_callback_id(update)
         payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         post_id = int(payload.split("|")[1])
@@ -622,7 +620,7 @@ def register(dp: MaxDispatcher) -> None:
             if list_mid_cur:
                 try:
                     await bot.delete_message(list_mid_cur)
-                except Exception as e:
+                except Exception:
                     pass
                 user_list_msg_id.pop(user_id, None)
                 from state import user_main_msg_id
