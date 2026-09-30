@@ -6,6 +6,8 @@
     MAX_TOKEN   — токен бота MAX (обязательно)
     ADMIN_ID    — user_id администратора в MAX (можно несколько через запятую)
     VK_TOKEN    — сервисный ключ VK API
+    VK_VIDEO_FOLDERS — для каких папок качать видео из VK через yt-dlp (#24):
+                  "1,3" - эти папки, "*" - все, пусто - ни одной
 """
 import os
 from dotenv import load_dotenv

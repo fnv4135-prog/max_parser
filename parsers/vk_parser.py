@@ -1,17 +1,18 @@
 """
-VK Parser — парсинг групп через VK API
-С поддержкой скачивания фото и видео локально
+VK Parser — парсинг групп через VK API.
+Фото берутся ссылками, видео - описанием из вложения; скачивает его
+utils/vk_video.py уже для нового поста (#24).
 """
 
 import asyncio
 import aiohttp
-import hashlib
-import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 import logging
+
+from utils.vk_video import video_ref
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class VKPost:
     image_url: Optional[str]  # первое фото (для обратной совместимости)
     media_urls: List[str] = None  # все медиа (фото + видео)
     source: str = "vk"
+    video: Optional[dict] = None  # описание видео из вложения, качается позже (utils/vk_video.py)
 
     def __post_init__(self):
         if self.media_urls is None:
@@ -109,67 +111,6 @@ class VKParser:
             return result[0], err_code
         return None, err_code
 
-    async def _download_vk_video(self, owner_id: int, video_id: int, access_key: str,
-                                  post_id: str, max_duration: int = 90, max_size_mb: int = 50) -> Optional[str]:
-        """Скачивает видео из VK. Возвращает локальный путь или None."""
-        try:
-            videos_str = f"{owner_id}_{video_id}"
-            params = {"videos": videos_str, "extended": 1}
-            if access_key:
-                params["access_key"] = access_key
-
-            response, _err = await self._api_call("video.get", params)
-            if not response:
-                return None
-
-            items = response.get("items", [])
-            if not items:
-                return None
-
-            video = items[0]
-            duration = video.get("duration", 0)
-            if duration > max_duration:
-                logger.info(f"VK видео слишком длинное: {duration}с > {max_duration}с")
-                return None
-
-            files = video.get("files", {})
-            video_url = (files.get("mp4_480") or files.get("mp4_360") or
-                         files.get("mp4_240") or files.get("mp4_144"))
-            if not video_url:
-                logger.info(f"VK видео: нет прямых ссылок для {post_id}")
-                return None
-
-            file_hash = hashlib.md5(f"{post_id}_vkvideo".encode()).hexdigest()[:12]
-            existing = next((
-                os.path.join(self.media_path, f)
-                for f in os.listdir(self.media_path)
-                if f.startswith(file_hash)
-            ), None)
-            if existing:
-                return os.path.abspath(existing)
-
-            file_path = os.path.join(self.media_path, f"{file_hash}.mp4")
-            logger.info(f"VK: скачиваю видео {duration}с для {post_id}...")
-            async with self.session.get(video_url, timeout=120) as resp:
-                if resp.status != 200:
-                    logger.warning(f"VK видео HTTP {resp.status}")
-                    return None
-                size = 0
-                with open(file_path, 'wb') as f:
-                    async for chunk in resp.content.iter_chunked(1024 * 1024):
-                        size += len(chunk)
-                        if size > max_size_mb * 1024 * 1024:
-                            logger.warning(f"VK видео слишком большое: >{max_size_mb}MB")
-                            os.remove(file_path)
-                            return None
-                        f.write(chunk)
-
-            logger.info(f"VK: видео скачано {os.path.basename(file_path)}")
-            return os.path.abspath(file_path)
-        except Exception as e:
-            logger.warning(f"Не удалось скачать VK видео: {e}")
-            return None
-
     async def get_wall_posts(self, group_id: str, count: int = 20) -> tuple:
         screen_name = self._extract_group_id(group_id)
 
@@ -239,19 +180,10 @@ class VKParser:
                             if len(media_urls) >= 9:
                                 break
 
-            # Видео — первое найденное, скачиваем
-            for att in attachments:
-                if att["type"] == "video":
-                    v = att["video"]
-                    video_path = await self._download_vk_video(
-                        owner_id=v.get("owner_id"),
-                        video_id=v.get("id"),
-                        access_key=v.get("access_key", ""),
-                        post_id=post_id
-                    )
-                    if video_path:
-                        media_urls.append({'type': 'video', 'path': video_path})
-                    break
+            # Видео - первое найденное. Здесь не качаем и не спрашиваем API:
+            # только запоминаем описание из вложения. Скачивание - в
+            # scheduler/jobs.py и только для нового поста (#24).
+            video = next((video_ref(att["video"]) for att in attachments if att["type"] == "video"), None)
 
             # image_url — первый элемент (строка или path из dict)
             image_url = None
@@ -263,7 +195,7 @@ class VKParser:
             if is_ad_post(text):
                 return None
             text = clean_text(text)
-            if not text and not media_urls:
+            if not text and not media_urls and not video:
                 return None
 
             return VKPost(
@@ -275,7 +207,8 @@ class VKParser:
                     author_url=f"https://vk.com/{group_screen_name}",
                     published_at=pub_date,
                     image_url=image_url,
-                    media_urls=media_urls
+                    media_urls=media_urls,
+                    video=video,
                 )
         except Exception as e:
             logger.error(f"Ошибка конвертации VK поста: {e}")
