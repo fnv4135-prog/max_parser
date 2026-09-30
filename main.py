@@ -70,6 +70,7 @@ from bot_instance import set_bot
 from config import MAX_TOKEN, ADMIN_ID
 from config import WEBHOOK_URL, WEBHOOK_SECRET, WEBHOOK_HOST, WEBHOOK_PORT
 from scheduler.jobs import setup_scheduler
+from utils.loop_watchdog import LoopWatchdog
 
 # Хэндлеры — импортируем после логирования и конфига
 import handlers.autopilot as autopilot
@@ -156,6 +157,10 @@ async def main() -> None:
     bot = MaxBot(token=MAX_TOKEN)
     await bot.start()
     set_bot(bot)
+
+    # Сторож замираний цикла событий (#48): пишет [LOOP_LAG] со строкой-виновником.
+    # Ссылка на задачу держится до конца main(), иначе её может собрать сборщик мусора.
+    _watchdog_task = LoopWatchdog().start()
 
     # Проверяем связь с MAX API
     try:
