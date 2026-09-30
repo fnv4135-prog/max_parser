@@ -2,14 +2,11 @@
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, show_main
-from database import Database
+from database import db
 from state import set_state, clear_state, in_state, StopWordStates
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
-db = Database()
-
-
 def _sw_text(words: list) -> str:
     if not words:
         return "<b>Стоп-слова</b>\n\nСписок пуст."

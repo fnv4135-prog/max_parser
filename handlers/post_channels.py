@@ -28,7 +28,7 @@ from datetime import datetime
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, build_list_kb, post_publish_kb, post_restart_kb
-from database import Database
+from database import db
 from state import (
     clear_state,
     user_current_post, user_edited_text,
@@ -41,9 +41,6 @@ from utils.post_sender import send_post
 from handlers.post_edit import _validate_post_id
 
 log = logging.getLogger(__name__)
-db = Database()
-
-
 # ---------------------------------------------------------------------------
 # Вспомогательные функции
 # ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
 from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
-from database import Database
+from database import db
 from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
 from parsers.vk_parser import VKParser
 from parsers.tg_parser import TelegramParser
@@ -29,7 +29,6 @@ from utils.circuit_breaker import CircuitBreaker
 
 log = logging.getLogger(__name__)
 
-db = Database()
 cb = CircuitBreaker(db, threshold=5, initial_pause=10800, max_pause=86400)  # VK: 5 ошибок подряд, 3ч→24ч
 cb_tg = CircuitBreaker(db, threshold=3, initial_pause=21600, max_pause=172800)  # TG: 3 канала подряд, 6ч→48ч
 

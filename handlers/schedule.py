@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, edit_or_send
-from database import Database
+from database import db
 from state import (
     ScheduleEditStates, set_state, clear_state, in_state,
     user_editing_scheduled_id,
@@ -21,9 +21,6 @@ from state import (
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
-db = Database()
-
-
 # ---------------------------------------------------------------------------
 # Вспомогательные функции
 # ---------------------------------------------------------------------------

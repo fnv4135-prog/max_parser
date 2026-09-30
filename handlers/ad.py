@@ -37,7 +37,7 @@ import calendar
 import logging
 from datetime import date, datetime, timedelta, timezone
 
-from database import Database
+from database import db
 from handlers._kb import extract_mid, is_admin, open_menu, show_main
 from max_api import (
     MaxDispatcher,
@@ -48,8 +48,6 @@ from state import AdStates, clear_state, in_state, set_state, user_ad_data, user
 from utils import ad_media
 
 log = logging.getLogger(__name__)
-db = Database()
-
 MAX_MEDIA = 10        # максимум файлов в рекламном посте
 TEXT_LIMIT = 4000     # лимит текста сообщения MAX
 MSK = timezone(timedelta(hours=3))   # Москва без перехода на летнее время с 2014 года

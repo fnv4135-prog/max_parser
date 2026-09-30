@@ -12,13 +12,11 @@
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, show_main
-from database import Database
+from database import db
 from state import set_state, clear_state, in_state, UrgentStates, user_editing_urgent_id
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
-db = Database()
-
 _DEFAULT_URGENT_WORDS = [
     "дтп", "авария", "пожар", "чс", "срочно", "экстренно",
     "взрыв", "эвакуация", "погиб", "задержан", "обрушение",
@@ -356,10 +354,7 @@ def register(dp: MaxDispatcher) -> None:
             return True
 
         try:
-            conn = db.get_conn()
-            conn.execute("UPDATE posts SET text = ? WHERE id = ?", (text, post_id))
-            conn.commit()
-            conn.close()
+            db.update_post_text(post_id, text)
         except Exception as e:
             log.error(f"[URGENT_FSM] Ошибка UPDATE: {e}")
             return True

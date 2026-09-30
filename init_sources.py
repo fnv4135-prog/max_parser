@@ -17,10 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from database import Database
-
-db = Database()
-
+from database import db
 
 def add_folder_if_missing(name: str) -> int:
     """Возвращает id папки — существующей или новой."""

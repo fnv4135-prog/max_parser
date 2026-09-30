@@ -13,7 +13,7 @@ import aiohttp
 import ssl
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main
-from database import Database
+from database import db
 from state import (
     SourceStates, set_state, clear_state, in_state,
     user_target_folder, user_source_type,
@@ -21,8 +21,6 @@ from state import (
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
-db = Database()
-
 _TYPE_ICONS = {"vk": "📘 VK", "telegram": "✈️ TG", "rss": "📰 RSS"}
 _TYPE_NAMES = {"vk": "VK", "telegram": "Telegram", "rss": "RSS"}
 _PER_PAGE = 7   # MAX лимит ~10 строк, оставляем место для навигации

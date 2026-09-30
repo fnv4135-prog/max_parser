@@ -32,7 +32,7 @@ from handlers._kb import (
     is_admin, extract_mid, edit_or_send,
     post_preview_kb, post_publish_kb,
 )
-from database import Database
+from database import db
 from state import (
     PostEditStates, set_state, clear_state, in_state,
     user_current_post, user_edited_text,
@@ -45,9 +45,6 @@ from state import (
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
-db = Database()
-
-
 # ---------------------------------------------------------------------------
 # Общие вспомогательные функции
 # ---------------------------------------------------------------------------
