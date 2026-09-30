@@ -3,12 +3,11 @@ import logging
 from datetime import datetime, timedelta, date
 from typing import List, Dict
 
-from database import Database
+from database import db
 from bot_instance import get_bot
 from config import ADMIN_IDS
 from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
 
-db = Database()
 log = logging.getLogger(__name__)
 
 _plan_summary_date: str = ""

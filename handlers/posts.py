@@ -33,7 +33,7 @@ from handlers._kb import (
     post_preview_kb, post_restart_kb,
     open_menu, show_main, build_list_kb,
 )
-from database import Database
+from database import db
 from state import (
     clear_state, in_state,
     user_posts_cache, user_pages,
@@ -45,8 +45,6 @@ from state import (
 from utils.post_sender import get_media_urls
 
 log = logging.getLogger(__name__)
-db  = Database()
-
 _SOURCE_ICON = {'vk': '📺', 'telegram': '📱', 'rss': '🌐'}
 _SOURCE_NAME = {'vk': '📺 VK', 'telegram': '📱 TG', 'rss': '🌐 RSS', 'all': '📋 Все'}
 

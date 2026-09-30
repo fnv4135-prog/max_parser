@@ -5,15 +5,12 @@ from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, show_main
-from database import Database
+from database import db
 from state import (
     AutopilotStates, set_state, clear_state, in_state, user_autopilot_folder, user_editing_scheduled_id,
 )
 
 log = logging.getLogger(__name__)
-db = Database()
-
-
 # ---------------------------------------------------------------------------
 # Клавиатуры
 # ---------------------------------------------------------------------------
@@ -655,14 +652,7 @@ def register(dp: MaxDispatcher) -> None:
         payload   = bot.extract_callback_data(update) or ""
         folder_id = int(payload.split("|")[1])
         await bot.answer_callback(cb_id, "Пересформирую план...", notification=True)
-        import sqlite3 as _sq
-        conn = _sq.connect(db.db_path)
-        conn.execute(
-            "DELETE FROM scheduled_posts WHERE folder_id=? AND status='pending'",
-            (folder_id,)
-        )
-        conn.commit()
-        conn.close()
+        db.delete_pending_scheduled(folder_id)
         from scheduler.autopilot_jobs import build_autopilot_plan
         result = await build_autopilot_plan(folder_id)
         msg_mid = bot.extract_message_id(update)
@@ -999,10 +989,7 @@ def register(dp: MaxDispatcher) -> None:
             return True
 
         try:
-            conn = db.get_conn()
-            conn.execute("UPDATE scheduled_posts SET text = ? WHERE id = ?", (text, scheduled_id))
-            conn.commit()
-            conn.close()
+            db.update_scheduled_text(scheduled_id, text)
         except Exception as e:
             log.error(f"[AP_FSM] Ошибка UPDATE: {e}")
             return True

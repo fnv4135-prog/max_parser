@@ -11,7 +11,7 @@
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main
-from database import Database
+from database import db
 from state import (
     ChannelStates, set_state, clear_state, in_state,
     user_target_folder, user_editing_channel,
@@ -19,9 +19,6 @@ from state import (
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
-db = Database()
-
-
 # ---------------------------------------------------------------------------
 # Вспомогательные клавиатуры
 # ---------------------------------------------------------------------------
@@ -69,15 +66,8 @@ def _confirm_del_ch_kb(ch_db_id: int, folder_id: int) -> list:
 
 
 def _get_channel_row(channel_db_id: int) -> dict:
-    """Достаём строку канала из БД напрямую."""
-    conn = db.get_conn()
-    cur  = conn.cursor()
-    cur.execute("PRAGMA table_info(publish_channels)")
-    cols = [c[1] for c in cur.fetchall()]
-    cur.execute("SELECT * FROM publish_channels WHERE id = ?", (channel_db_id,))
-    row = cur.fetchone()
-    conn.close()
-    return dict(zip(cols, row)) if row else None
+    """Строка канала по id записи."""
+    return db.get_publish_channel(channel_db_id)
 
 
 # ---------------------------------------------------------------------------

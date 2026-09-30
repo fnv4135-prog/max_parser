@@ -1,5 +1,6 @@
 # handlers/start.py
 import logging
+from database import db
 from max_api import MaxDispatcher, inline_keyboard
 from handlers._kb import is_admin, open_menu, show_main
 from state import (
@@ -31,8 +32,7 @@ def register(dp: MaxDispatcher) -> None:
             return
         chat_id = bot.extract_chat_id(update) or user_id
         log.info(f"/start from user_id={user_id}")
-        from database import Database as _DB
-        _DB().save_admin_chat(user_id, chat_id)
+        db.save_admin_chat(user_id, chat_id)
 
         # Сброс FSM и кэша
         clear_state(user_id)
@@ -55,10 +55,9 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         from state import clear_state
-        from database import Database
         from handlers.folders import _cities_kb
         clear_state(user_id)
-        folders = Database().get_folders()
+        folders = db.get_folders()
         text = "🏙 Список городов:" if folders else "📭 Нет городов. Нажмите «➕ Добавить город»:"
         await open_menu(bot, update, user_id, text, _cities_kb(folders))
 
@@ -67,18 +66,16 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         from state import clear_state
-        from database import Database
         from handlers._kb import btn_cancel
         from handlers.sources import _sources_text, _sources_list_kb, _folders_kb as _src_folders_kb
         clear_state(user_id)
-        db_ = Database()
-        folders = db_.get_folders()
+        folders = db.get_folders()
         if not folders:
             await open_menu(bot, update, user_id,
                 "📭 Нет городов.", [[btn_cancel("cancel_sources")]])
             return
         if len(folders) == 1:
-            sources = db_.get_sources_by_folder(folders[0]['id'])
+            sources = db.get_sources_by_folder(folders[0]['id'])
             await open_menu(bot, update, user_id,
                 _sources_text(folders[0], sources, 'all', 0),
                 _sources_list_kb(sources, folders[0]['id']))
@@ -91,19 +88,17 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         from state import clear_state
-        from database import Database
         from handlers._kb import btn_cancel
         from handlers.publish_channels import _folders_kb as _ch_folders_kb, _channels_list_kb
         clear_state(user_id)
-        db_ = Database()
-        folders = db_.get_folders()
+        folders = db.get_folders()
         if not folders:
             await open_menu(bot, update, user_id,
                 "📭 Нет городов.", [[btn_cancel("cancel_channels")]])
             return
         if len(folders) == 1:
             folder = folders[0]
-            channels = db_.get_publish_channels_by_folder(folder['id'])
+            channels = db.get_publish_channels_by_folder(folder['id'])
             text = (f"📢 Каналы «{folder['name']}»:" if channels
                     else f"📭 В «{folder['name']}» нет каналов.")
             await open_menu(bot, update, user_id, text,
@@ -117,11 +112,10 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id): return
         from state import clear_state
-        from database import Database
         from handlers._kb import btn_cancel
         from handlers.publish_channels import _folders_kb as _ch_folders_kb
         clear_state(user_id)
-        folders = Database().get_folders()
+        folders = db.get_folders()
         if not folders:
             await open_menu(bot, update, user_id,
                 "📭 Нет городов.", [[btn_cancel("cancel_add_channel")]])
@@ -154,8 +148,7 @@ def register(dp: MaxDispatcher) -> None:
         msg_mid = bot.extract_message_id(update)
         try:
             from handlers.stopwords import _sw_text, _sw_kb
-            from database import Database as _DB
-            words = _DB().get_stop_words()
+            words = db.get_stop_words()
             if msg_mid:
                 await bot.edit_message(
                     msg_mid, _sw_text(words),
@@ -176,9 +169,8 @@ def register(dp: MaxDispatcher) -> None:
         msg_mid = bot.extract_message_id(update)
         chat_id = bot.extract_chat_id(update) or user_id
         from handlers.urgent import _show_next_urgent, _ensure_defaults
-        from database import Database as _DB
         _ensure_defaults()
-        count = _DB().get_urgent_count()
+        count = db.get_urgent_count()
         if count == 0:
             await bot.answer_callback(cb_id, "Нет срочных новостей", notification=True)
             return
@@ -198,11 +190,9 @@ def register(dp: MaxDispatcher) -> None:
         if not user_id or not is_admin(user_id): return
         cb_id   = bot.extract_callback_id(update)
         msg_mid = bot.extract_message_id(update)
-        from database import Database as _DB
         from handlers.autopilot import _cities_kb
         from max_api import inline_keyboard
-        _db = _DB()
-        folders = _db.get_folders()
+        folders = db.get_folders()
         if not folders:
             await bot.answer_callback(cb_id, "Нет городов", notification=True)
             return

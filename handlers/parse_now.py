@@ -6,21 +6,15 @@ from max_api import MaxDispatcher
 from handlers._kb import is_admin, extract_mid
 from scheduler.jobs import parse_vk_and_save, parse_rss_and_save
 from state import clear_state
-from database import Database
+from database import db
 
 log = logging.getLogger(__name__)
-db = Database()
-
 def _last_tg_parse_info() -> str:
     """Возвращает строку о последнем TG парсинге."""
     try:
-        conn = db.get_conn()
-        cursor = conn.cursor()
-        cursor.execute("SELECT MAX(parsed_at) FROM posts WHERE source = 'telegram'")
-        row = cursor.fetchone()
-        conn.close()
-        if row and row[0]:
-            last = datetime.fromisoformat(row[0])
+        last_parsed = db.get_last_parsed_at('telegram')
+        if last_parsed:
+            last = datetime.fromisoformat(last_parsed)
             now = datetime.utcnow()
             diff = now - last
             minutes = int(diff.total_seconds() // 60)
