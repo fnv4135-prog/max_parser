@@ -24,7 +24,7 @@ from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
 from parsers.vk_parser import VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
-from utils import ad_media
+from utils import ad_media, vk_video
 from utils.circuit_breaker import CircuitBreaker
 
 log = logging.getLogger(__name__)
@@ -89,6 +89,7 @@ async def parse_vk_and_save():
         log.info("Нет VK источников")
         return
 
+    video_stats = vk_video.VideoStats()
     async with VKParser(token, media_path=MEDIA_PATH_VK) as parser:
         new_count = 0
         skipped = 0
@@ -132,6 +133,11 @@ async def parse_vk_and_save():
                         continue
                     exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
                     if not exists:
+                        # Видео качаем только здесь: пост новый и прошёл проверки (#24)
+                        await vk_video.attach(post, src['folder_id'], MEDIA_PATH_VK, video_stats)
+                        if not post.text and not post.media_urls:
+                            skipped += 1          # был только видео, а оно не скачалось
+                            continue
                         await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
                             post_id=p.post_id,
                             source=p.source,
@@ -156,6 +162,8 @@ async def parse_vk_and_save():
                 log.error(f"VK парсинг источника {src['value']}: {e}")
 
     log.info(f"VK готово. Добавлено: {new_count}, пропущено: {skipped}")
+    if video_stats.line():
+        log.info(video_stats.line())
 
 
 async def parse_telegram_and_save():
