@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from typing import List, Optional, Union
 
 from max_api import MaxBot, attachment_image, attachment_video
@@ -117,11 +118,38 @@ async def _upload_one_with_retry(bot: MaxBot, item: Union[str, dict]) -> Optiona
 
 async def _upload_all(bot: MaxBot, media_urls: List) -> List[dict]:
     """Загружает все медиа поста параллельно, не по очереди. Максимум 10 вложений, retry при ошибке."""
+    attachments, _ = await upload_all_timed(bot, media_urls)
+    return attachments
+
+
+async def upload_all_timed(bot: MaxBot, media_urls: List) -> tuple:
+    """То же, что _upload_all, плюс замер (#48): (вложения, timing).
+
+    timing: photos, videos, failed - количество; photo_s, video_s - самая долгая
+    загрузка своего типа (идут параллельно, поэтому важен максимум); total_s -
+    всё вместе. Фото из VK уходят в MAX ссылкой, их "загрузка" мгновенная, а
+    скачивает их сам MAX при отправке - это время попадает в показ сообщения.
+    """
     items = media_urls[:10]
+    timing = {"photos": 0, "videos": 0, "failed": 0, "photo_s": 0.0, "video_s": 0.0, "total_s": 0.0}
     if not items:
-        return []
-    results = await asyncio.gather(*[_upload_one_with_retry(bot, item) for item in items])
-    return [att for att in results if att]
+        return [], timing
+
+    async def one(item):
+        started = time.monotonic()
+        att = await _upload_one_with_retry(bot, item)
+        return item, att, time.monotonic() - started
+
+    started = time.monotonic()
+    results = await asyncio.gather(*[one(item) for item in items])
+    for item, att, took in results:
+        kind = "video" if _is_video(item) else "photo"
+        timing[kind + "s"] += 1
+        timing[kind + "_s"] = max(timing[kind + "_s"], took)
+        if not att:
+            timing["failed"] += 1
+    timing["total_s"] = time.monotonic() - started
+    return [att for _, att, _ in results if att], timing
 
 
 # ---------------------------------------------------------------------------

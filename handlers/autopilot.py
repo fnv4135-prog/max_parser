@@ -1,5 +1,6 @@
 # handlers/autopilot.py
 import logging
+import time
 from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
@@ -161,10 +162,23 @@ def _review_kb(folder_id: int, index: int, total: int, scheduled_id: int, date_s
 
 # ---------------------------------------------------------------------------
 # Вспомогательная функция показа поста плана
+def _log_review_timing(folder_id: int, slot_id, timing: dict, db_s: float, show_s: float,
+                       fallback: bool, total_s: float) -> None:
+    """Одна строка замера на каждый показ поста плана (#48): что тормозит -
+    загрузка видео, фото (их качает сам MAX при показе) или показ сообщения."""
+    log.info(
+        f"[REVIEW_TIMING] folder={folder_id} slot={slot_id} "
+        f"photos={timing['photos']} videos={timing['videos']} failed={timing['failed']} "
+        f"upload={timing['total_s']:.1f}s (photo {timing['photo_s']:.1f}s, video {timing['video_s']:.1f}s) "
+        f"show={show_s:.1f}s fallback={'yes' if fallback else 'no'} db={db_s:.1f}s total={total_s:.1f}s"
+    )
+
+
 # ---------------------------------------------------------------------------
 
 async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_str: str, cb_prefix: str = "ap") -> None:
     """Отправляет новое сообщение с постом плана (используется после редактирования)."""
+    started = time.monotonic()
     folder  = db.get_folder_by_id(folder_id)
     fname   = folder['name'] if folder else f"Город #{folder_id}"
     scheduled = db.get_scheduled_by_folder(folder_id, target_date=date_str)
@@ -199,22 +213,27 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
         from utils.post_sender import get_media_urls
         media_urls = get_media_urls(post) or []
 
+    db_s = time.monotonic() - started
     attachments = []
+    timing = {"photos": 0, "videos": 0, "failed": 0, "photo_s": 0.0, "video_s": 0.0, "total_s": 0.0}
     if media_urls:
         try:
-            from utils.post_sender import _upload_all
-            uploaded = await _upload_all(bot, media_urls)
+            from utils.post_sender import upload_all_timed
+            uploaded, timing = await upload_all_timed(bot, media_urls)
             attachments.extend(uploaded)
         except Exception as e:
             log.warning(f"[REVIEW] Не удалось загрузить медиа: {e}")
     attachments.append(inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix)))
 
+    shown = time.monotonic()
     resp = await bot.send_message(
         chat_id=chat_id,
         text=nav_text,
         attachments=attachments,
         format="html",
     )
+    _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, False,
+                       time.monotonic() - started)
     from state import user_main_msg_id
     from handlers._kb import extract_mid
     new_mid = extract_mid(resp)
@@ -223,6 +242,7 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
 
 
 async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: str, cb_prefix: str = "ap") -> None:
+    started = time.monotonic()
     folder  = db.get_folder_by_id(folder_id)
     fname   = folder['name'] if folder else f"Город #{folder_id}"
 
@@ -263,16 +283,19 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
         from utils.post_sender import get_media_urls
         media_urls = get_media_urls(post) or []
 
+    db_s = time.monotonic() - started
     attachments = []
+    timing = {"photos": 0, "videos": 0, "failed": 0, "photo_s": 0.0, "video_s": 0.0, "total_s": 0.0}
     if media_urls:
         try:
-            from utils.post_sender import _upload_all
-            uploaded = await _upload_all(bot, media_urls)
+            from utils.post_sender import upload_all_timed
+            uploaded, timing = await upload_all_timed(bot, media_urls)
             attachments.extend(uploaded)
         except Exception as e:
             log.warning(f"[REVIEW] Не удалось загрузить медиа: {e}")
     attachments.append(inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix)))
 
+    shown, fallback = time.monotonic(), False
     if msg_mid:
         try:
             await bot.edit_message(
@@ -281,7 +304,11 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
                 attachments=attachments,
                 format="html",
             )
-        except Exception:
+        except Exception as e:
+            # MAX не принял правку с медиа - показываем пост без них. Раньше это
+            # было молча, теперь видно в [REVIEW_TIMING] как fallback=yes (#48).
+            fallback = True
+            log.warning(f"[REVIEW] правка с медиа не прошла, показываю без них: {e}")
             try:
                 await bot.edit_message(
                     msg_mid,
@@ -290,6 +317,8 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
                     format="html",
                 )
             except Exception: pass
+    _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, fallback,
+                       time.monotonic() - started)
 
 
 # ---------------------------------------------------------------------------
