@@ -38,7 +38,8 @@ def clean_state_and_db():
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
     conn = sqlite3.connect(Database().db_path)
-    for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings", "folders"):
+    for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
+                  "circuit_breaker_state", "folders"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
     conn.executemany(
