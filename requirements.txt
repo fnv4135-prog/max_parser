@@ -2,8 +2,7 @@ aiohttp>=3.8
 python-dotenv>=1.0
 apscheduler>=3.10
 feedparser>=6.0
-vk-api>=11.9
+readability-lxml>=0.8  # parsers/rss_parser.py, full article text
 telethon>=1.36
-cryptg>=0.4
-maxbot-api-client-python>=1.0.0
+cryptg>=0.4  # not imported: Telethon picks it up itself to speed up encryption
 yt-dlp==2026.8.19  # VK video (#24); pinned: VK breaks extractors, update deliberately via PR

@@ -1,3 +1,10 @@
+"""Сколько срочных новостей за день дошло до очереди и сколько отклонил
+ИИ-фильтр, по городам. Читает логи бота, в базу не ходит.
+
+Запуск из папки бота (пути к логам относительные):
+    cd /root/bots/max_parser && venv/bin/python scripts/urgent_daily_stats.py [ГГГГ-ММ-ДД]
+Без даты - вчерашний день (UTC). Логи хранятся неделю, старше не посчитать.
+"""
 import re, gzip, glob, sys, subprocess
 from collections import defaultdict
 
