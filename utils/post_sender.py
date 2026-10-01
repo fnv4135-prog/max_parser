@@ -18,9 +18,10 @@ import json
 import logging
 import os
 import time
-from typing import List, Optional, Union
+from typing import List, Union
 
 from max_api import MaxBot, attachment_image, attachment_video
+from utils import media_items
 
 log = logging.getLogger(__name__)
 
@@ -53,58 +54,74 @@ def get_media_urls(post: dict) -> List[Union[str, dict]]:
 
 
 def _is_video(item) -> bool:
-    return isinstance(item, dict) and item.get('type') == 'video'
-
-
-def _media_id(item) -> str:
-    if isinstance(item, dict):
-        return item.get('id', item.get('file_id', ''))
-    return str(item) if item else ''
+    return media_items.is_video(item)
 
 
 # ---------------------------------------------------------------------------
-# Загрузка медиа в MAX (двухшаговая для изображений)
+# Загрузка медиа в MAX
 # ---------------------------------------------------------------------------
 
-# path -> token. Один и тот же физический файл может показываться много раз
-# (Пред./След., повторное открытие поста) -- без кеша каждый показ заново
-# грузил видео на сервера MAX. Живёт в памяти процесса, сбрасывается рестартом.
+# path -> (token, время загрузки). Видео, которого нет в плане и пуле замен
+# ("Срочные", список постов), фоновая загрузка не трогает; без кеша каждое
+# листание грузило бы файл в MAX заново. Тот же срок, что у токенов в базе
+# (media_items.TOKEN_TTL). Живёт в памяти процесса.
 _video_token_cache: dict = {}
 
 
-async def _upload_item(bot: MaxBot, item: Union[str, dict]) -> Optional[dict]:
-    if isinstance(item, dict):
-        if item.get('type') == 'video':
-            path = item.get('path', '')
-            if not path or not os.path.isfile(path):
-                log.warning(f"[UPLOAD_ITEM] Видео не найдено: {path}")
-                return None
-            cached_token = _video_token_cache.get(path)
-            if cached_token:
-                log.info(f"[UPLOAD_ITEM] Видео из кеша, без повторной заливки: {path}")
-                return attachment_video(cached_token)
-            token = await bot.upload_video(path)
+def _cached_video_token(path: str, now: float) -> tuple:
+    token, at = _video_token_cache.get(path, (None, 0.0))
+    if token and now - at < media_items.TOKEN_TTL:
+        return token, now - at
+    return None, None
+
+
+async def _upload_item(bot: MaxBot, item: Union[str, dict], use_tokens: bool = True) -> tuple:
+    """Вложение для одного элемента медиа: (attachment или None, возраст токена).
+
+    Возраст есть, только если отправляется токен, который мог протухнуть
+    (сохранённый рядом с исходником или из кеша видео); по нему send_with_media
+    решает, стоит ли повторять отправку с исходников.
+    use_tokens=False - такие токены не берутся, всё грузится из исходников."""
+    now = time.time()
+    if use_tokens or media_items.source_of(item) is None:
+        token = media_items.usable_token(item, now)
+        if token:
+            age = media_items.token_age(item, now)
+            att = attachment_video(token) if _is_video(item) else attachment_image(token)
+            return att, age
+
+    if _is_video(item):
+        path = item.get('path', '')
+        if not path or not os.path.isfile(path):
+            log.warning(f"[UPLOAD_ITEM] Видео не найдено: {path}")
+            return None, None
+        if use_tokens:
+            token, age = _cached_video_token(path, now)
             if token:
-                _video_token_cache[path] = token
-                return attachment_video(token)
-            log.warning(f"[UPLOAD_ITEM] upload_video вернул None для {path}")
-            return None
-        return attachment_image(item)
+                return attachment_video(token), age
+        token = await bot.upload_video(path)
+        if token:
+            _video_token_cache[path] = (token, now)
+            return attachment_video(token), None
+        log.warning(f"[UPLOAD_ITEM] upload_video вернул None для {path}")
+        return None, None
 
-    if isinstance(item, str):
-        return attachment_image(item)
+    source = media_items.source_of(item)
+    if source:
+        return attachment_image(source), None      # ссылка: MAX скачает сам
+    if isinstance(item, dict):
+        return attachment_image(item), None        # готовый payload
+    return None, None
 
-    return None
 
-
-async def _upload_one_with_retry(bot: MaxBot, item: Union[str, dict]) -> Optional[dict]:
+async def _upload_one_with_retry(bot: MaxBot, item: Union[str, dict], use_tokens: bool = True) -> tuple:
     """Грузит один элемент с ретраем (2 попытки, как раньше). Вынесено отдельной
     корутиной, чтобы несколько вложений одного поста грузились параллельно
     через asyncio.gather, а не по очереди."""
-    att = None
+    att, age = None, None
     for attempt in range(2):
         try:
-            att = await _upload_item(bot, item)
+            att, age = await _upload_item(bot, item, use_tokens)
             if att:
                 break
         except Exception as e:
@@ -113,7 +130,7 @@ async def _upload_one_with_retry(bot: MaxBot, item: Union[str, dict]) -> Optiona
                 await asyncio.sleep(1)
     if not att:
         log.warning(f"[UPLOAD_ALL] Не удалось загрузить: {str(item)[:80]}")
-    return att
+    return att, age
 
 
 async def _upload_all(bot: MaxBot, media_urls: List) -> List[dict]:
@@ -122,34 +139,65 @@ async def _upload_all(bot: MaxBot, media_urls: List) -> List[dict]:
     return attachments
 
 
-async def upload_all_timed(bot: MaxBot, media_urls: List) -> tuple:
+async def upload_all_timed(bot: MaxBot, media_urls: List, use_tokens: bool = True) -> tuple:
     """То же, что _upload_all, плюс замер (#48): (вложения, timing).
 
     timing: photos, videos, failed - количество; photo_s, video_s - самая долгая
     загрузка своего типа (идут параллельно, поэтому важен максимум); total_s -
-    всё вместе. Фото из VK уходят в MAX ссылкой, их "загрузка" мгновенная, а
-    скачивает их сам MAX при отправке - это время попадает в показ сообщения.
+    всё вместе; token_ages - возраст отправляемых токенов, которые могли
+    протухнуть. Фото ссылкой "загружается" мгновенно, а скачивает его сам MAX
+    при отправке - это время попадает в показ сообщения.
     """
     items = media_urls[:10]
-    timing = {"photos": 0, "videos": 0, "failed": 0, "photo_s": 0.0, "video_s": 0.0, "total_s": 0.0}
+    timing = {"photos": 0, "videos": 0, "failed": 0, "photo_s": 0.0, "video_s": 0.0, "total_s": 0.0,
+              "token_ages": []}
     if not items:
         return [], timing
 
     async def one(item):
         started = time.monotonic()
-        att = await _upload_one_with_retry(bot, item)
-        return item, att, time.monotonic() - started
+        att, age = await _upload_one_with_retry(bot, item, use_tokens)
+        return item, att, age, time.monotonic() - started
 
     started = time.monotonic()
     results = await asyncio.gather(*[one(item) for item in items])
-    for item, att, took in results:
+    for item, att, age, took in results:
         kind = "video" if _is_video(item) else "photo"
         timing[kind + "s"] += 1
         timing[kind + "_s"] = max(timing[kind + "_s"], took)
         if not att:
             timing["failed"] += 1
+        elif age is not None:
+            timing["token_ages"].append(age)
     timing["total_s"] = time.monotonic() - started
-    return [att for _, att, _ in results if att], timing
+    return [att for _, att, _, _ in results if att], timing
+
+
+async def send_with_media(bot: MaxBot, media_urls: List, send, extra: list = (), uploaded: tuple = None) -> tuple:
+    """Загружает медиа и вызывает send(attachments) - правку или отправку
+    сообщения. Возвращает (то, что вернул send, timing).
+
+    Если MAX отказал, а среди вложений были токены, которые могли протухнуть,
+    всё грузится заново из исходников и send вызывается ещё раз (#48). Какую
+    ошибку MAX отдаёт на протухший токен, не задокументировано, поэтому повтор
+    на любую ошибку; строка [MEDIA_TOKEN_EXPIRED] с возрастом токенов покажет
+    их реальный срок жизни. Вторая ошибка уходит вызывающему - его запасной
+    вариант (показ без медиа) остаётся последним рубежом.
+
+    uploaded - уже готовый результат upload_all_timed, если вызывающему нужно
+    загрузить медиа раньше, чем он будет готов отправлять."""
+    attachments, timing = uploaded if uploaded is not None else await upload_all_timed(bot, media_urls)
+    try:
+        return await send(attachments + list(extra)), timing
+    except Exception as e:
+        ages = timing.get("token_ages") or []
+        if not ages:
+            raise
+        log.warning(f"[MEDIA_TOKEN_EXPIRED] tokens={len(ages)} oldest={max(ages) / 3600:.1f}h "
+                    f"newest={min(ages) / 3600:.1f}h, retrying from sources: {type(e).__name__}: {e}")
+        attachments, retry_timing = await upload_all_timed(bot, media_urls, use_tokens=False)
+        retry_timing["retried"] = True
+        return await send(attachments + list(extra)), retry_timing
 
 
 # ---------------------------------------------------------------------------
@@ -184,43 +232,16 @@ async def send_post(
                                    format="html", disable_link_preview=True)
             return True
 
-        attachments = await _upload_all(bot, media_urls)
-        if not attachments:
-            log.warning("[SEND] Медиа не загружено — шлём только текст")
-            await bot.send_message(chat_id=channel_id, text=full_text,
-                                   format="html", disable_link_preview=True)
-            return True
+        async def send(attachments):
+            if not attachments:
+                log.warning("[SEND] Медиа не загружено — шлём только текст")
+                return await bot.send_message(chat_id=channel_id, text=full_text,
+                                              format="html", disable_link_preview=True)
+            return await bot.send_message(chat_id=channel_id, text=full_text,
+                                          attachments=attachments, format="html")
 
-        await bot.send_message(chat_id=channel_id, text=full_text,
-                               attachments=attachments, format="html")
+        await send_with_media(bot, media_urls, send)
         return True
     except Exception as e:
         log.error(f"[SEND] Ошибка отправки в {channel_id}: {e}")
         return False
-
-
-# ---------------------------------------------------------------------------
-# Предпросмотр медиа в чате администратора
-# ---------------------------------------------------------------------------
-
-async def send_preview_media(
-    bot: MaxBot,
-    chat_id: int,
-    media_urls: List,
-) -> List[str]:
-    """Отправляет медиа в чат админа для предпросмотра. Возвращает список mid."""
-    if not media_urls:
-        return []
-    try:
-        attachments = await _upload_all(bot, media_urls)
-        if not attachments:
-            return []
-        result = await bot.send_message(chat_id=chat_id, text="", attachments=attachments)
-        mid = result.get('message', {}).get('body', {}).get('mid')
-        if mid:
-            log.debug(f"[SEND] preview media sent, mid={mid}")
-            return [str(mid)]
-        return []
-    except Exception as e:
-        log.warning(f"[SEND] send_preview_media error: {e}")
-        return []

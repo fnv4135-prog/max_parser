@@ -398,13 +398,14 @@ def register(dp: MaxDispatcher) -> None:
             await bot.answer_callback(cb_id, "⚠️ Вы не отправили ни одного файла.", notification=True)
             return
 
-        # Сохраняем медиа в посте в памяти.
-        # Формат media_urls совместим с post_sender.get_media_urls():
-        # строки — фото-токены, dict {"type":"video","id":token} — видео.
+        # Сохраняем медиа в посте в памяти. Формат - utils/media_items.py:
+        # строка - токен фото, {"type": "video", "token"} - видео без файла.
+        # До #48 видео писалось как {"type": "video", "id"}, а отправка искала
+        # у видео только путь к файлу - видео из редактора терялось.
         normalized = []
         for m in media:
             if m.get("type") == "video":
-                normalized.append({"type": "video", "id": m["token"]})
+                normalized.append({"type": "video", "token": m["token"]})
             else:
                 normalized.append(m["token"])   # строка = изображение
 

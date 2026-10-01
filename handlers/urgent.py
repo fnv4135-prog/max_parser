@@ -78,20 +78,17 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
 
     kb_att = inline_keyboard(_urgent_kb(post['id']))
 
-    from utils.post_sender import get_media_urls, _upload_all
+    from utils.post_sender import get_media_urls, send_with_media
     media_urls = get_media_urls(post) or []
-    attachments = []
-    if media_urls:
-        try:
-            uploaded = await _upload_all(bot, media_urls)
-            attachments.extend(uploaded)
-        except Exception as e:
-            log.warning(f"[URGENT] Медиа: {e}")
-    attachments.append(kb_att)
+
+    async def show(attachments):
+        if msg_mid:
+            return await bot.edit_message(msg_mid, nav_text, attachments=attachments, format="html")
+        return await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments, format="html")
 
     if msg_mid:
         try:
-            await bot.edit_message(msg_mid, nav_text, attachments=attachments, format="html")
+            await send_with_media(bot, media_urls, show, extra=[kb_att])
         except Exception as e:
             log.warning(f"[URGENT] edit_message не удался (mid={msg_mid}), пробую без медиа: {type(e).__name__}: {e}")
             try:
@@ -99,7 +96,7 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
             except Exception as e2:
                 log.error(f"[URGENT] fallback тоже не удался, экран не обновился: {type(e2).__name__}: {e2}")
     else:
-        await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments, format="html")
+        await send_with_media(bot, media_urls, show, extra=[kb_att])
 
 
 async def _show_next_urgent(bot, chat_id: int, after_post: dict = None, msg_mid: str = None):

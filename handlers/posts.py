@@ -579,15 +579,12 @@ def register(dp: MaxDispatcher) -> None:
 
         prev_id, next_id = _get_neighbors(user_id, post['id'])
 
-        attachments = []
-        if media_urls:
-            try:
-                from utils.post_sender import _upload_all
-                photo_atts = await _upload_all(bot, media_urls)
-                attachments.extend(photo_atts)
-            except Exception as e:
-                log.warning(f"[PREVIEW] Не удалось загрузить медиа: {e} — показываем без фото")
-        attachments.append(inline_keyboard(post_preview_kb(post['id'], prev_id, next_id)))
+        # Медиа грузятся до того, как убрать список: пока идёт загрузка, на
+        # экране остаётся старое сообщение, а не пустота.
+        from utils.post_sender import send_with_media, upload_all_timed
+        kb_att = inline_keyboard(post_preview_kb(post['id'], prev_id, next_id))
+        uploaded = await upload_all_timed(bot, media_urls)
+        attachments = [kb_att]
 
         list_mid_cur = user_list_msg_id.get(user_id)
         if list_mid_cur and not media_urls:
@@ -617,8 +614,12 @@ def register(dp: MaxDispatcher) -> None:
                 from state import user_main_msg_id
                 if user_main_msg_id.get(user_id) == list_mid_cur:
                     user_main_msg_id.pop(user_id, None)
-            resp = await bot.send_message(chat_id=chat_id, text=preview_text,
-                                          attachments=attachments, format='html')
+
+            async def send(atts):
+                return await bot.send_message(chat_id=chat_id, text=preview_text,
+                                              attachments=atts, format='html')
+
+            resp, _ = await send_with_media(bot, media_urls, send, extra=[kb_att], uploaded=uploaded)
             mid = extract_mid(resp)
             user_preview_msg_ids[user_id] = [mid] if mid else []
 
