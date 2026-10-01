@@ -425,6 +425,75 @@ class Database:
             )
             conn.commit()
 
+    def get_posts_for_preload(self) -> List[Dict]:
+        """Посты, медиа которых админ увидит в автопилоте (#48): сначала стоящие
+        в плане (по времени слота), затем пул замен - одобренные ИИ, не
+        опубликованные, не в плане, в городах с включённым автопилотом (новые
+        первыми). Только посты с медиа; media_urls - как в базе, строкой: по ней
+        replace_post_media проверяет, что медиа не поменялись."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT p.id, p.media_urls FROM posts p
+                JOIN (
+                    SELECT post_id, MIN(scheduled_at) AS slot FROM scheduled_posts
+                    WHERE status = 'pending' AND post_id IS NOT NULL AND COALESCE(is_ad, 0) = 0
+                    GROUP BY post_id
+                ) s ON s.post_id = p.id
+                WHERE p.media_urls IS NOT NULL AND p.media_urls <> ''
+                ORDER BY s.slot
+            """)
+            planned = cursor.fetchall()
+            cursor.execute("""
+                SELECT p.id, p.media_urls FROM posts p
+                WHERE p.is_posted = 0
+                  AND p.media_urls IS NOT NULL AND p.media_urls <> ''
+                  AND p.ai_model IS NOT NULL
+                  AND (p.ai_reject_reason IS NULL OR p.ai_reject_reason = '')
+                  AND p.folder_id IN (SELECT folder_id FROM autopilot_settings WHERE is_enabled = 1)
+                  AND p.id NOT IN (
+                      SELECT post_id FROM scheduled_posts
+                      WHERE status = 'pending' AND post_id IS NOT NULL
+                  )
+                ORDER BY p.parsed_at DESC, p.id DESC
+            """)
+            pool = cursor.fetchall()
+        return [{'id': row[0], 'media_urls': row[1]} for row in planned + pool]
+
+    def replace_post_media(self, post_id: int, old_json: str, media: list) -> bool:
+        """Меняет медиа поста и его ожидающих слотов плана на media (#48).
+
+        Пишет, только если медиа поста в базе всё ещё old_json: пока фоновая
+        загрузка работала, админ мог заменить фото в редакторе - его правка
+        важнее. Слот меняется, только если в нём те же медиа, что и в посте:
+        слот, медиа которого правили в плане, не трогается. image_url не
+        меняется: по нему работают очистка файлов и их защита для плана.
+        False - медиа поста уже другие, ничего не записано."""
+        old_media = json.loads(old_json)
+        new_json = json.dumps(media)
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("UPDATE posts SET media_urls = ? WHERE id = ? AND media_urls = ?",
+                           (new_json, post_id, old_json))
+            if cursor.rowcount == 0:
+                conn.rollback()
+                return False
+            cursor.execute("""
+                SELECT id, media_list FROM scheduled_posts
+                WHERE post_id = ? AND status = 'pending' AND COALESCE(is_ad, 0) = 0
+            """, (post_id,))
+            for slot_id, raw in cursor.fetchall():
+                try:
+                    same = json.loads(raw) == old_media if raw else False
+                except (json.JSONDecodeError, TypeError):
+                    same = False
+                if same:
+                    cursor.execute("UPDATE scheduled_posts SET media_list = ? WHERE id = ? AND media_list = ?",
+                                   (new_json, slot_id, raw))
+            conn.commit()
+        return True
+
     def post_exists(self, post_id: str) -> bool:
         with self.connect() as conn:
             cursor = conn.cursor()

@@ -162,10 +162,13 @@ def _review_kb(folder_id: int, index: int, total: int, scheduled_id: int, date_s
 def _log_review_timing(folder_id: int, slot_id, timing: dict, db_s: float, show_s: float,
                        fallback: bool, total_s: float) -> None:
     """Одна строка замера на каждый показ поста плана (#48): что тормозит -
-    загрузка видео, фото (их качает сам MAX при показе) или показ сообщения."""
+    загрузка видео, фото (их качает сам MAX при показе) или показ сообщения.
+    preloaded - сколько медиа ушло готовым токеном фоновой загрузки,
+    retried=yes - MAX отказал и медиа загружались заново из исходников."""
     log.info(
         f"[REVIEW_TIMING] folder={folder_id} slot={slot_id} "
         f"photos={timing['photos']} videos={timing['videos']} failed={timing['failed']} "
+        f"preloaded={len(timing.get('token_ages') or [])} retried={'yes' if timing.get('retried') else 'no'} "
         f"upload={timing['total_s']:.1f}s (photo {timing['photo_s']:.1f}s, video {timing['video_s']:.1f}s) "
         f"show={show_s:.1f}s fallback={'yes' if fallback else 'no'} db={db_s:.1f}s total={total_s:.1f}s"
     )
@@ -211,24 +214,15 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
         media_urls = get_media_urls(post) or []
 
     db_s = time.monotonic() - started
-    attachments = []
-    timing = {"photos": 0, "videos": 0, "failed": 0, "photo_s": 0.0, "video_s": 0.0, "total_s": 0.0}
-    if media_urls:
-        try:
-            from utils.post_sender import upload_all_timed
-            uploaded, timing = await upload_all_timed(bot, media_urls)
-            attachments.extend(uploaded)
-        except Exception as e:
-            log.warning(f"[REVIEW] Не удалось загрузить медиа: {e}")
-    attachments.append(inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix)))
+    from utils.post_sender import send_with_media, upload_all_timed
+    kb_att = inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix))
+    uploaded = await upload_all_timed(bot, media_urls)
+
+    async def send(attachments):
+        return await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments, format="html")
 
     shown = time.monotonic()
-    resp = await bot.send_message(
-        chat_id=chat_id,
-        text=nav_text,
-        attachments=attachments,
-        format="html",
-    )
+    resp, timing = await send_with_media(bot, media_urls, send, extra=[kb_att], uploaded=uploaded)
     _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, False,
                        time.monotonic() - started)
     from state import user_main_msg_id
@@ -281,38 +275,25 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
         media_urls = get_media_urls(post) or []
 
     db_s = time.monotonic() - started
-    attachments = []
-    timing = {"photos": 0, "videos": 0, "failed": 0, "photo_s": 0.0, "video_s": 0.0, "total_s": 0.0}
-    if media_urls:
-        try:
-            from utils.post_sender import upload_all_timed
-            uploaded, timing = await upload_all_timed(bot, media_urls)
-            attachments.extend(uploaded)
-        except Exception as e:
-            log.warning(f"[REVIEW] Не удалось загрузить медиа: {e}")
-    attachments.append(inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix)))
+    from utils.post_sender import send_with_media, upload_all_timed
+    kb_att = inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix))
+    uploaded = await upload_all_timed(bot, media_urls)
+    timing = uploaded[1]
+
+    async def edit(attachments):
+        return await bot.edit_message(msg_mid, nav_text, attachments=attachments, format="html")
 
     shown, fallback = time.monotonic(), False
     if msg_mid:
         try:
-            await bot.edit_message(
-                msg_mid,
-                nav_text,
-                attachments=attachments,
-                format="html",
-            )
+            _, timing = await send_with_media(bot, media_urls, edit, extra=[kb_att], uploaded=uploaded)
         except Exception as e:
             # MAX не принял правку с медиа - показываем пост без них. Раньше это
             # было молча, теперь видно в [REVIEW_TIMING] как fallback=yes (#48).
             fallback = True
             log.warning(f"[REVIEW] правка с медиа не прошла, показываю без них: {e}")
             try:
-                await bot.edit_message(
-                    msg_mid,
-                    nav_text,
-                    attachments=[inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix))],
-                    format="html",
-                )
+                await bot.edit_message(msg_mid, nav_text, attachments=[kb_att], format="html")
             except Exception: pass
     _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, fallback,
                        time.monotonic() - started)

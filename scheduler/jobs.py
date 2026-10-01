@@ -24,7 +24,7 @@ from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
 from parsers.vk_parser import VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
-from utils import ad_media, vk_video
+from utils import ad_media, media_preload, vk_video
 from utils.circuit_breaker import CircuitBreaker
 
 log = logging.getLogger(__name__)
@@ -720,6 +720,17 @@ async def check_urgent_notify() -> None:
         log.error(f"check_urgent_notify: {e}")
 
 
+async def preload_media() -> None:
+    """Заранее загружает в MAX медиа постов плана и пула замен (#48)."""
+    bot = get_bot()
+    if bot is None:
+        return
+    try:
+        await media_preload.run_pass(bot, db)
+    except Exception as e:
+        log.error(f"[MEDIA_PRELOAD] проход прерван: {type(e).__name__}: {e}")
+
+
 def setup_scheduler() -> None:
     from datetime import datetime, timedelta
     _start = datetime.now() + timedelta(minutes=30)
@@ -735,5 +746,7 @@ def setup_scheduler() -> None:
     scheduler.add_job(vacuum_database,         'cron',     day_of_week='sun',
                       hour=4,                              id='vacuum')
     scheduler.add_job(check_urgent_notify,     'interval', minutes=5,           id='check_urgent')
+    scheduler.add_job(preload_media, 'interval', seconds=media_preload.PASS_SECONDS, id='media_preload',
+                      max_instances=1, misfire_grace_time=300)
     scheduler.start()
     log.info("Планировщик запущен")
