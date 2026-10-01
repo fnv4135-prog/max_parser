@@ -110,6 +110,14 @@ def _sql(query, args=()):
 
 
 @pytest.fixture(autouse=True)
+def photo_tokens_on(monkeypatch):
+    """These tests check the preload machinery with photo tokens switched on.
+    In production they are off since 02.10 (see media_items.PHOTO_TOKENS and
+    tests/test_photo_tokens_off.py)."""
+    monkeypatch.setattr(media_items, "PHOTO_TOKENS", True)
+
+
+@pytest.fixture(autouse=True)
 def ai_reject_column():
     """No code in the repository creates posts.ai_reject_reason, so a fresh
     test database does not have it. It is added here."""

@@ -27,6 +27,15 @@ import time
 
 TOKEN_TTL = 24 * 3600
 
+# Заранее загруженные токены фото выключены 02.10.2026: пост 1800545
+# (Воронеж) ушёл в канал с двумя серыми прямоугольниками вместо фото, хотя
+# токенам было несколько часов. MAX принял сообщение без ошибки, поэтому
+# повтор из исходника не сработал. Пока причина не найдена, фото снова уходят
+# ссылкой (как до #54), а фоновая загрузка берёт только видео. Сохранённые
+# токены фото не используются; ссылка лежит рядом с ними, данные не меняются.
+# Включать обратно - только с проверкой, что токен действительно показывается.
+PHOTO_TOKENS = False
+
 
 def is_video(item) -> bool:
     return isinstance(item, dict) and item.get("type") == "video"
@@ -68,8 +77,14 @@ def token_age(item, now: float | None = None) -> float | None:
     return (now or time.time()) - float(item.get("token_at") or 0)
 
 
+def _photo_with_source(item) -> bool:
+    return is_photo_url(item) or (isinstance(item, dict) and item.get("type") == "photo")
+
+
 def usable_token(item, now: float | None = None) -> str | None:
     """Токен, который можно отправить прямо сейчас, или None."""
+    if not PHOTO_TOKENS and _photo_with_source(item):
+        return None
     token = _stored_token(item)
     if not token:
         return None
@@ -80,6 +95,8 @@ def usable_token(item, now: float | None = None) -> str | None:
 
 def needs_upload(item, now: float | None = None) -> bool:
     """Есть исходник, но нет свежего токена - работа для фоновой загрузки."""
+    if not PHOTO_TOKENS and _photo_with_source(item):
+        return False
     return source_of(item) is not None and usable_token(item, now) is None
 
 
