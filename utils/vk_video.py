@@ -31,6 +31,8 @@ import sys
 import time
 from collections import Counter
 
+import config
+
 log = logging.getLogger(__name__)
 
 MAX_SECONDS = 90          # длиннее - не берём (правило бота с до-сентябрьских времён)
@@ -47,15 +49,7 @@ _failed_at: dict = {}
 
 def enabled_for(folder_id: int) -> bool:
     """Включено ли видео для папки. VK_VIDEO_FOLDERS: "1,3", "*" или пусто."""
-    raw = (os.getenv("VK_VIDEO_FOLDERS") or "").strip()
-    if raw == "*":
-        return True
-    ids = set()
-    for part in raw.split(","):
-        part = part.strip()
-        if part.isdigit():
-            ids.add(int(part))
-    return folder_id in ids
+    return config.folder_enabled("VK_VIDEO_FOLDERS", folder_id)
 
 
 def video_ref(video: dict) -> dict | None:

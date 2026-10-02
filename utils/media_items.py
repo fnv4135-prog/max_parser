@@ -25,16 +25,27 @@
 """
 import time
 
+import config
+
 TOKEN_TTL = 24 * 3600
 
-# Заранее загруженные токены фото выключены 02.10.2026: пост 1800545
-# (Воронеж) ушёл в канал с двумя серыми прямоугольниками вместо фото, хотя
-# токенам было несколько часов. MAX принял сообщение без ошибки, поэтому
-# повтор из исходника не сработал. Пока причина не найдена, фото снова уходят
-# ссылкой (как до #54), а фоновая загрузка берёт только видео. Сохранённые
-# токены фото не используются; ссылка лежит рядом с ними, данные не меняются.
-# Включать обратно - только с проверкой, что токен действительно показывается.
-PHOTO_TOKENS = False
+# Фото, загруженные в MAX заранее, управляются PHOTO_PRELOAD_FOLDERS в .env (#60):
+#   - фоновая загрузка делает токены фото только для постов этих папок
+#     (решает utils/media_preload, по folder_id поста);
+#   - пустой переключатель - стоп-кран: токены фото не используются вообще,
+#     даже уже сохранённые, фото уходят ссылкой. Отправка папку поста не
+#     знает, поэтому стоп-кран общий, а не по папкам.
+# История: 01.10 фото уходили в каналы серыми - скачивание обрезало большие
+# файлы, а MAX принимает обрезанную картинку без ошибки (исправлено в
+# media_preload._download). Токены, сделанные до исправления, старше TOKEN_TTL
+# и сами не используются; если когда-нибудь срок станет дольше суток, их
+# нужно отсечь отдельно.
+PHOTO_SWITCH = "PHOTO_PRELOAD_FOLDERS"
+
+
+def photo_tokens_on() -> bool:
+    """Включены ли токены фото хотя бы для одной папки."""
+    return bool(config.folder_switch(PHOTO_SWITCH))
 
 
 def is_video(item) -> bool:
@@ -83,7 +94,7 @@ def _photo_with_source(item) -> bool:
 
 def usable_token(item, now: float | None = None) -> str | None:
     """Токен, который можно отправить прямо сейчас, или None."""
-    if not PHOTO_TOKENS and _photo_with_source(item):
+    if _photo_with_source(item) and not photo_tokens_on():
         return None
     token = _stored_token(item)
     if not token:
@@ -93,9 +104,10 @@ def usable_token(item, now: float | None = None) -> str | None:
     return token if token_age(item, now) < TOKEN_TTL else None
 
 
-def needs_upload(item, now: float | None = None) -> bool:
-    """Есть исходник, но нет свежего токена - работа для фоновой загрузки."""
-    if not PHOTO_TOKENS and _photo_with_source(item):
+def needs_upload(item, now: float | None = None, photos: bool = True) -> bool:
+    """Есть исходник, но нет свежего токена - работа для фоновой загрузки.
+    photos=False - фото не берутся (папка поста не в PHOTO_PRELOAD_FOLDERS)."""
+    if _photo_with_source(item) and not (photos and photo_tokens_on()):
         return False
     return source_of(item) is not None and usable_token(item, now) is None
 

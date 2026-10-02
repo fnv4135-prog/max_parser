@@ -7,7 +7,9 @@ the tokens next to their sources; tokens older than 24 hours are not used,
 and a send that MAX refuses is repeated once from the sources.
 
 No network here: photo downloads go through a fake HTTP session and uploads
-through FakeBot.
+through FakeBot. How a real download behaves (body in pieces, broken
+connection) is checked against a real aiohttp server in
+tests/test_photo_download.py.
 """
 import asyncio
 import json
@@ -59,13 +61,15 @@ class UploadBot(FakeBot):
 
 
 class Response:
+    """Answers whole, as aiohttp's ClientResponse.read() does."""
+
     def __init__(self, status, kind, body):
         self.status, self.headers = status, {"Content-Type": kind}
-        self.content = types.SimpleNamespace(read=self._read)
+        self.content_length = len(body)
         self._body = body
 
-    async def _read(self, limit):
-        return self._body[:limit]
+    async def read(self):
+        return self._body
 
     async def __aenter__(self):
         return self
@@ -111,22 +115,9 @@ def _sql(query, args=()):
 
 @pytest.fixture(autouse=True)
 def photo_tokens_on(monkeypatch):
-    """These tests check the preload machinery with photo tokens switched on.
-    In production they are off since 02.10 (see media_items.PHOTO_TOKENS and
-    tests/test_photo_tokens_off.py)."""
-    monkeypatch.setattr(media_items, "PHOTO_TOKENS", True)
-
-
-@pytest.fixture(autouse=True)
-def ai_reject_column():
-    """No code in the repository creates posts.ai_reject_reason, so a fresh
-    test database does not have it. It is added here."""
-    conn = sqlite3.connect(db.db_path)
-    try:
-        conn.execute("ALTER TABLE posts ADD COLUMN ai_reject_reason TEXT")
-    except sqlite3.OperationalError:
-        pass                                    # already there
-    conn.close()
+    """These tests check the preload machinery with photo tokens switched on
+    for every folder. The switch itself: tests/test_photo_switch.py."""
+    monkeypatch.setenv(media_items.PHOTO_SWITCH, "*")
 
 
 def _autopilot(folder_id=1):

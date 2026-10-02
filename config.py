@@ -8,6 +8,9 @@
     VK_TOKEN    — сервисный ключ VK API
     VK_VIDEO_FOLDERS — для каких папок качать видео из VK через yt-dlp (#24):
                   "1,3" - эти папки, "*" - все, пусто - ни одной
+    PHOTO_PRELOAD_FOLDERS — для каких папок загружать фото в MAX заранее (#60),
+                  в том же формате. Пусто - токены фото не используются
+                  вообще, даже уже сохранённые: фото уходят ссылкой.
 """
 import os
 from dotenv import load_dotenv
@@ -42,6 +45,24 @@ DATABASE_PATH = "data/news.db"
 MEDIA_PATH = "media/telegram"   # Скачанные фото из Telegram-каналов
 MEDIA_PATH_VK = "media/vk"      # Скачанные фото из VK
 MEDIA_PATH_TG = "media/telegram_video"  # Скачанные видео из Telegram
+
+# ==================== ПЕРЕКЛЮЧАТЕЛИ ПО ПАПКАМ ====================
+
+
+def folder_switch(name: str) -> set | str:
+    """Переключатель по папкам из .env: "*" - все папки, иначе набор номеров
+    ("1,3" -> {1, 3}). Пусто, нет переменной или мусор - пустой набор.
+    Читается при каждом вызове, как и раньше у VK_VIDEO_FOLDERS."""
+    raw = (os.getenv(name) or "").strip()
+    if raw == "*":
+        return "*"
+    return {int(part) for part in (p.strip() for p in raw.split(",")) if part.isdigit()}
+
+
+def folder_enabled(name: str, folder_id) -> bool:
+    switch = folder_switch(name)
+    return switch == "*" or folder_id in switch
+
 
 # ==================== WEBHOOK ====================
 

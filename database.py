@@ -430,11 +430,12 @@ class Database:
         в плане (по времени слота), затем пул замен - одобренные ИИ, не
         опубликованные, не в плане, в городах с включённым автопилотом (новые
         первыми). Только посты с медиа; media_urls - как в базе, строкой: по ней
-        replace_post_media проверяет, что медиа не поменялись."""
+        replace_post_media проверяет, что медиа не поменялись. folder_id - для
+        переключателя фото по папкам (#60)."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT p.id, p.media_urls FROM posts p
+                SELECT p.id, p.media_urls, p.folder_id FROM posts p
                 JOIN (
                     SELECT post_id, MIN(scheduled_at) AS slot FROM scheduled_posts
                     WHERE status = 'pending' AND post_id IS NOT NULL AND COALESCE(is_ad, 0) = 0
@@ -445,7 +446,7 @@ class Database:
             """)
             planned = cursor.fetchall()
             cursor.execute("""
-                SELECT p.id, p.media_urls FROM posts p
+                SELECT p.id, p.media_urls, p.folder_id FROM posts p
                 WHERE p.is_posted = 0
                   AND p.media_urls IS NOT NULL AND p.media_urls <> ''
                   AND p.ai_model IS NOT NULL
@@ -458,7 +459,7 @@ class Database:
                 ORDER BY p.parsed_at DESC, p.id DESC
             """)
             pool = cursor.fetchall()
-        return [{'id': row[0], 'media_urls': row[1]} for row in planned + pool]
+        return [{'id': row[0], 'media_urls': row[1], 'folder_id': row[2]} for row in planned + pool]
 
     def replace_post_media(self, post_id: int, old_json: str, media: list) -> bool:
         """Меняет медиа поста и его ожидающих слотов плана на media (#48).

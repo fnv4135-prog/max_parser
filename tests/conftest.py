@@ -5,6 +5,10 @@ from the environment and `handlers.ad` opens the SQLite database at the
 relative path data/news.db. So the environment and the working directory are
 set up here, before any project module is imported: every test run works on
 its own temporary database and never touches data/news.db of a real bot.
+
+The per-folder switches are cleared for the same reason: `config` loads .env
+from the project folder, and a developer's local .env must not change what
+the tests see. A test that needs a switch sets it itself.
 """
 import os
 import sqlite3
@@ -18,6 +22,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 os.environ["ADMIN_ID"] = "1"
+for _switch in ("VK_VIDEO_FOLDERS", "PHOTO_PRELOAD_FOLDERS"):
+    os.environ[_switch] = ""                # load_dotenv does not override what is set
 _workdir = tempfile.mkdtemp(prefix="max_parser_tests_")
 os.chdir(_workdir)
 sys.path.insert(0, str(ROOT / "tests"))    # shared test doubles: tests/fakes.py
@@ -38,6 +44,11 @@ def clean_state_and_db():
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
     conn = sqlite3.connect(Database().db_path)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(posts)")}
+    if "ai_reject_reason" not in columns:
+        # No code in the repository creates this column (#19); the real
+        # database has it. Without it the preload queries fail.
+        conn.execute("ALTER TABLE posts ADD COLUMN ai_reject_reason TEXT")
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
                   "circuit_breaker_state", "folders"):
         conn.execute(f"DELETE FROM {table}")
