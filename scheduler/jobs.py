@@ -132,10 +132,13 @@ async def parse_vk_and_save():
                         continue
                     exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
                     if not exists:
-                        # Видео качаем только здесь: пост новый и прошёл проверки (#24)
-                        await vk_video.attach(post, src['folder_id'], MEDIA_PATH_VK, video_stats)
+                        # Видео качаем только здесь: пост новый и прошёл проверки (#24).
+                        # Видео было, но не прикрепилось - пост не берём (строка в логе).
+                        if not await vk_video.attach(post, src['folder_id'], MEDIA_PATH_VK, video_stats):
+                            skipped += 1
+                            continue
                         if not post.text and not post.media_urls:
-                            skipped += 1          # был только видео, а оно не скачалось
+                            skipped += 1          # нечего показать: был только видео, а в папке оно выключено
                             continue
                         await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
                             post_id=p.post_id,
