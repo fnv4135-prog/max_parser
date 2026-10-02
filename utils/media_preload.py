@@ -12,8 +12,9 @@ MAX сам советует загружать файлы заранее и пе
   - берёт посты, которые админ увидит в автопилоте: план, затем пул замен
     (database.get_posts_for_preload);
   - у кого есть медиа без свежего токена (media_items.needs_upload), до
-    POSTS_PER_PASS постов: фото скачивает и загружает в MAX, видео загружает
-    с диска; рядом с исходником кладёт токен и время;
+    POSTS_PER_PASS постов: фото скачивает и загружает в MAX (только в папках
+    из PHOTO_PRELOAD_FOLDERS, #60), видео загружает с диска; рядом с
+    исходником кладёт токен и время;
   - записывает в пост и его слоты плана (database.replace_post_media), только
     если медиа за это время не меняли;
   - что не загрузилось, остаётся как было; пост с неудачей пробует снова
@@ -28,6 +29,7 @@ from collections import Counter
 
 import aiohttp
 
+import config
 from utils import media_items
 
 log = logging.getLogger(__name__)
@@ -56,14 +58,22 @@ def _photo_token(payload) -> str | None:
 
 
 async def _download(session: aiohttp.ClientSession, url: str) -> tuple:
-    """(байты, расширение) или (None, причина)."""
+    """(байты, расширение) или (None, причина).
+
+    Тело читается целиком: resp.read() ждёт весь ответ, а если связь
+    оборвалась раньше, бросает aiohttp.ClientPayloadError (документация
+    aiohttp, ClientResponse.read). Раньше здесь был content.read(n) - он
+    отдаёт то, что успело прийти, и большие фото уходили в MAX обрезанными:
+    MAX принимает такой файл без ошибки, в канале серое (#60)."""
     async with session.get(url, timeout=aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT)) as resp:
         if resp.status != 200:
             return None, f"http {resp.status}"
         kind = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
         if kind not in _EXTENSIONS:
             return None, f"not an image: {kind or '-'}"
-        data = await resp.content.read(PHOTO_MAX_BYTES + 1)
+        if (resp.content_length or 0) > PHOTO_MAX_BYTES:
+            return None, "too big"                  # не качаем то, что не возьмём
+        data = await resp.read()
     if not data:
         return None, "empty"
     if len(data) > PHOTO_MAX_BYTES:
@@ -93,13 +103,13 @@ async def _upload_video(bot, path: str) -> tuple:
     return (token, None) if token else (None, "no token in MAX reply")
 
 
-async def preload_media(bot, session, media: list, stats: Counter) -> list:
+async def preload_media(bot, session, media: list, stats: Counter, photos: bool = True) -> list:
     """Новый список медиа: у того, что нуждалось в загрузке и загрузилось, есть
-    свежий токен; остальное как было."""
+    свежий токен; остальное как было. photos=False - фото не трогаются."""
     now = time.time()
     result = []
     for item in media:
-        if not media_items.needs_upload(item, now):
+        if not media_items.needs_upload(item, now, photos):
             result.append(item)
             continue
         kind = "video" if media_items.is_video(item) else "photo"
@@ -142,8 +152,9 @@ async def run_pass(bot, db, session_factory=aiohttp.ClientSession) -> Counter:
         if post["id"] in _failed_at:
             continue
         media = _parse(post["media_urls"])
-        if media and any(media_items.needs_upload(m, now) for m in media):
-            todo.append((post, media))
+        photos = config.folder_enabled(media_items.PHOTO_SWITCH, post["folder_id"])
+        if media and any(media_items.needs_upload(m, now, photos) for m in media):
+            todo.append((post, media, photos))
             if len(todo) == POSTS_PER_PASS:
                 break
     if not todo:
@@ -151,9 +162,9 @@ async def run_pass(bot, db, session_factory=aiohttp.ClientSession) -> Counter:
 
     started = time.monotonic()
     async with session_factory() as session:
-        for post, media in todo:
+        for post, media, photos in todo:
             failed_before = stats["photo_failed"] + stats["video_failed"]
-            new_media = await preload_media(bot, session, media, stats)
+            new_media = await preload_media(bot, session, media, stats, photos)
             if stats["photo_failed"] + stats["video_failed"] > failed_before:
                 _failed_at[post["id"]] = now
             if new_media == media:
