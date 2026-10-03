@@ -24,7 +24,6 @@
     → cancel_posts          — закрыть
 """
 import logging
-from datetime import datetime
 from typing import Optional, Tuple, List
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
@@ -54,6 +53,13 @@ _SOURCE_NAME = {'vk': '📺 VK', 'telegram': '📱 TG', 'rss': '🌐 RSS', 'all'
 # Вспомогательные функции — логика списка постов
 # ---------------------------------------------------------------------------
 
+def sort_newest_first(posts: list) -> None:
+    """Сортирует посты из базы по дате публикации, новые первыми. Дата
+    приходит строкой (UTC, docs/time.md); пост без даты - в конце. Раньше
+    ключом был datetime.min, и он рядом со строкой ронял сортировку TypeError."""
+    posts.sort(key=lambda p: p.get('published_at') or '', reverse=True)
+
+
 async def _get_mixed_posts(folder_id: int) -> list:
     """
     Чередует посты из VK, TG и RSS по одному из каждого источника,
@@ -63,7 +69,7 @@ async def _get_mixed_posts(folder_id: int) -> list:
     for src in ('vk', 'telegram', 'rss'):
         batch = db.get_posts(folder_id=folder_id, only_new=True,
                              limit=100, source_filter=src)
-        batch.sort(key=lambda p: p.get('published_at') or datetime.min, reverse=True)
+        sort_newest_first(batch)
         buckets[src] = batch
 
     mixed = []
@@ -85,7 +91,7 @@ async def _load_posts(user_id: int) -> list:
         return await _get_mixed_posts(folder_id)
     posts = db.get_posts(folder_id=folder_id, only_new=True,
                          limit=200, source_filter=source_filter)
-    posts.sort(key=lambda p: p.get('published_at') or datetime.min, reverse=True)
+    sort_newest_first(posts)
     return posts[:100]
 
 

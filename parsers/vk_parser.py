@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Optional
 import logging
 
+from utils import clock
 from utils.vk_video import video_ref
 
 logger = logging.getLogger(__name__)
@@ -169,7 +170,7 @@ class VKParser:
             text = item.get("text", "")
             title = text.split("\n")[0][:100] if text else "Без заголовка"
             url = f"https://vk.com/wall{item['owner_id']}_{item['id']}"
-            pub_date = datetime.fromtimestamp(item["date"]) if "date" in item else None
+            pub_date = clock.from_timestamp(item["date"]) if "date" in item else None
 
             # Пропускаем репосты без текста
             attachments = item.get("attachments", [])

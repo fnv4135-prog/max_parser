@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, show_main
 from database import db
+from utils import clock
 from state import (
     AutopilotStates, set_state, clear_state, in_state, user_autopilot_folder, user_editing_scheduled_id,
 )
@@ -196,7 +197,7 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
     sched_time = sch['scheduled_at']
     if isinstance(sched_time, str):
         sched_time = datetime.strptime(sched_time[:16], "%Y-%m-%d %H:%M")
-    sched_msk = sched_time + timedelta(hours=3)
+    sched_msk = clock.to_msk(sched_time)
     time_str  = sched_msk.strftime("%H:%M")
 
     text_preview = (sch.get('text') or '')[:800]
@@ -257,7 +258,7 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
     sched_time = sch['scheduled_at']
     if isinstance(sched_time, str):
         sched_time = datetime.strptime(sched_time[:16], "%Y-%m-%d %H:%M")
-    sched_msk = sched_time + timedelta(hours=3)
+    sched_msk = clock.to_msk(sched_time)
     time_str  = sched_msk.strftime("%H:%M")
 
     text_preview = (sch.get('text') or '')[:800]
@@ -676,7 +677,7 @@ def register(dp: MaxDispatcher) -> None:
 
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
-        now_msk = datetime.utcnow() + timedelta(hours=3)
+        now_msk = clock.msk_now()
         today_str      = now_msk.strftime("%Y-%m-%d")
         today_label    = now_msk.strftime("%d.%m")
         tomorrow_dt    = now_msk + timedelta(days=1)
@@ -729,7 +730,7 @@ def register(dp: MaxDispatcher) -> None:
         folder_id    = int(parts[1])
         scheduled_id = int(parts[2])
         index        = int(parts[3]) if len(parts) > 3 else 0
-        date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        date_str     = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
         candidates   = db.get_posts_for_replacement(folder_id, limit=100)
         from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
         replacement  = None
@@ -802,7 +803,7 @@ def register(dp: MaxDispatcher) -> None:
         scheduled_id = int(parts[1])
         folder_id    = int(parts[2])
         index        = int(parts[3]) if len(parts) > 3 else 0
-        date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        date_str     = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
         old_scheduled = db.get_scheduled_by_id(scheduled_id)
         old_post_id = old_scheduled.get('post_id') if old_scheduled else None
         if old_post_id:
@@ -827,7 +828,7 @@ def register(dp: MaxDispatcher) -> None:
         scheduled_id = int(parts[1])
         folder_id    = int(parts[2]) if len(parts) > 2 else None
         index        = int(parts[3]) if len(parts) > 3 else 0
-        date_str     = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        date_str     = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
         msg_mid      = bot.extract_message_id(update)
         chat_id      = bot.extract_chat_id(update) or user_id
 
@@ -888,7 +889,7 @@ def register(dp: MaxDispatcher) -> None:
         parts   = payload.split("|")
         folder_id = int(parts[2]) if len(parts) > 2 and parts[2] != "None" else None
         index     = int(parts[3]) if len(parts) > 3 else 0
-        date_str  = parts[4] if len(parts) > 4 else (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+        date_str  = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
         clear_state(user_id)
         user_editing_scheduled_id.pop(user_id, None)
         msg_mid = bot.extract_message_id(update)
@@ -983,8 +984,7 @@ def register(dp: MaxDispatcher) -> None:
 
         if folder_id is not None:
             chat_id = bot.extract_chat_id(update) or user_id
-            from datetime import datetime, timedelta
-            date_str = data.get('date') or (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+            date_str = data.get('date') or clock.msk_now().strftime("%Y-%m-%d")
             try:
                 await _show_review_new(bot, chat_id, folder_id, index, date_str, cb_prefix)
             except Exception as e:

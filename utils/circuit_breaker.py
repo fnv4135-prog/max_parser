@@ -17,6 +17,7 @@ circuit_breaker.py — защита от бесконечных запросов
 
 import logging
 from datetime import datetime, timedelta
+from utils import clock
 
 log = logging.getLogger(__name__)
 
@@ -48,8 +49,8 @@ class CircuitBreaker:
 
         if state["state"] == "open" and state["resume_at"]:
             resume_at = datetime.strptime(state["resume_at"][:19], "%Y-%m-%d %H:%M:%S")
-            if datetime.now() < resume_at:
-                remaining = (resume_at - datetime.now()).total_seconds()
+            if clock.utc_now() < resume_at:
+                remaining = (resume_at - clock.utc_now()).total_seconds()
                 log.info(
                     f"[CIRCUIT BREAKER] {source_type}: OPEN, "
                     f"возобновление через {int(remaining // 3600)}ч {int(remaining % 3600 // 60)}мин"
@@ -82,7 +83,7 @@ class CircuitBreaker:
         # Если мы в HALF_OPEN и тестовый запрос провалился — удваиваем паузу
         if state["state"] == "half_open":
             new_pause = min(state["pause_seconds"] * 2, self.max_pause)
-            now = datetime.now()
+            now = clock.utc_now()
             resume_at = now + timedelta(seconds=new_pause)
             self.db.update_circuit_breaker(
                 source_type=source_type,
@@ -101,7 +102,7 @@ class CircuitBreaker:
         # Обычный режим (CLOSED) — считаем ошибки
         if errors >= self.threshold:
             pause = state["pause_seconds"] if state["opened_at"] else self.initial_pause
-            now = datetime.now()
+            now = clock.utc_now()
             resume_at = now + timedelta(seconds=pause)
             self.db.update_circuit_breaker(
                 source_type=source_type,
@@ -127,7 +128,7 @@ class CircuitBreaker:
         return False
 
     def pause_until(self, source_type: str, resume_at: datetime, reason: str) -> None:
-        """Сразу OPEN до resume_at (местное время сервера, как и всё здесь).
+        """Сразу OPEN до resume_at (UTC без tzinfo, как всё время бота, docs/time.md).
 
         Для ошибок, после которых известно, когда API снова ответит: ждать
         5 ошибок подряд незачем. После паузы - обычный HALF_OPEN: если
@@ -139,7 +140,7 @@ class CircuitBreaker:
             state="open",
             consecutive_errors=state["consecutive_errors"] + 1,
             pause_seconds=state["pause_seconds"],
-            opened_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            opened_at=clock.utc_now().strftime("%Y-%m-%d %H:%M:%S"),
             resume_at=resume_at.strftime("%Y-%m-%d %H:%M:%S"),
         )
         log.critical(f"[CIRCUIT BREAKER] {source_type}: {reason}, OPEN до {resume_at:%Y-%m-%d %H:%M}")

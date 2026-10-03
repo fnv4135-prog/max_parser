@@ -10,7 +10,7 @@ from datetime import datetime
 import pytest
 
 import handlers.ad as ad
-from fakes import Admin, FakeBot, labels, payloads
+from fakes import Admin, FakeBot, labels, payloads, set_msk_now
 
 
 @pytest.fixture(autouse=True)
@@ -107,7 +107,7 @@ def test_next_needs_a_choice(admin):
 
 
 def test_scheduled_rows_keep_each_channel_city(admin, monkeypatch):
-    monkeypatch.setattr(ad, "now_msk", lambda: datetime(2026, 9, 30, 12, 0))
+    set_msk_now(monkeypatch, datetime(2026, 9, 30, 12, 0))
     admin.press("ad_city|all")
     admin.press("ad_cities_done")
     admin.press("ad_toggle|-501")

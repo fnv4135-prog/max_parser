@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, date
 from typing import List, Dict
 
 from database import db
+from utils import clock
 from bot_instance import get_bot
 from config import ADMIN_IDS
 from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
@@ -75,14 +76,14 @@ def _slots_to_datetimes(slots: List[str], now_utc: datetime,
                          base_date: date = None) -> List[datetime]:
     """Переводит слоты МСК в datetime UTC."""
     result = []
-    now_msk = now_utc + timedelta(hours=3)
+    now_msk = clock.to_msk(now_utc)
     if base_date is None:
         base_date = now_msk.date()
 
     for slot in slots:
         h, m = map(int, slot.split(":"))
         dt_msk = datetime.combine(base_date, datetime.min.time().replace(hour=h, minute=m))
-        dt_utc = dt_msk - timedelta(hours=3)
+        dt_utc = clock.msk_to_utc(dt_msk)
         result.append(dt_utc)
     return result
 
@@ -110,8 +111,8 @@ async def build_autopilot_plan(folder_id: int):
     channel_ids = [c['channel_id'] for c in channels]
     signature = channels[0].get('signature') if channels else None
 
-    now_utc = datetime.utcnow()
-    now_msk = now_utc + timedelta(hours=3)
+    now_utc = clock.utc_now()
+    now_msk = clock.to_msk(now_utc)
     today_date = now_msk.date()
     tomorrow_date = (now_msk + timedelta(days=1)).date()
     today_str = today_date.strftime("%Y-%m-%d")
@@ -212,7 +213,7 @@ async def send_morning_report(folder_id: int):
     if not bot:
         return
 
-    today = (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+    today = clock.msk_now().strftime("%Y-%m-%d")
 
     if _plan_summary_date != today:
         _plan_summary_date = today
@@ -271,7 +272,7 @@ async def run_autopilot_planner():
     _last_planned_date не даёт пытаться строить план повторно в тот же день -
     попытка происходит один раз, но не обязательно ровно в нужную минуту.
     """
-    now_msk = datetime.utcnow() + timedelta(hours=3)
+    now_msk = clock.msk_now()
     current_time = now_msk.strftime("%H:%M")
     today_str = now_msk.strftime("%Y-%m-%d")
 

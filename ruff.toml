@@ -4,8 +4,11 @@
 # Step 1 (27.09.2026): fatal errors only - syntax errors, invalid comparisons
 # and statements, undefined names (the class of bug that broke
 # parsers/vk_parser.py on 16.09.2026).
-# Step 2 (30.09.2026, now): all pyflakes rules, after the cleanup of unused
+# Step 2 (30.09.2026): all pyflakes rules, after the cleanup of unused
 # imports and variables.
+# Step 3 (03.10.2026, now): no reading of the server's local time (#18,
+# docs/time.md). The clock is utils/clock.py; tests/test_clock.py also checks
+# that nothing reads time past it.
 target-version = "py312"
 
 [lint]
@@ -13,4 +16,7 @@ select = [
     "E9",   # syntax errors
     "F",    # all pyflakes rules: undefined names, unused imports and variables,
             # redefinitions, invalid comparisons (step 2, 30.09.2026)
+    "DTZ002", "DTZ003", "DTZ004", "DTZ005", "DTZ006", "DTZ011", "DTZ012",
+            # datetime.today/utcnow/utcfromtimestamp, now() and fromtimestamp()
+            # without a time zone, date.today/fromtimestamp (step 3, 03.10.2026)
 ]

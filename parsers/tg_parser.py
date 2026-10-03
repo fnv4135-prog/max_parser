@@ -19,6 +19,8 @@ from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import Channel, Message, DocumentAttributeVideo, InputPeerChannel
 
+from utils import clock
+
 logger = logging.getLogger(__name__)
 
 _tg_client: Optional["TelegramClient"] = None
@@ -251,7 +253,7 @@ class TelegramParser:
                 url=url,
                 author=channel_name,
                 author_url=f"https://t.me/{channel_username}",
-                published_at=message.date,
+                published_at=clock.to_utc(message.date) if message.date else None,
                 image_url=image_url,
                 media_urls=media_urls
             )
@@ -309,7 +311,7 @@ class TelegramParser:
                 url=url,
                 author=channel_name,
                 author_url=f"https://t.me/{channel_username}",
-                published_at=first.date,
+                published_at=clock.to_utc(first.date) if first.date else None,
                 image_url=image_url,
                 media_urls=media_urls
             )

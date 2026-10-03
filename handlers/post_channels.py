@@ -24,10 +24,10 @@ Flow:
   user_list_msg_id               — для cleanup при публикации
 """
 import logging
-from datetime import datetime
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, build_list_kb, post_publish_kb, post_restart_kb
+from handlers.posts import sort_newest_first
 from database import db
 from state import (
     clear_state,
@@ -313,7 +313,7 @@ def register(dp: MaxDispatcher) -> None:
         if folder_id:
             fresh = db.get_posts(folder_id=folder_id, only_new=True, limit=200)
             if fresh:
-                fresh.sort(key=lambda p: p.get('published_at') or datetime.min, reverse=True)
+                sort_newest_first(fresh)
                 user_posts_cache[user_id] = fresh[:100]
                 user_pages[user_id] = 0
             else:
@@ -352,7 +352,7 @@ def register(dp: MaxDispatcher) -> None:
         if folder_id:
             posts = db.get_posts(folder_id=folder_id, only_new=True, limit=200)
             if posts:
-                posts.sort(key=lambda p: p.get('published_at') or datetime.min, reverse=True)
+                sort_newest_first(posts)
                 user_posts_cache[user_id] = posts[:100]
                 user_pages[user_id] = 0
 
