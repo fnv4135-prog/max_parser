@@ -10,6 +10,9 @@ circuit_breaker.py — защита от бесконечных запросов
   - 5 ошибок подряд → OPEN
   - Пауза: 3ч → 6ч → 12ч → 24ч (потолок)
   - Успешный запрос → сброс в CLOSED, пауза обратно к 3ч
+  - pause_until: сразу OPEN до известного времени, без счёта ошибок (#22) -
+    когда API сам сказал, когда можно снова (суточная квота VK, а дальше
+    FloodWait Telegram с точным числом секунд, #38)
 """
 
 import logging
@@ -122,6 +125,24 @@ class CircuitBreaker:
             pause_seconds=state["pause_seconds"],
         )
         return False
+
+    def pause_until(self, source_type: str, resume_at: datetime, reason: str) -> None:
+        """Сразу OPEN до resume_at (местное время сервера, как и всё здесь).
+
+        Для ошибок, после которых известно, когда API снова ответит: ждать
+        5 ошибок подряд незачем. После паузы - обычный HALF_OPEN: если
+        тестовый запрос не пройдёт, record_error откроет снова на удвоенную
+        обычную паузу (pause_seconds не меняется)."""
+        state = self.db.get_circuit_breaker_state(source_type)
+        self.db.update_circuit_breaker(
+            source_type=source_type,
+            state="open",
+            consecutive_errors=state["consecutive_errors"] + 1,
+            pause_seconds=state["pause_seconds"],
+            opened_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            resume_at=resume_at.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        log.critical(f"[CIRCUIT BREAKER] {source_type}: {reason}, OPEN до {resume_at:%Y-%m-%d %H:%M}")
 
     def record_success(self, source_type: str) -> None:
         """Зафиксировать успешный запрос. Сброс в CLOSED, пауза к initial_pause."""

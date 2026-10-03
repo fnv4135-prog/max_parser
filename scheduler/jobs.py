@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from collections import Counter
+from datetime import datetime as _dt, time as _time, timedelta as _td, timezone as _tz
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -22,7 +23,7 @@ from bot_instance import get_bot
 from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
 from database import db
 from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
-from parsers.vk_parser import VKParser
+from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
 from utils import ad_media, media_preload, vk_video
@@ -70,6 +71,24 @@ scheduler = AsyncIOScheduler()
 # Парсинг
 # ---------------------------------------------------------------------------
 
+# Когда VK сбрасывает суточную квоту метода (ошибка 29), в документации не
+# сказано. Ждём до 00:05 по Москве; если квота ещё не сброшена, тестовый
+# запрос предохранителя не пройдёт и он сам закроется снова (#22).
+VK_QUOTA_RESUME_MSK = _time(0, 5)
+_MSK = _tz(_td(hours=3))
+
+
+def _vk_quota_resume_at(now: _dt | None = None) -> _dt:
+    """Ближайшие VK_QUOTA_RESUME_MSK по Москве - в местном времени сервера без
+    часового пояса, как его хранит предохранитель. now - aware, для тестов."""
+    now_msk = (now or _dt.now(_tz.utc)).astimezone(_MSK)
+    target = now_msk.replace(hour=VK_QUOTA_RESUME_MSK.hour, minute=VK_QUOTA_RESUME_MSK.minute,
+                             second=0, microsecond=0)
+    if target <= now_msk:
+        target += _td(days=1)
+    return target.astimezone().replace(tzinfo=None)
+
+
 def _stop_words_line(source: str, hits: Counter) -> str:
     """Итог стоп-слов за цикл парсинга одной строкой (#53): какое слово сколько
     постов отсекло. Такие посты не попадают в базу, и без этой строки не видно,
@@ -101,7 +120,7 @@ async def parse_vk_and_save():
         new_count = 0
         skipped = 0
         stop_hits = Counter()
-        for src in vk_sources:
+        for i, src in enumerate(vk_sources):
             await asyncio.sleep(4.0)
             try:
                 vk_value = _normalize_source_value(src['value'], 'vk')
@@ -112,10 +131,21 @@ async def parse_vk_and_save():
                     await loop.run_in_executor(None, db.deactivate_source, src['id'])
                     skipped += 1
                     continue
-                if err_code == 9:
+                if err_code == ERROR_DAILY_QUOTA:
+                    # Квота на ключ: остальные источники вернут то же самое
+                    resume = _vk_quota_resume_at()
+                    log.critical(
+                        f"VK [29] суточная квота исчерпана ({src['value']}): парсинг VK на паузе "
+                        f"до {resume:%Y-%m-%d %H:%M}, не опрошено источников: {len(vk_sources) - i - 1}"
+                    )
+                    cb.pause_until("vk", resume, "суточная квота VK (29)")
+                    skipped += 1
+                    break
+                if err_code in (9, ERROR_TOO_MANY_PER_SECOND):
                     tripped = cb.record_error("vk", err_code)
                     if tripped:
-                        log.critical("VK Flood Control — circuit breaker сработал, парсинг остановлен")
+                        log.critical(f"VK [{err_code}] ограничение частоты — circuit breaker сработал, "
+                                     f"парсинг остановлен")
                         break
                     skipped += 1
                     continue

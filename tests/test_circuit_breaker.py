@@ -149,3 +149,24 @@ def test_the_bot_uses_these_settings(name, threshold, initial, ceiling):
     import scheduler.jobs as jobs
     breaker = getattr(jobs, name)
     assert (breaker.threshold, breaker.initial_pause, breaker.max_pause) == (threshold, initial, ceiling)
+
+
+# --- pause_until: the API said when to come back (#22) -------------------------------------
+
+def test_pause_until_opens_at_once_until_the_given_time():
+    breaker = vk_breaker()
+    until = datetime.now() + timedelta(hours=10)
+    breaker.pause_until("vk", until, "daily quota")
+    state = db.get_circuit_breaker_state("vk")
+    assert state["state"] == "open" and state["resume_at"] == until.strftime("%Y-%m-%d %H:%M:%S")
+    assert state["pause_seconds"] == 3 * HOUR               # the usual pause is kept
+    assert breaker.is_open("vk")
+
+
+def test_after_pause_until_a_failed_test_request_doubles_the_usual_pause():
+    breaker = vk_breaker()
+    breaker.pause_until("vk", datetime.now() - timedelta(minutes=1), "daily quota")
+    assert not breaker.is_open("vk")                         # time has come: test request
+    assert db.get_circuit_breaker_state("vk")["state"] == "half_open"
+    assert breaker.record_error("vk", 29)
+    assert db.get_circuit_breaker_state("vk")["pause_seconds"] == 6 * HOUR

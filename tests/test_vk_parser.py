@@ -1,11 +1,13 @@
-"""VK parser contracts and what the VK job does with each error (#17).
+"""VK parser contracts and what the VK job does with each error (#17, #22).
 
-These tests pin the current behaviour before the parsing rewrites (#22, #23).
-Two of them pin behaviour that #22 is meant to change; they say so, and #22
-updates them on purpose:
+Written in #17 to pin the behaviour before the parsing rewrites. #22 changed
+two of the pinned points on purpose:
   - VK error 6 (too many requests per second) that does not go away after
-    three tries is reported as "network";
-  - wall.get is tried three times on any error, permanent ones included.
+    three tries is reported as 6, not as "network";
+  - wall.get is no longer repeated on top of _api_call: a VK error costs one
+    request, a network failure at most three.
+#22 also added error 29 (daily quota of the method): the job stops the VK
+cycle and pauses VK until the quota is expected back.
 
 Only VK itself is replaced (a fake HTTP session answering per API method);
 the parser, the job, the circuit breaker and the database are the real code.
@@ -113,11 +115,10 @@ def test_too_many_requests_is_waited_out(waits):
     assert waits == [1.5]
 
 
-def test_too_many_requests_that_persists_is_reported_as_network(waits):
-    """Current behaviour, #22 changes it: the real cause (error 6) is lost."""
+def test_too_many_requests_that_persists_is_reported_as_itself(waits):
     vk = FakeVK(groups_getById=[vk_error(6)])
-    assert run(parser_with(vk)._api_call("groups.getById", {})) == (None, "network")
-    assert waits == [1.5, 3.0, 4.5]
+    assert run(parser_with(vk)._api_call("groups.getById", {})) == (None, 6)
+    assert len(vk.calls) == 3 and waits == [1.5, 3.0]     # no pause after the last try
 
 
 def test_network_failure_is_retried_then_reported(waits):
@@ -147,12 +148,23 @@ def test_unavailable_group_stops_before_reading_the_wall(code):
     assert vk.calls == ["groups.getById"]
 
 
-def test_wall_error_is_tried_three_times_even_when_permanent(waits):
-    """Current behaviour, #22 changes it: error 15 will not go away on retry."""
-    vk = FakeVK(groups_getById=[ok([GROUP])], wall_get=[vk_error(15)])
-    assert run(parser_with(vk).get_wall_posts("club42")) == ([], 15)
-    assert vk.calls == ["groups.getById"] + ["wall.get"] * 3
-    assert waits == [2.0, 2.0]
+@pytest.mark.parametrize("code", [15, 29, 100])
+def test_wall_error_costs_one_request(waits, code):
+    vk = FakeVK(groups_getById=[ok([GROUP])], wall_get=[vk_error(code)])
+    assert run(parser_with(vk).get_wall_posts("club42")) == ([], code)
+    assert vk.calls == ["groups.getById", "wall.get"] and waits == []
+
+
+def test_wall_network_failure_makes_at_most_three_requests(waits):
+    vk = FakeVK(groups_getById=[ok([GROUP])], wall_get=[Network("connection reset")])
+    assert run(parser_with(vk).get_wall_posts("club42")) == ([], "network")
+    assert vk.calls == ["groups.getById"] + ["wall.get"] * 3 and waits == [1, 1]
+
+
+def test_wall_survives_one_network_failure(waits):
+    vk = FakeVK(groups_getById=[ok([GROUP])], wall_get=[Network("timeout"), ok(WALL)])
+    posts, err = run(parser_with(vk).get_wall_posts("club42"))
+    assert err is None and len(posts) == 1
 
 
 # --- what the VK job does with each result ------------------------------------------------
@@ -212,12 +224,65 @@ def test_job_counts_network_failure_against_vk(vk_job):
     assert vk_job(([], "network")) == (1, 1)
 
 
+def test_job_counts_too_many_requests_against_vk(vk_job):
+    assert vk_job(([], 6)) == (1, 1)
+
+
 def test_job_ignores_other_codes(vk_job):
-    """Current behaviour: e.g. error 29 (daily quota) is neither counted nor
-    logged by the job; #22 adds it."""
-    assert vk_job(([], 29)) == (1, 0)
+    assert vk_job(([], 18)) == (1, 0)
 
 
 def test_job_success_resets_the_vk_count(vk_job):
     vk_job(([], 9))
     assert vk_job(([], None)) == (1, 0)
+
+
+# --- error 29: daily quota of the method ----------------------------------------------------
+
+def test_quota_pause_ends_at_five_past_midnight_moscow():
+    import scheduler.jobs as jobs
+    from datetime import datetime, timezone
+
+    def local(y, mo, d, h, mi):
+        return datetime(y, mo, d, h, mi, tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+
+    utc = timezone.utc
+    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 10, 0, tzinfo=utc)) == local(2026, 10, 3, 21, 5)
+    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 21, 4, tzinfo=utc)) == local(2026, 10, 3, 21, 5)
+    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 21, 5, tzinfo=utc)) == local(2026, 10, 4, 21, 5)
+
+
+def test_job_daily_quota_stops_the_cycle_and_pauses_vk(monkeypatch, caplog):
+    import logging
+    import scheduler.jobs as jobs
+    from datetime import datetime
+
+    asked = []
+
+    class QuotaParser(FakeParser):
+        async def get_wall_posts(self, value, count=20):
+            asked.append(value)
+            return [], 29
+
+    async def no_sleep(*_):
+        return None
+
+    resume = datetime(2030, 1, 2, 3, 5)
+    monkeypatch.setenv("VK_TOKEN", "token")
+    monkeypatch.setattr(jobs, "VKParser", QuotaParser)
+    monkeypatch.setattr(jobs.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(jobs, "_vk_quota_resume_at", lambda: resume)
+    conn = sqlite3.connect(db.db_path)
+    conn.executemany("INSERT INTO sources (id, folder_id, type, value, name) VALUES (?, 1, 'vk', ?, ?)",
+                     [(5, "club42", "club42"), (6, "club43", "club43"), (7, "club44", "club44")])
+    conn.commit()
+    with caplog.at_level(logging.WARNING):
+        run(jobs.parse_vk_and_save())
+    active = [r[0] for r in conn.execute("SELECT is_active FROM sources ORDER BY id")]
+    conn.close()
+    assert len(asked) == 1                                   # the other two are not requested
+    assert active == [1, 1, 1]                               # quota is not the source's fault
+    state = db.get_circuit_breaker_state("vk")
+    assert state["state"] == "open" and state["resume_at"].startswith("2030-01-02 03:05")
+    assert "суточная квота исчерпана" in caplog.text and "не опрошено источников: 2" in caplog.text
+    assert jobs.cb.is_open("vk")
