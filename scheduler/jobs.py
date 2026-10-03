@@ -444,6 +444,16 @@ def cleanup_old_posts() -> None:
     """Удаляет старые посты из БД и осиротевшие медиафайлы (старше 3 дней)."""
     result = db.cleanup_old_posts(days=3)
 
+    # Удаления, причину которых код не поставил, - неизвестный путь (#52)
+    unknown = db.take_unknown_deletions()
+    if unknown:
+        log.warning(
+            f"[POST_DELETE] UNKNOWN path: count={len(unknown)} "
+            f"posts={','.join(str(u['post_id']) for u in unknown)} "
+            f"first_at={unknown[0]['deleted_at']} - удаление без причины: путь, который "
+            f"код не отмечает; разбор: scripts/where_is_post.py <номер>"
+        )
+
     if any(result.get(k, 0) > 0 for k in ('posts', 'scheduled', 'history')):
         log.info(
             f"Очистка БД: постов={result.get('posts', 0)}, "

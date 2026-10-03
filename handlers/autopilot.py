@@ -779,7 +779,7 @@ def register(dp: MaxDispatcher) -> None:
         )
         if old_post_id and old_post_id != replacement['id']:
             try:
-                db.delete_post(old_post_id)
+                db.delete_post(old_post_id, reason="replace")
             except Exception as e:
                 log.warning(f"cb_replace: не удалось удалить старый пост {old_post_id}: {e}")
         msg_mid = bot.extract_message_id(update)
@@ -807,7 +807,7 @@ def register(dp: MaxDispatcher) -> None:
         old_post_id = old_scheduled.get('post_id') if old_scheduled else None
         if old_post_id:
             try:
-                db.delete_post(old_post_id)
+                db.delete_post(old_post_id, reason="slot_deleted")
             except Exception as e:
                 log.warning(f"cb_confirm_del_slot: не удалось удалить старый пост {old_post_id}: {e}")
         db.mark_scheduled_done(scheduled_id)
