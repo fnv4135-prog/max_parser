@@ -50,7 +50,7 @@ def clean_state_and_db():
         # database has it. Without it the preload queries fail.
         conn.execute("ALTER TABLE posts ADD COLUMN ai_reject_reason TEXT")
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
-                  "circuit_breaker_state", "folders"):
+                  "circuit_breaker_state", "folders", "stop_words"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
     conn.executemany(

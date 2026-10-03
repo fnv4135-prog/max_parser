@@ -1,0 +1,43 @@
+"""The set of real posts for the AI filter check is valid (#53).
+
+The check itself runs on the server against the real model
+(scripts/ai_filter_check.py); there is no model in CI. Here CI makes sure the
+set stays usable: every case has a known answer, a city folder and a prompt
+that builds, and both kinds of cases are present.
+"""
+import json
+import pathlib
+import sys
+
+import pytest
+
+from utils import ai_filter as af
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CASES = json.loads((ROOT / "tests" / "data" / "ai_filter_cases.json").read_text(encoding="utf-8"))
+CITY_FOLDERS = af.ENABLED_FOLDER_IDS - af.AD_ONLY_FOLDER_IDS
+
+
+def test_both_kinds_of_cases_are_present():
+    kinds = [c["expected"] for c in CASES]
+    assert kinds.count("ad") >= 3 and kinds.count("news") >= 3
+
+
+def test_ids_are_unique():
+    ids = [c["id"] for c in CASES]
+    assert len(ids) == len(set(ids))
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda c: str(c["id"]))
+def test_case_is_complete_and_its_prompt_builds(case):
+    assert case["expected"] in ("ad", "news")
+    assert case["folder_id"] in CITY_FOLDERS
+    assert case["note"].strip() and case["text"].strip()
+    prompt = af.city_prompt(case["text"], case["folder_id"])
+    assert case["text"] in prompt and af.FOLDER_CITIES[case["folder_id"]] in prompt
+
+
+def test_check_script_reads_the_same_set():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import ai_filter_check
+    assert ai_filter_check.load_cases() == CASES
