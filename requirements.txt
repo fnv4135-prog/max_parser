@@ -1,8 +1,12 @@
-aiohttp>=3.8
-python-dotenv>=1.0
-apscheduler>=3.10
-feedparser>=6.0
-readability-lxml>=0.8  # parsers/rss_parser.py, full article text
-telethon>=1.36
-cryptg>=0.4  # not imported: Telethon picks it up itself to speed up encryption
-yt-dlp==2026.8.19  # VK video (#24); pinned: VK breaks extractors, update deliberately via PR
+# Exact versions, the same as on the server (venv/bin/pip freeze, 03.10.2026).
+# CI installs from this file, so the tests check what the bot really runs.
+# Updating a package: change its line in a separate PR, CI must pass,
+# then on the server: venv/bin/pip install -r requirements.txt
+aiohttp==3.13.5
+python-dotenv==1.2.2
+apscheduler==3.11.2
+feedparser==6.0.12
+readability-lxml==0.8.4.1  # parsers/rss_parser.py, full article text
+telethon==1.43.2
+cryptg==0.6.0  # not imported: Telethon picks it up itself to speed up encryption
+yt-dlp==2026.8.19  # VK video (#24); VK breaks extractors, update deliberately
