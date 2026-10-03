@@ -14,6 +14,7 @@ import glob
 import logging
 import os
 import time
+from collections import Counter
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -69,6 +70,13 @@ scheduler = AsyncIOScheduler()
 # Парсинг
 # ---------------------------------------------------------------------------
 
+def _stop_words_line(source: str, hits: Counter) -> str:
+    """Итог стоп-слов за цикл парсинга одной строкой (#53): какое слово сколько
+    постов отсекло. Такие посты не попадают в базу, и без этой строки не видно,
+    что режет каждое слово (например, "опасность" молча резала "безопасность")."""
+    return f"[STOP_WORDS] {source}: " + "; ".join(f"{w}={n}" for w, n in hits.most_common())
+
+
 async def parse_vk_and_save():
     log.info("Запуск парсинга VK...")
     token = os.getenv("VK_TOKEN")
@@ -92,6 +100,7 @@ async def parse_vk_and_save():
     async with VKParser(token, media_path=MEDIA_PATH_VK) as parser:
         new_count = 0
         skipped = 0
+        stop_hits = Counter()
         for src in vk_sources:
             await asyncio.sleep(4.0)
             try:
@@ -121,6 +130,7 @@ async def parse_vk_and_save():
                 for post in posts:
                     stop_word = db.post_has_stop_words(post.text)
                     if stop_word:
+                        stop_hits[stop_word] += 1
                         skipped += 1
                         continue
                     if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
@@ -164,6 +174,8 @@ async def parse_vk_and_save():
                 log.error(f"VK парсинг источника {src['value']}: {e}")
 
     log.info(f"VK готово. Добавлено: {new_count}, пропущено: {skipped}")
+    if stop_hits:
+        log.info(_stop_words_line("VK", stop_hits))
     if video_stats.line():
         log.info(video_stats.line())
 
@@ -203,6 +215,7 @@ async def parse_telegram_and_save():
     ) as parser:
         new_count = 0
         skipped = 0
+        stop_hits = Counter()
         flood_streak = 0
         for src in tg_sources:
             try:
@@ -225,6 +238,7 @@ async def parse_telegram_and_save():
                 for post in posts:
                     stop_word = db.post_has_stop_words(post.text)
                     if stop_word:
+                        stop_hits[stop_word] += 1
                         skipped += 1
                         continue
                     if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
@@ -260,6 +274,8 @@ async def parse_telegram_and_save():
                 log.error(f"TG парсинг источника {src['value']}: {e}")
 
     log.info(f"Telegram готово. Добавлено: {new_count}, пропущено: {skipped}")
+    if stop_hits:
+        log.info(_stop_words_line("Telegram", stop_hits))
 
 
 async def parse_rss_and_save():
@@ -272,6 +288,7 @@ async def parse_rss_and_save():
 
     new_count = 0
     skipped = 0
+    stop_hits = Counter()
     loop = asyncio.get_event_loop()
     for src in rss_sources:
         try:
@@ -287,6 +304,7 @@ async def parse_rss_and_save():
                 for post in posts:
                     stop_word = db.post_has_stop_words(post.text)
                     if stop_word:
+                        stop_hits[stop_word] += 1
                         skipped += 1
                         continue
                     if len(post.text or '') > 4000:
@@ -318,6 +336,8 @@ async def parse_rss_and_save():
             log.error(f"RSS парсинг источника {src['value']}: {e}")
 
     log.info(f"RSS готово. Добавлено: {new_count}, пропущено: {skipped}")
+    if stop_hits:
+        log.info(_stop_words_line("RSS", stop_hits))
 
 
 # ---------------------------------------------------------------------------

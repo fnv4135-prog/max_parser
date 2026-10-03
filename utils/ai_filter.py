@@ -263,6 +263,14 @@ PROMPT_TEMPLATE_AGGREGATOR = """Ты — классификатор новост
 Ответь JSON. passed=true, если пост можно публиковать, passed=false — если это реклама. В reason — короткая причина одним предложением, никогда не оставляй пустым."""
 
 
+def city_prompt(text: str, folder_id: int, city: str = "") -> str:
+    """Промпт проверки поста городской папки. Один на бота (classify_post) и на
+    прогон набора реальных постов (scripts/ai_filter_check.py), чтобы прогон
+    проверял ровно то, что видит модель в работе."""
+    return PROMPT_TEMPLATE_CITY.format(city=FOLDER_CITIES.get(folder_id, city),
+                                       region=FOLDER_REGIONS.get(folder_id, ""), text=text)
+
+
 def _classify_sync(prompt: str, schema: dict) -> dict:
     """Блокирующий вызов к ollama. Не звать напрямую из async-кода бота -
     вызывается только из _queue_worker() через run_in_executor."""
@@ -399,9 +407,7 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
             passed = bool(raw.get("passed", True))
             reason = raw.get("reason") or "(модель не дала причину)"
         else:
-            region = FOLDER_REGIONS.get(folder_id, "")
-            city_clean = FOLDER_CITIES.get(folder_id, city)
-            prompt = PROMPT_TEMPLATE_CITY.format(city=city_clean, region=region, text=text)
+            prompt = city_prompt(text, folder_id, city)
             raw = await _enqueue(prompt, RESPONSE_SCHEMA_CITY, source, background)
 
             is_ad = bool(raw.get("is_ad", False))
