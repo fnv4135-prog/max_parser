@@ -1,0 +1,71 @@
+"""The schema the code builds is the production schema (#19).
+
+On 03.10 the production database had posts.ai_reject_reason, but no code
+created it: a fresh install would start and then fail on every replacement
+pool query. tests/data/schema.txt is a snapshot of the production schema
+(scripts/schema_snapshot.py on the server); a database built from scratch by
+the bot's code must match it exactly. A deliberate schema change updates the
+snapshot in the same PR.
+"""
+import sqlite3
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
+
+from database import Database  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import schema_snapshot  # noqa: E402
+
+SNAPSHOT = ROOT / "tests" / "data" / "schema.txt"
+
+
+def _fresh(path: Path) -> Database:
+    Database._migrated_paths.discard(str(path.resolve()))
+    return Database(str(path))
+
+
+def test_code_builds_the_production_schema(tmp_path):
+    db_file = tmp_path / "fresh.db"
+    _fresh(db_file)
+    assert schema_snapshot.snapshot(db_file) == SNAPSHOT.read_text(encoding="utf-8")
+
+
+def test_old_database_gets_the_missing_column_and_keeps_its_posts(tmp_path):
+    db_file = tmp_path / "old.db"
+    _fresh(db_file)
+    conn = sqlite3.connect(db_file)
+    conn.execute("ALTER TABLE posts DROP COLUMN ai_reject_reason")        # as a base from before the column
+    conn.execute("INSERT INTO posts (post_id, source, title, text) VALUES ('vk_-1_1', 'vk', 't', 'Новость')")
+    conn.commit()
+    conn.close()
+
+    _fresh(db_file)                                                       # the bot starts on it
+
+    assert schema_snapshot.snapshot(db_file) == SNAPSHOT.read_text(encoding="utf-8")
+    conn = sqlite3.connect(db_file)
+    assert conn.execute("SELECT post_id, ai_reject_reason FROM posts").fetchall() == [("vk_-1_1", None)]
+    conn.close()
+
+
+def test_a_second_start_changes_nothing(tmp_path):
+    db_file = tmp_path / "fresh.db"
+    _fresh(db_file)
+    before = schema_snapshot.snapshot(db_file)
+    _fresh(db_file)
+    assert schema_snapshot.snapshot(db_file) == before
+
+
+def test_snapshot_never_creates_a_database(tmp_path):
+    """Run in the wrong folder, the script must fail, not create an empty
+    data/news.db next to it (it opens the base read-only)."""
+    missing = tmp_path / "data" / "news.db"
+    missing.parent.mkdir()
+    with pytest.raises(sqlite3.OperationalError):
+        schema_snapshot.snapshot(missing)
+    assert not missing.exists()

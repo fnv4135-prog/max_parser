@@ -44,11 +44,6 @@ def clean_state_and_db():
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
     conn = sqlite3.connect(Database().db_path)
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(posts)")}
-    if "ai_reject_reason" not in columns:
-        # No code in the repository creates this column (#19); the real
-        # database has it. Without it the preload queries fail.
-        conn.execute("ALTER TABLE posts ADD COLUMN ai_reject_reason TEXT")
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
                   "circuit_breaker_state", "folders", "stop_words", "post_deletions"):
         conn.execute(f"DELETE FROM {table}")
