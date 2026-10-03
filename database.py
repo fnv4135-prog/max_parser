@@ -212,6 +212,7 @@ class Database:
             self._migrate_posts_fingerprint(cursor)
             self._migrate_channel_cleanup(cursor)
             self._migrate_circuit_breaker(cursor)
+            self._migrate_tg_invite_peers(cursor)
 
             # Индекс на posts.folder_id после миграции
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_folder ON posts(folder_id)')
@@ -2019,6 +2020,61 @@ class Database:
         with self.connect() as conn:
             row = conn.execute("SELECT MAX(parsed_at) FROM posts WHERE source = ?", (source,)).fetchone()
         return row[0] if row else None
+
+    # --- Каналы Telegram по ссылкам-приглашениям (#38) -----------------------
+
+    def _migrate_tg_invite_peers(self, cursor):
+        """Канал по приглашению, однажды найденный, читается напрямую, без
+        CheckChatInviteRequest: у этого запроса общий на аккаунт лимит, и
+        проверки при каждом перезапуске его выжигали. Строка с failed_at -
+        приглашение не сработало (не подписаны, истекло, не найдено): такое
+        перепроверяется не чаще раза в сутки."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS tg_invite_peers (
+                invite_hash TEXT PRIMARY KEY,
+                peer_id INTEGER,
+                access_hash INTEGER,
+                title TEXT,
+                resolved_at TIMESTAMP,
+                failed_at TIMESTAMP,
+                error TEXT
+            )
+        """)
+
+    def get_tg_invite(self, invite_hash: str) -> Optional[Dict]:
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT peer_id, access_hash, title, resolved_at, failed_at, error "
+                           "FROM tg_invite_peers WHERE invite_hash = ?", (invite_hash,))
+            row = cursor.fetchone()
+        if not row:
+            return None
+        return dict(zip(("peer_id", "access_hash", "title", "resolved_at", "failed_at", "error"), row))
+
+    def save_tg_invite(self, invite_hash: str, peer_id: int, access_hash: int, title: str) -> None:
+        with self.connect() as conn:
+            conn.execute("""
+                INSERT INTO tg_invite_peers (invite_hash, peer_id, access_hash, title, resolved_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(invite_hash) DO UPDATE SET peer_id = excluded.peer_id,
+                    access_hash = excluded.access_hash, title = excluded.title,
+                    resolved_at = excluded.resolved_at, failed_at = NULL, error = NULL
+            """, (invite_hash, peer_id, access_hash, title, clock.utc_now()))
+            conn.commit()
+
+    def mark_tg_invite_failed(self, invite_hash: str, error: str) -> None:
+        with self.connect() as conn:
+            conn.execute("""
+                INSERT INTO tg_invite_peers (invite_hash, failed_at, error) VALUES (?, ?, ?)
+                ON CONFLICT(invite_hash) DO UPDATE SET peer_id = NULL, access_hash = NULL,
+                    failed_at = excluded.failed_at, error = excluded.error
+            """, (invite_hash, clock.utc_now(), error[:300]))
+            conn.commit()
+
+    def forget_tg_invite(self, invite_hash: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM tg_invite_peers WHERE invite_hash = ?", (invite_hash,))
+            conn.commit()
 
 
 # Один экземпляр на весь бот (#19): модули берут его через `from database import db`,

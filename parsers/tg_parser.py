@@ -5,7 +5,7 @@ import hashlib
 import sys
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
 
@@ -14,11 +14,12 @@ sys.path.insert(0, "/root/bots/shared")
 import tg_identity  # noqa: E402 - общая книжка идентичности каналов (news_parser + max_parser)
 
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, RPCError
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import Channel, Message, DocumentAttributeVideo, InputPeerChannel
 
+from database import db
 from utils import clock
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,14 @@ _tg_client: Optional["TelegramClient"] = None
 _tg_lock = asyncio.Lock()
 _tg_parse_lock = asyncio.Lock()
 _entity_cache: dict = {}
+
+# Каналы по ссылкам-приглашениям (#38). CheckChatInviteRequest ограничен общим
+# на аккаунт лимитом: после FloodWait любое приглашение получает тот же отказ
+# до одного и того же момента (02.10: 8 отказов с разными ожиданиями кончились
+# в 15:46:24). Поэтому пауза общая на все приглашения, а найденные каналы
+# хранятся в базе (tg_invite_peers) и читаются без проверки приглашения.
+INVITE_RECHECK = timedelta(hours=24)    # не сработавшее приглашение - не чаще
+_invite_flood_until: Optional[datetime] = None
 
 # Локальный tg_flood_wait.json выведен из употребления 15.09 - все паузы
 # теперь пишутся/читаются из общей книжки идентичности (tg_identity),
@@ -70,6 +79,19 @@ class TGPost:
             self.media_urls = [self.image_url] if self.image_url else []
 
 
+def _invite_hash(username: str) -> Optional[str]:
+    """'joinchat/HASH' или '+HASH' -> HASH; обычный username -> None."""
+    if username.startswith("joinchat/"):
+        return username.split("/")[-1]
+    if username.startswith("+"):
+        return username[1:]
+    return None
+
+
+def _parse_db_time(value) -> datetime:
+    return value if isinstance(value, datetime) else datetime.fromisoformat(str(value)[:19])
+
+
 class TelegramParser:
     def __init__(self, api_id: int, api_hash: str, phone: str,
                  session_name: str = "parser_session",
@@ -84,6 +106,9 @@ class TelegramParser:
         self.video_path = video_path or media_path  # куда класть видео
         self.bot = bot
         self.client: Optional[TelegramClient] = None
+        # канал по приглашению -> cached | resolved | dead | dead_skipped |
+        # flood | waiting | network; за один цикл (#38)
+        self.invite_outcomes: dict = {}
 
     async def __aenter__(self):
         await _tg_parse_lock.acquire()
@@ -320,22 +345,80 @@ class TelegramParser:
             return None
 
     async def _get_entity(self, username: str):
-        """Резолв через локальный in-memory кеш процесса - теперь используется
-        только для invite-ссылок (joinchat/, +hash), которые не участвуют в
-        общей книжке идентичности (у них нет обычного username)."""
+        """Холодный резолв по username через in-memory кеш процесса. Приглашения
+        идут отдельно (_invite_posts)."""
         cache_key = username.strip().lstrip('@')
         if cache_key in _entity_cache:
             return _entity_cache[cache_key]
-        if username.startswith("joinchat/"):
-            invite_hash = username.split("/")[-1]
-            entity = await self.client.get_entity(f"https://t.me/joinchat/{invite_hash}")
-        elif username.startswith("+"):
-            # Формат +hash (invite link)
-            entity = await self.client.get_entity(f"https://t.me/joinchat/{username.lstrip('+')}")
-        else:
-            entity = await self.client.get_entity(username)
+        entity = await self.client.get_entity(username)
         _entity_cache[cache_key] = entity
         return entity
+
+    async def _invite_posts(self, channel: str, invite_hash: str, limit: int):
+        """Канал по приглашению (#38): из базы - напрямую; иначе одна проверка
+        приглашения, найденный канал запоминается. Итог по каналу - в
+        self.invite_outcomes[channel], из них задача пишет строку [TG_INVITE].
+        Возвращает (посты, был ли FloodWait), как get_channel_posts."""
+        global _invite_flood_until
+        now = clock.utc_now()
+        known = db.get_tg_invite(invite_hash)
+
+        if known and known["peer_id"]:
+            peer = InputPeerChannel(channel_id=known["peer_id"], access_hash=known["access_hash"])
+            try:
+                posts = await self._collect_posts(peer, known["title"] or channel, str(known["peer_id"]), limit)
+                self.invite_outcomes[channel] = "cached"
+                return posts, False
+            except FloodWaitError as e:
+                logger.error(f"Ошибка парсинга {channel}: FloodWait {e.seconds}с при чтении")
+                self.invite_outcomes[channel] = "flood"
+                return [], True
+            except (ConnectionError, OSError) as e:
+                logger.error(f"Ошибка парсинга {channel}: сеть: {e}")
+                self.invite_outcomes[channel] = "network"
+                return [], False
+            except Exception as e:
+                # исключили из канала, канал удалён: проверяем приглашение заново
+                logger.warning(f"[TG_INVITE] {channel}: сохранённый канал не читается ({e}), проверяем приглашение")
+                db.forget_tg_invite(invite_hash)
+                known = None
+
+        if known and known["failed_at"] and now - _parse_db_time(known["failed_at"]) < INVITE_RECHECK:
+            self.invite_outcomes[channel] = "dead_skipped"
+            return [], False
+
+        if _invite_flood_until and now < _invite_flood_until:
+            self.invite_outcomes[channel] = "waiting"
+            return [], False
+
+        try:
+            entity = await self.client.get_entity(f"https://t.me/joinchat/{invite_hash}")
+        except FloodWaitError as e:
+            _invite_flood_until = now + timedelta(seconds=e.seconds)
+            logger.error(f"Ошибка парсинга {channel}: FloodWait {e.seconds}с при проверке приглашения, "
+                         f"приглашения не проверяются до {_invite_flood_until:%H:%M:%S} UTC")
+            self.invite_outcomes[channel] = "flood"
+            return [], True
+        except (RPCError, ValueError) as e:
+            # не подписаны, приглашение истекло или не найдено: ответ Telegram,
+            # а не сбой - перепроверим через INVITE_RECHECK
+            logger.error(f"Ошибка парсинга {channel}: {e}")
+            db.mark_tg_invite_failed(invite_hash, str(e))
+            self.invite_outcomes[channel] = "dead"
+            return [], False
+        except Exception as e:
+            logger.error(f"Ошибка парсинга {channel}: {e}")
+            self.invite_outcomes[channel] = "network"
+            return [], False
+
+        if not isinstance(entity, Channel):
+            logger.warning(f"{channel} — не канал")
+            db.mark_tg_invite_failed(invite_hash, "не канал")
+            self.invite_outcomes[channel] = "dead"
+            return [], False
+        db.save_tg_invite(invite_hash, entity.id, entity.access_hash, entity.title)
+        self.invite_outcomes[channel] = "resolved"
+        return await self._collect_posts(entity, entity.title, entity.username or str(entity.id), limit), False
 
     async def get_channel_posts(self, channel: str, limit: int = 20):
         """Резолвинг username вынесен в общую книжку идентичности (tg_identity),
@@ -348,16 +431,9 @@ class TelegramParser:
         результат сохраняем в общую книжку на оба бота сразу."""
         username = self._extract_channel_username(channel)
 
-        if username.startswith("joinchat/") or username.startswith("+"):
-            try:
-                entity = await self._get_entity(username)
-                if not isinstance(entity, Channel):
-                    logger.warning(f"{channel} — не канал")
-                    return [], False
-                return await self._collect_posts(entity, entity.title, entity.username or str(entity.id), limit), False
-            except Exception as e:
-                logger.error(f"Ошибка парсинга {channel}: {e}")
-                return [], False
+        invite_hash = _invite_hash(username)
+        if invite_hash:
+            return await self._invite_posts(channel, invite_hash, limit)
 
         if tg_identity.is_in_flood_wait(username):
             return [], False
