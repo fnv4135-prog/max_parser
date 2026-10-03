@@ -13,6 +13,7 @@ table publish_channels channel_id:TEXT,channel_name:TEXT,channel_username:TEXT,c
 table scheduled_posts channel_ids:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_ad:INTEGER,media_list:TEXT,post_id:INTEGER,scheduled_at:TIMESTAMP,signature:TEXT,status:TEXT,text:TEXT,video_url:TEXT
 table sources created_at:TIMESTAMP,error_count:INTEGER,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,name:TEXT,type:TEXT,value:TEXT
 table stop_words id:INTEGER,word:TEXT
+table tg_invite_peers access_hash:INTEGER,error:TEXT,failed_at:TIMESTAMP,invite_hash:TEXT,peer_id:INTEGER,resolved_at:TIMESTAMP,title:TEXT
 table urgent_words id:INTEGER,word:TEXT
 index idx_channel_cleanup_log_channel channel_cleanup_log
 index idx_fingerprints_cleanup post_fingerprints
@@ -32,5 +33,6 @@ index sqlite_autoindex_bot_messages_1 bot_messages
 index sqlite_autoindex_circuit_breaker_state_1 circuit_breaker_state
 index sqlite_autoindex_posts_1 posts
 index sqlite_autoindex_stop_words_1 stop_words
+index sqlite_autoindex_tg_invite_peers_1 tg_invite_peers
 index sqlite_autoindex_urgent_words_1 urgent_words
 trigger trg_posts_deleted posts

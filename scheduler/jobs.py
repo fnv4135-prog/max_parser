@@ -90,6 +90,22 @@ def _vk_quota_resume_at(now: _dt | None = None) -> _dt:
     return clock.msk_to_utc(target)
 
 
+INVITE_OUTCOMES = ("cached", "resolved", "dead", "dead_skipped", "flood", "waiting", "network")
+
+
+def _invite_line(outcomes: dict, source_ids: dict) -> str:
+    """Итог цикла по каналам-приглашениям одной строкой (#38):
+    [TG_INVITE] cached=58 resolved=2 dead=1 dead_skipped=3 flood=0 waiting=0 network=0 dead_ids=117,306
+    cached - прочитан без проверки приглашения; dead - приглашение не сработало
+    сейчас, dead_skipped - не сработало раньше, ждёт перепроверки (раз в сутки)."""
+    counts = Counter(outcomes.values())
+    parts = [f"{name}={counts[name]}" for name in INVITE_OUTCOMES]
+    dead = sorted(source_ids.get(ch, 0) for ch, out in outcomes.items() if out in ("dead", "dead_skipped"))
+    if dead:
+        parts.append("dead_ids=" + ",".join(map(str, dead)))
+    return "[TG_INVITE] " + " ".join(parts)
+
+
 def _stop_words_line(source: str, hits: Counter) -> str:
     """Итог стоп-слов за цикл парсинга одной строкой (#53): какое слово сколько
     постов отсекло. Такие посты не попадают в базу, и без этой строки не видно,
@@ -248,10 +264,12 @@ async def parse_telegram_and_save():
         skipped = 0
         stop_hits = Counter()
         flood_streak = 0
+        source_ids = {}
         for src in tg_sources:
             try:
                 await asyncio.sleep(2.0)
                 tg_value = _normalize_source_value(src['value'], 'telegram')
+                source_ids[tg_value] = src['id']
                 posts, flood_occurred = await parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE)
                 if flood_occurred:
                     flood_streak += 1
@@ -305,6 +323,8 @@ async def parse_telegram_and_save():
                 log.error(f"TG парсинг источника {src['value']}: {e}")
 
     log.info(f"Telegram готово. Добавлено: {new_count}, пропущено: {skipped}")
+    if parser.invite_outcomes:
+        log.info(_invite_line(parser.invite_outcomes, source_ids))
     if stop_hits:
         log.info(_stop_words_line("Telegram", stop_hits))
 
