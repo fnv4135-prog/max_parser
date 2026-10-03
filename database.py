@@ -8,6 +8,40 @@ from datetime import datetime
 from typing import List, Optional, Dict
 from pathlib import Path
 
+# Удаления постов (#52). Пост мог исчезнуть из posts без следа: из 11 пропаж в
+# Казани 30.09 объяснить удалось две. Теперь каждое удаление пишет SQLite сам,
+# триггером, в post_deletions; наш код в той же операции ставит причину.
+# Строка без причины - удаление путём, о котором код не знает: часовая очистка
+# сообщает о ней в лог (take_unknown_deletions). Хранится POST_DELETIONS_DAYS.
+POST_DELETIONS_DAYS = 14
+_CHUNK = 500    # номеров в одном IN (...) - с большим запасом до лимита SQLite
+
+
+def _chunks(items: list):
+    for i in range(0, len(items), _CHUNK):
+        yield items[i:i + _CHUNK]
+
+
+def _mark_deleted(cursor, rows: list, reason: str) -> List[str]:
+    """Ставит причину строкам post_deletions, которые триггер только что
+    записал для rows = [(id поста, folder_id), ...]. Вызывается в той же
+    операции, что и DELETE: строка без причины после фиксации значит, что
+    удалял не наш код. Возвращает строки для лога, по одной на город; писать
+    их после commit, чтобы лог не сообщал об удалении, которое откатилось."""
+    ids = [r[0] for r in rows]
+    for part in _chunks(ids):
+        cursor.execute(
+            f"UPDATE post_deletions SET reason = ? WHERE reason IS NULL "
+            f"AND post_id IN ({','.join('?' * len(part))})",
+            (reason, *part),
+        )
+    by_folder: Dict = {}
+    for post_id, folder_id in rows:
+        by_folder.setdefault(folder_id, []).append(post_id)
+    return [f"[POST_DELETE] reason={reason} folder={folder_id} count={len(posts)} "
+            f"posts={','.join(map(str, sorted(posts)))}"
+            for folder_id, posts in by_folder.items()]
+
 
 class Database:
     # Миграции реально нужно выполнить один раз за жизнь процесса, а не при
@@ -165,6 +199,7 @@ class Database:
             self._migrate_autopilot(cursor)
             self._migrate_ai_model(cursor)
             self._migrate_dedup(cursor)
+            self._migrate_post_deletions(cursor)   # до склейки дублей: она удаляет посты
             self._migrate_posts_fingerprint(cursor)
             self._migrate_channel_cleanup(cursor)
             self._migrate_circuit_breaker(cursor)
@@ -505,6 +540,7 @@ class Database:
     def cleanup_old_posts(self, days: int = 3) -> dict:
         """Удаляет ВСЕ посты старше N дней (и опубликованные, и нет).
         Возвращает dict со статистикой и списком image_url удалённых постов."""
+        deleted_lines: List[str] = []
         with self.connect() as conn:
             cursor = conn.cursor()
 
@@ -517,21 +553,25 @@ class Database:
             deleted_images = [row[0] for row in cursor.fetchall()]
 
             # Удаляем опубликованные посты старше days дней
-            cursor.execute("""
+            rows = cursor.execute("""
                 DELETE FROM posts
                 WHERE is_posted = 1 AND parsed_at < datetime('now', ?)
-            """, (f'-{days} days',))
-            deleted_posted = cursor.rowcount
+                RETURNING id, folder_id
+            """, (f'-{days} days',)).fetchall()
+            deleted_lines += _mark_deleted(cursor, rows, f"cleanup:posted_{days}d")
+            deleted_posted = len(rows)
             # Удаляем непрочитанные посты старше 7 дней (кроме тех, что ещё pending в плане)
-            cursor.execute("""
+            rows = cursor.execute("""
                 DELETE FROM posts
                 WHERE is_posted = 0 AND parsed_at < datetime('now', '-7 days')
                 AND id NOT IN (
                     SELECT post_id FROM scheduled_posts
                     WHERE status = 'pending' AND post_id IS NOT NULL
                 )
-            """)
-            deleted_unread = cursor.rowcount
+                RETURNING id, folder_id
+            """).fetchall()
+            deleted_lines += _mark_deleted(cursor, rows, "cleanup:unposted_7d")
+            deleted_unread = len(rows)
             deleted_posts = deleted_posted + deleted_unread
 
             # Удаляем завершённые scheduled_posts старше N дней
@@ -554,7 +594,7 @@ class Database:
             folder_sources = [(row[0], row[1]) for row in cursor.fetchall()]
             deleted_over_limit = 0
             for folder_id, source in folder_sources:
-                cursor.execute("""
+                rows = cursor.execute("""
                     DELETE FROM posts
                     WHERE folder_id = ? AND source = ? AND is_posted = 0
                     AND id NOT IN (
@@ -567,8 +607,10 @@ class Database:
                         SELECT post_id FROM scheduled_posts
                         WHERE status = 'pending' AND post_id IS NOT NULL
                     )
-                """, (folder_id, source, folder_id, source))
-                deleted_over_limit += cursor.rowcount
+                    RETURNING id, folder_id
+                """, (folder_id, source, folder_id, source)).fetchall()
+                deleted_lines += _mark_deleted(cursor, rows, f"cleanup:over_limit_{source}")
+                deleted_over_limit += len(rows)
 
             # Отпечатки для дедупликации - своя ретеншен-политика (14 дней),
             # не зависит от параметра days (тот регулирует хранение самих постов)
@@ -577,7 +619,15 @@ class Database:
             )
             deleted_fingerprints = cursor.rowcount
 
+            # Журнал удалений (#52) - своя ретеншен-политика, как у отпечатков
+            cursor.execute(
+                "DELETE FROM post_deletions WHERE deleted_at < datetime('now', ?)",
+                (f'-{POST_DELETIONS_DAYS} days',),
+            )
+
             conn.commit()
+        for line in deleted_lines:
+            log.info(line)
         return {
             'posts': deleted_posts + deleted_over_limit,
             'scheduled': deleted_scheduled,
@@ -662,6 +712,44 @@ class Database:
             "ON post_fingerprints(posted_at)"
         )
 
+    def _migrate_post_deletions(self, cursor):
+        """Журнал удалений постов (#52), см. POST_DELETIONS_DAYS вверху файла.
+        Триггер AFTER DELETE ловит любое удаление из posts, кем бы оно ни было
+        сделано; причину ставит наш код (_mark_deleted). Идемпотентно."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS post_deletions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL,
+                source_key TEXT,
+                folder_id INTEGER,
+                source TEXT,
+                was_posted INTEGER,
+                reason TEXT,
+                deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_post_deletions_post ON post_deletions(post_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_post_deletions_key ON post_deletions(source_key)")
+        cursor.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_posts_deleted AFTER DELETE ON posts
+            BEGIN
+                INSERT INTO post_deletions (post_id, source_key, folder_id, source, was_posted)
+                VALUES (OLD.id, OLD.post_id, OLD.folder_id, OLD.source, OLD.is_posted);
+            END
+        """)
+
+    def take_unknown_deletions(self) -> List[Dict]:
+        """Удаления без причины - путь, которого код не знает (#52). Помечает их
+        reason='unknown' и возвращает, чтобы о каждом сообщить в лог один раз."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "UPDATE post_deletions SET reason = 'unknown' WHERE reason IS NULL "
+                "RETURNING post_id, folder_id, source_key, deleted_at"
+            ).fetchall()
+            conn.commit()
+        return [{"post_id": r[0], "folder_id": r[1], "source_key": r[2], "deleted_at": r[3]}
+                for r in rows]
+
     def _migrate_posts_fingerprint(self, cursor):
         """04.09: закрывает дыру в дедупе - post_fingerprints знает только про
         РЕШЁННЫЕ посты (опубликован/заменён/скипнут в срочных), а несколько
@@ -725,6 +813,8 @@ class Database:
                 losers = ordered[1:]
             for loser_id in losers:
                 cursor.execute("DELETE FROM posts WHERE id = ?", (loser_id,))
+            for line in _mark_deleted(cursor, [(i, folder_id) for i in losers], "dedup"):
+                log.info(line)
             if losers:
                 cursor.execute(
                     "INSERT INTO post_fingerprints (folder_id, fingerprint) VALUES (?, ?)",
@@ -1401,7 +1491,9 @@ class Database:
     def delete_folder(self, folder_id: int):
         with self.connect() as conn:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM posts WHERE folder_id = ?", (folder_id,))
+            rows = cursor.execute("DELETE FROM posts WHERE folder_id = ? RETURNING id, folder_id",
+                                  (folder_id,)).fetchall()
+            deleted_lines = _mark_deleted(cursor, rows, "folder_deleted")
             cursor.execute("DELETE FROM sources WHERE folder_id = ?", (folder_id,))
             cursor.execute("DELETE FROM autopilot_settings WHERE folder_id = ?", (folder_id,))
             cursor.execute("DELETE FROM autopilot_summary_messages WHERE folder_id = ?", (folder_id,))
@@ -1409,6 +1501,8 @@ class Database:
             cursor.execute("DELETE FROM scheduled_posts WHERE folder_id = ?", (folder_id,))
             cursor.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
             conn.commit()
+        for line in deleted_lines:
+            log.info(line)
 
     # ==================== ИСТОЧНИКИ ====================
     def add_source(self, folder_id: int, source_type: str, value: str, name: str = None) -> int:
@@ -1647,7 +1741,7 @@ class Database:
             cursor.execute("DELETE FROM scheduled_posts WHERE id = ?", (scheduled_id,))
             conn.commit()
 
-    def delete_post(self, post_id: int) -> None:
+    def delete_post(self, post_id: int, *, reason: str) -> None:
         """Удаляет пост целиком - строку в posts и, если среди медиа реальный
         файл на диске (TG-видео, item['type']=='video' с path), сам файл тоже.
         VK/TG-фото и MAX video-токены - ссылки/id на чужой сервер, физически
@@ -1659,7 +1753,8 @@ class Database:
         (см. mark_as_posted/_save_fingerprint). Раньше отклонённый через
         "Заменить" пост не оставлял следа и мог прийти повторно от другого
         источника - теперь любое удаление через delete_post() защищено
-        одинаково, независимо от того, кто и почему его вызвал."""
+        одинаково, независимо от того, кто и почему его вызвал.
+        reason обязателен (#52): попадает в журнал post_deletions и в лог."""
         import os
         with self.connect() as conn:
             cursor = conn.cursor()
@@ -1680,7 +1775,10 @@ class Database:
                                 except OSError as e:
                                     log.warning(f"delete_post: не удалось удалить файл {path}: {e}")
             cursor.execute("DELETE FROM posts WHERE id = ?", (post_id,))
+            deleted_lines = _mark_deleted(cursor, [(post_id, row[0])], reason) if row else []
             conn.commit()
+        for line in deleted_lines:
+            log.info(line)
         if row and row[0] is not None and row[1]:
             self._save_fingerprint(row[0], row[1])
 
