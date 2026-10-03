@@ -16,6 +16,13 @@ from utils.vk_video import video_ref
 
 logger = logging.getLogger(__name__)
 
+# Коды ошибок VK API, на которые реагирует бот (#22). 6 - больше 3 запросов в
+# секунду: проходит через секунду-другую, поэтому ждём и повторяем. 29 - суточная
+# квота метода на ключ исчерпана: до сброса квоты любой запрос этого метода
+# вернёт ту же ошибку, повторять бессмысленно.
+ERROR_TOO_MANY_PER_SECOND = 6
+ERROR_DAILY_QUOTA = 29
+
 
 @dataclass
 class VKPost:
@@ -59,13 +66,21 @@ class VKParser:
             await self.session.close()
 
     async def _api_call(self, method: str, params: dict, retries: int = 3) -> tuple:
-        """Вызов VK API с обработкой rate limit. Возвращает (result, err_code)."""
+        """Вызов VK API. Возвращает (result, None) или (None, код ошибки).
+
+        Единственное место, где запрос повторяется (#22): сетевой сбой и
+        ошибка 6 - до retries попыток с паузой; любая другая ошибка VK
+        отдаётся сразу, потому что повтор вернёт её же и только потратит
+        квоту. Код ошибки - тот, что был на последней попытке: "network"
+        или 6, если и она не прошла."""
         params["access_token"] = self.token
         params["v"] = self.API_VERSION
 
         url = f"{self.API_URL}/{method}"
 
+        last_error = "network"
         for attempt in range(retries):
+            last_attempt = attempt == retries - 1
             try:
                 async with self.session.get(url, params=params, timeout=30) as resp:
                     data = await resp.json()
@@ -74,7 +89,10 @@ class VKParser:
                         error = data["error"]
                         error_code = error.get('error_code')
 
-                        if error_code == 6:
+                        if error_code == ERROR_TOO_MANY_PER_SECOND:
+                            last_error = error_code
+                            if last_attempt:
+                                break
                             wait_time = 1.5 * (attempt + 1)
                             logger.warning(f"VK rate limit, жду {wait_time} сек...")
                             await asyncio.sleep(wait_time)
@@ -86,12 +104,11 @@ class VKParser:
                     return data.get("response"), None
             except Exception as e:
                 logger.error(f"Ошибка запроса VK API: {e}")
-                if attempt < retries - 1:
+                last_error = "network"
+                if not last_attempt:
                     await asyncio.sleep(1)
-                    continue
-                return None, "network"
 
-        return None, "network"
+        return None, last_error
 
     def _extract_group_id(self, group_url: str) -> str:
         group_url = group_url.replace("https://vk.com/", "")
@@ -122,23 +139,17 @@ class VKParser:
         owner_id = -group_info["id"]
         group_name = group_info.get("name", screen_name)
 
-        max_retries = 3
-        for attempt in range(max_retries):
-            result, err_code = await self._api_call("wall.get", {
-                "owner_id": owner_id,
-                "count": count,
-                "filter": "owner"
-            })
-
-            if result is not None:
-                break
-
-            if attempt < max_retries - 1:
-                logger.warning(f"VK: повторная попытка для {group_id} через 2 секунды...")
-                await asyncio.sleep(2.0)
-            else:
-                logger.error(f"VK: не удалось получить посты для {group_id} после {max_retries} попыток")
-                return [], err_code
+        # Повторы - только внутри _api_call (#22): раньше здесь был второй
+        # цикл на 3 попытки при любой ошибке, и сетевой сбой давал до 9
+        # запросов, а ошибка 15 - три одинаковых отказа.
+        result, err_code = await self._api_call("wall.get", {
+            "owner_id": owner_id,
+            "count": count,
+            "filter": "owner"
+        })
+        if result is None:
+            logger.error(f"VK: не удалось получить посты для {group_id}: {err_code}")
+            return [], err_code
 
         if not result or "items" not in result:
             return [], None
