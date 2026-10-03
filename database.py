@@ -206,6 +206,7 @@ class Database:
             self._migrate_urgent(cursor)
             self._migrate_autopilot(cursor)
             self._migrate_ai_model(cursor)
+            self._migrate_ai_reject_reason(cursor)
             self._migrate_dedup(cursor)
             self._migrate_post_deletions(cursor)   # до склейки дублей: она удаляет посты
             self._migrate_posts_fingerprint(cursor)
@@ -696,6 +697,14 @@ class Database:
             cursor.execute("ALTER TABLE posts ADD COLUMN ai_model TEXT DEFAULT NULL")
         except Exception:
             pass
+
+    def _migrate_ai_reject_reason(self, cursor):
+        """Причина отказа ИИ-фильтра; пусто - пост не отклонён. В боевой базе
+        колонка была, а код её не создавал: на чистой базе падали пул замен и
+        загрузка медиа заранее (#19). Схему сторожит tests/test_schema.py."""
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(posts)")}
+        if "ai_reject_reason" not in columns:
+            cursor.execute("ALTER TABLE posts ADD COLUMN ai_reject_reason TEXT")
 
     def _migrate_dedup(self, cursor):
         """Отпечатки опубликованных постов - защита от повторной публикации
