@@ -15,7 +15,7 @@ import logging
 import os
 import time
 from collections import Counter
-from datetime import datetime as _dt, time as _time, timedelta as _td, timezone as _tz
+from datetime import UTC, datetime as _dt, time as _time, timedelta as _td
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -26,7 +26,7 @@ from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
-from utils import ad_media, media_preload, vk_video
+from utils import ad_media, clock, media_preload, vk_video
 from utils.circuit_breaker import CircuitBreaker
 
 log = logging.getLogger(__name__)
@@ -64,7 +64,9 @@ def _normalize_source_value(value: str, src_type: str) -> str:
     return value
 
 
-scheduler = AsyncIOScheduler()
+# Пояс задан явно: по умолчанию APScheduler берёт пояс сервера, и cron с часом
+# (vacuum в 04:00) сдвинулся бы при его смене (docs/time.md).
+scheduler = AsyncIOScheduler(timezone=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -75,18 +77,17 @@ scheduler = AsyncIOScheduler()
 # сказано. Ждём до 00:05 по Москве; если квота ещё не сброшена, тестовый
 # запрос предохранителя не пройдёт и он сам закроется снова (#22).
 VK_QUOTA_RESUME_MSK = _time(0, 5)
-_MSK = _tz(_td(hours=3))
 
 
 def _vk_quota_resume_at(now: _dt | None = None) -> _dt:
-    """Ближайшие VK_QUOTA_RESUME_MSK по Москве - в местном времени сервера без
-    часового пояса, как его хранит предохранитель. now - aware, для тестов."""
-    now_msk = (now or _dt.now(_tz.utc)).astimezone(_MSK)
+    """Ближайшие VK_QUOTA_RESUME_MSK по Москве, в UTC без tzinfo, как всё
+    время бота (docs/time.md). now - UTC без tzinfo, для тестов."""
+    now_msk = clock.to_msk(now or clock.utc_now())
     target = now_msk.replace(hour=VK_QUOTA_RESUME_MSK.hour, minute=VK_QUOTA_RESUME_MSK.minute,
                              second=0, microsecond=0)
     if target <= now_msk:
         target += _td(days=1)
-    return target.astimezone().replace(tzinfo=None)
+    return clock.msk_to_utc(target)
 
 
 def _stop_words_line(source: str, hits: Counter) -> str:
@@ -127,7 +128,7 @@ async def parse_vk_and_save():
                 posts, err_code = await parser.get_wall_posts(vk_value, count=MAX_POSTS_PER_SOURCE)
                 if err_code in (15, 100):
                     log.warning(f"VK [{err_code}] {src['value']} (folder={src['folder_id']}) — деактивируем")
-                    loop = asyncio.get_event_loop()
+                    loop = asyncio.get_running_loop()
                     await loop.run_in_executor(None, db.deactivate_source, src['id'])
                     skipped += 1
                     continue
@@ -156,7 +157,7 @@ async def parse_vk_and_save():
                     continue
                 if err_code is None:
                     cb.record_success("vk")
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 for post in posts:
                     stop_word = db.post_has_stop_words(post.text)
                     if stop_word:
@@ -264,7 +265,7 @@ async def parse_telegram_and_save():
                     if flood_streak > 0:
                         flood_streak = 0
                     cb_tg.record_success("tg")
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 for post in posts:
                     stop_word = db.post_has_stop_words(post.text)
                     if stop_word:
@@ -319,7 +320,7 @@ async def parse_rss_and_save():
     new_count = 0
     skipped = 0
     stop_hits = Counter()
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     for src in rss_sources:
         try:
             async with RSSParser(src['value'], src.get('name') or src['value']) as parser:
@@ -596,7 +597,7 @@ async def _cleanup_one_channel(bot, channel: dict, cutoff_ms: int, dry_run: bool
 
             if status["first_error_at"]:
                 first_error = datetime.strptime(status["first_error_at"][:19], "%Y-%m-%d %H:%M:%S")
-                days_failing = (datetime.utcnow() - first_error).days
+                days_failing = (clock.utc_now() - first_error).days
                 if days_failing >= GIVE_UP_AFTER_DAYS:
                     log.warning(
                         f"[CLEANUP_CHANNEL] СДАЁМСЯ: канал={chat_id} mid={mid} ts={ts} "
@@ -795,8 +796,7 @@ async def preload_media() -> None:
 
 
 def setup_scheduler() -> None:
-    from datetime import datetime, timedelta
-    _start = datetime.now() + timedelta(minutes=30)
+    _start = clock.utc_now() + _td(minutes=30)
     scheduler.add_job(parse_vk_and_save,       'cron', minute=30, id='parse_vk',  max_instances=1, misfire_grace_time=300)
     scheduler.add_job(parse_telegram_and_save, 'cron', minute=30, id='parse_tg', max_instances=1, misfire_grace_time=300)
     # 14.08: временно отключено по решению заказчика - парсинг RSS не запускаем

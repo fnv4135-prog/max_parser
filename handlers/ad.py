@@ -35,7 +35,7 @@ scheduler/jobs.py -> _send_scheduled_ad. Формат медиа в записи
 """
 import calendar
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 
 from database import db
 from handlers._kb import extract_mid, is_admin, open_menu, show_main
@@ -45,12 +45,11 @@ from max_api import (
     inline_keyboard,
 )
 from state import AdStates, clear_state, in_state, set_state, user_ad_data, user_ad_msg_id
-from utils import ad_media
+from utils import ad_media, clock
 
 log = logging.getLogger(__name__)
 MAX_MEDIA = 10        # максимум файлов в рекламном посте
 TEXT_LIMIT = 4000     # лимит текста сообщения MAX
-MSK = timezone(timedelta(hours=3))   # Москва без перехода на летнее время с 2014 года
 HOURS = range(8, 24)                 # часы публикации 08-23 (решено 30.09)
 MINUTES = (0, 15, 30, 45)
 KB_MAX_ROWS = 30                     # лимиты клавиатуры MAX: 30 рядов, 7 кнопок в ряду, 210 кнопок
@@ -75,18 +74,6 @@ CHANNELS_PROMPT = "Отметьте каналы для публикации и 
 # ---------------------------------------------------------------------------
 # Время
 # ---------------------------------------------------------------------------
-
-def now_msk() -> datetime:
-    """Текущее московское время без tzinfo. Вынесено в функцию, чтобы тесты
-    могли подменить часы."""
-    return datetime.now(timezone.utc).astimezone(MSK).replace(tzinfo=None)
-
-
-def msk_to_utc(moment: datetime) -> datetime:
-    """Московское время -> UTC без tzinfo: так scheduled_at хранится в базе
-    и так его сравнивает get_pending_scheduled (сервер работает в UTC)."""
-    return moment - timedelta(hours=3)
-
 
 def _slots_left(day: date, hour: int, now: datetime) -> list:
     """Минуты этого часа выбранного дня, которые ещё в будущем."""
@@ -436,13 +423,13 @@ async def _show_preview(bot, chat_id: int, user_id: int) -> None:
 
 
 async def _ask_date(bot, chat_id: int, user_id: int) -> None:
-    await _show(bot, chat_id, user_id, "Когда опубликовать? Время московское.", _date_kb(now_msk()))
+    await _show(bot, chat_id, user_id, "Когда опубликовать? Время московское.", _date_kb(clock.msk_now()))
 
 
 async def _ask_hour(bot, chat_id: int, user_id: int) -> None:
     data = _ad_data(user_id)
     day = date.fromisoformat(data["date"])
-    now = now_msk()
+    now = clock.msk_now()
     if not _hours_left(day, now):
         await _show(bot, chat_id, user_id, "На этот день время уже прошло. Выберите другую дату.", _date_kb(now))
         return
@@ -478,7 +465,7 @@ def _schedule(data: dict, moment_msk: datetime) -> int:
         db.add_scheduled_post(
             post_id=-1,                       # -1 = реклама, записи в posts нет
             channel_ids=[channel_id],
-            scheduled_at=msk_to_utc(moment_msk),
+            scheduled_at=clock.msk_to_utc(moment_msk),
             text=compose_text(data["text"], _channel_signature(data, channel_id)),
             image_url=None,
             signature=None,                   # подпись, если выбрана, уже в тексте
@@ -763,7 +750,7 @@ def register(dp: MaxDispatcher) -> None:
         year, month = (int(x) for x in (bot.extract_callback_data(update) or "").split("|")[1].split("-"))
         await _answer(bot, cb_id)
         await _show(bot, bot.extract_chat_id(update) or user_id, user_id,
-                    "Выберите дату (МСК):", _calendar_kb(year, month, now_msk()))
+                    "Выберите дату (МСК):", _calendar_kb(year, month, clock.msk_now()))
 
     @dp.on_callback("ad_date|")
     async def cb_ad_date(update: dict, bot) -> None:
@@ -798,7 +785,7 @@ def register(dp: MaxDispatcher) -> None:
             return
         await _answer(bot, cb_id)
         day = date.fromisoformat(data["date"])
-        now = now_msk()
+        now = clock.msk_now()
         if not _slots_left(day, data["hour"], now):
             await _ask_hour(bot, chat_id, user_id)
             return
@@ -837,7 +824,7 @@ def register(dp: MaxDispatcher) -> None:
             await _answer(bot, cb_id, STALE)
             return
         moment = _chosen_moment(data)
-        if moment <= now_msk():
+        if moment <= clock.msk_now():
             await _answer(bot, cb_id, "Это время уже прошло. Выберите другое.")
             await _ask_date(bot, chat_id, user_id)
             return

@@ -25,9 +25,10 @@
 """
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
+from handlers.posts import sort_newest_first
 from handlers._kb import (
     is_admin, extract_mid, edit_or_send,
     post_preview_kb, post_publish_kb,
@@ -42,6 +43,7 @@ from state import (
     user_posts_cache, user_pages,
     user_preview_msg_ids,
 )
+from utils import clock
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
@@ -254,11 +256,11 @@ def register(dp: MaxDispatcher) -> None:
                                    format="html")
             return True
 
-        if scheduled_msk <= datetime.utcnow() + timedelta(hours=3):
+        if scheduled_msk <= clock.msk_now():
             await bot.send_message(chat_id=chat_id, text="❌ Дата и время должны быть в будущем. Попробуйте ещё раз:")
             return True
 
-        scheduled_utc = scheduled_msk - timedelta(hours=3)
+        scheduled_utc = clock.msk_to_utc(scheduled_msk)
         pending       = user_pending_schedule.pop(user_id, {})
         clear_state(user_id)
 
@@ -291,7 +293,7 @@ def register(dp: MaxDispatcher) -> None:
         if folder_id:
             fresh = db.get_posts(folder_id=folder_id, only_new=True, limit=200)
             if fresh:
-                fresh.sort(key=lambda p: p.get('published_at') or datetime.min, reverse=True)
+                sort_newest_first(fresh)
                 user_posts_cache[user_id] = fresh[:100]
                 user_pages[user_id] = 0
             else:

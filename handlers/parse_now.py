@@ -7,6 +7,7 @@ from handlers._kb import is_admin, extract_mid
 from scheduler.jobs import parse_vk_and_save, parse_rss_and_save
 from state import clear_state
 from database import db
+from utils import clock
 
 log = logging.getLogger(__name__)
 def _last_tg_parse_info() -> str:
@@ -15,7 +16,7 @@ def _last_tg_parse_info() -> str:
         last_parsed = db.get_last_parsed_at('telegram')
         if last_parsed:
             last = datetime.fromisoformat(last_parsed)
-            now = datetime.utcnow()
+            now = clock.utc_now()
             diff = now - last
             minutes = int(diff.total_seconds() // 60)
             if minutes < 60:

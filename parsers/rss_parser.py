@@ -1,12 +1,13 @@
 import aiohttp
 import feedparser
 import ssl
-import time
 import re
 import logging
 from datetime import datetime
 from dataclasses import dataclass
 from typing import List, Optional
+
+from utils import clock
 
 @dataclass
 class RSSPost:
@@ -128,11 +129,11 @@ class RSSParser:
             # Дата
             published = None
             if 'published_parsed' in entry and entry.published_parsed:
-                # published_parsed – это time.struct_time
-                published = datetime.fromtimestamp(time.mktime(entry.published_parsed))
+                # published_parsed - time.struct_time, feedparser отдаёт его в UTC
+                published = datetime(*entry.published_parsed[:6])
             elif 'published' in entry:
                 try:
-                    published = datetime.strptime(entry.published, "%a, %d %b %Y %H:%M:%S %z")
+                    published = clock.to_utc(datetime.strptime(entry.published, "%a, %d %b %Y %H:%M:%S %z"))
                 except:
                     pass
             # Картинка - пробуем все возможные места

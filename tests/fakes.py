@@ -137,3 +137,12 @@ class Admin:
             "callback": {"callback_id": f"cb-{payload}", "payload": payload, "user": {"user_id": ADMIN}},
             "message": {"recipient": {"chat_id": CHAT}, "body": {"mid": mid}},
         })
+
+
+def set_msk_now(monkeypatch, moment_msk):
+    """Часы бота показывают moment_msk по Москве. Подменяется clock.utc_now -
+    единственный источник текущего времени (#18), поэтому время одинаково для
+    экранов админа, планировщика и базы."""
+    from utils import clock
+    utc = clock.msk_to_utc(moment_msk)
+    monkeypatch.setattr(clock, "utc_now", lambda: utc)

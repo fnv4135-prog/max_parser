@@ -240,16 +240,13 @@ def test_job_success_resets_the_vk_count(vk_job):
 # --- error 29: daily quota of the method ----------------------------------------------------
 
 def test_quota_pause_ends_at_five_past_midnight_moscow():
+    """00:05 по Москве = 21:05 UTC; всё время бота - UTC без tzinfo (#18)."""
     import scheduler.jobs as jobs
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    def local(y, mo, d, h, mi):
-        return datetime(y, mo, d, h, mi, tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
-
-    utc = timezone.utc
-    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 10, 0, tzinfo=utc)) == local(2026, 10, 3, 21, 5)
-    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 21, 4, tzinfo=utc)) == local(2026, 10, 3, 21, 5)
-    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 21, 5, tzinfo=utc)) == local(2026, 10, 4, 21, 5)
+    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 10, 0)) == datetime(2026, 10, 3, 21, 5)
+    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 21, 4)) == datetime(2026, 10, 3, 21, 5)
+    assert jobs._vk_quota_resume_at(datetime(2026, 10, 3, 21, 5)) == datetime(2026, 10, 4, 21, 5)
 
 
 def test_job_daily_quota_stops_the_cycle_and_pauses_vk(monkeypatch, caplog):

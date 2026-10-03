@@ -4,9 +4,17 @@ import logging
 from contextlib import contextmanager
 
 log = logging.getLogger(__name__)
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Optional, Dict
 from pathlib import Path
+
+from utils import clock
+
+# Время в базе - UTC строкой 'YYYY-MM-DD HH:MM:SS' (docs/time.md, #18). Явные
+# адаптеры вместо стандартных, устаревших в Python 3.12: datetime с поясом
+# (Telegram, RSS) переводится в UTC, а не пишется со смещением.
+sqlite3.register_adapter(datetime, clock.to_db)
+sqlite3.register_adapter(date, date.isoformat)
 
 # Удаления постов (#52). Пост мог исчезнуть из posts без следа: из 11 пропаж в
 # Казани 30.09 объяснить удалось две. Теперь каждое удаление пишет SQLite сам,
@@ -1369,43 +1377,41 @@ class Database:
             ))
             conn.commit()
 
+    @staticmethod
+    def _msk_day(target_date: Optional[str]) -> tuple:
+        """Московская дата 'YYYY-MM-DD' (по умолчанию сегодня) -> границы
+        [начало, конец) в UTC для условия datetime(scheduled_at) >= ? AND < ?."""
+        day = date.fromisoformat(target_date) if target_date else clock.msk_today()
+        return clock.msk_day_bounds_utc(day)
+
     def get_scheduled_slots_today(self, folder_id: int, target_date: str = None) -> List[str]:
         """Возвращает занятые слоты (МСК) для города на указанную дату (или сегодня)."""
-        from datetime import datetime, timedelta
         with self.connect() as conn:
             cursor = conn.cursor()
-            now_msk = datetime.utcnow() + timedelta(hours=3)
-            if not target_date:
-                target_date = now_msk.strftime("%Y-%m-%d")
             cursor.execute("""
                 SELECT scheduled_at FROM scheduled_posts
                 WHERE folder_id = ? AND status = 'pending'
-                AND date(datetime(scheduled_at, '+3 hours')) = ?
-            """, (folder_id, target_date))
+                AND datetime(scheduled_at) >= ? AND datetime(scheduled_at) < ?
+            """, (folder_id, *self._msk_day(target_date)))
             rows = cursor.fetchall()
         slots = []
         for row in rows:
             try:
                 dt_utc = datetime.strptime(row[0][:16], "%Y-%m-%d %H:%M")
-                dt_msk = dt_utc + timedelta(hours=3)
-                slots.append(dt_msk.strftime("%H:%M"))
+                slots.append(clock.to_msk(dt_utc).strftime("%H:%M"))
             except Exception:
                 pass
         return slots
 
     def get_scheduled_times_today(self, folder_id: int, target_date: str = None) -> list:
         """Полные datetime UTC уже занятых pending-постов для города на указанную дату."""
-        from datetime import datetime, timedelta
         with self.connect() as conn:
             cursor = conn.cursor()
-            now_msk = datetime.utcnow() + timedelta(hours=3)
-            if not target_date:
-                target_date = now_msk.strftime("%Y-%m-%d")
             cursor.execute("""
                 SELECT scheduled_at FROM scheduled_posts
                 WHERE folder_id = ? AND status = 'pending'
-                AND date(datetime(scheduled_at, '+3 hours')) = ?
-            """, (folder_id, target_date))
+                AND datetime(scheduled_at) >= ? AND datetime(scheduled_at) < ?
+            """, (folder_id, *self._msk_day(target_date)))
             rows = cursor.fetchall()
         result = []
         for row in rows:
@@ -1665,7 +1671,7 @@ class Database:
             cursor.execute('''
                 SELECT * FROM scheduled_posts 
                 WHERE status = 'pending' AND scheduled_at <= ?
-            ''', (datetime.now(),))
+            ''', (clock.utc_now(),))
             columns = [desc[0] for desc in cursor.description]
             posts = []
             for row in cursor.fetchall():
@@ -1699,9 +1705,9 @@ class Database:
                 cursor.execute('''
                     SELECT * FROM scheduled_posts
                     WHERE status = 'pending' AND folder_id = ?
-                    AND date(datetime(scheduled_at, '+3 hours')) = ?
+                    AND datetime(scheduled_at) >= ? AND datetime(scheduled_at) < ?
                     ORDER BY scheduled_at ASC
-                ''', (folder_id, target_date))
+                ''', (folder_id, *self._msk_day(target_date)))
             else:
                 cursor.execute('''
                     SELECT * FROM scheduled_posts

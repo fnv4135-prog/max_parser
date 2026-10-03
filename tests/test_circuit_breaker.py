@@ -15,6 +15,7 @@ import pytest
 sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
+from utils import clock  # noqa: E402
 from utils.circuit_breaker import CircuitBreaker  # noqa: E402
 
 HOUR = 3600
@@ -35,14 +36,14 @@ def state(source_type="vk"):
 def expire_pause(source_type="vk"):
     """The pause is over: same state, resume_at one second in the past."""
     s = state(source_type)
-    past = (datetime.now() - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    past = (clock.utc_now() - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     db.update_circuit_breaker(source_type, s["state"], s["consecutive_errors"], s["pause_seconds"],
                               s["opened_at"], past)
 
 
 def resume_in(source_type="vk") -> float:
     resume = datetime.strptime(state(source_type)["resume_at"][:19], "%Y-%m-%d %H:%M:%S")
-    return (resume - datetime.now()).total_seconds()
+    return (resume - clock.utc_now()).total_seconds()
 
 
 def trip(breaker, source_type="vk"):
@@ -155,7 +156,7 @@ def test_the_bot_uses_these_settings(name, threshold, initial, ceiling):
 
 def test_pause_until_opens_at_once_until_the_given_time():
     breaker = vk_breaker()
-    until = datetime.now() + timedelta(hours=10)
+    until = clock.utc_now() + timedelta(hours=10)
     breaker.pause_until("vk", until, "daily quota")
     state = db.get_circuit_breaker_state("vk")
     assert state["state"] == "open" and state["resume_at"] == until.strftime("%Y-%m-%d %H:%M:%S")
@@ -165,7 +166,7 @@ def test_pause_until_opens_at_once_until_the_given_time():
 
 def test_after_pause_until_a_failed_test_request_doubles_the_usual_pause():
     breaker = vk_breaker()
-    breaker.pause_until("vk", datetime.now() - timedelta(minutes=1), "daily quota")
+    breaker.pause_until("vk", clock.utc_now() - timedelta(minutes=1), "daily quota")
     assert not breaker.is_open("vk")                         # time has come: test request
     assert db.get_circuit_breaker_state("vk")["state"] == "half_open"
     assert breaker.record_error("vk", 29)

@@ -16,7 +16,7 @@ from datetime import datetime
 sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import scheduler.jobs as jobs  # noqa: E402
-from fakes import CHAT, Admin, FakeBot, photo, video  # noqa: E402
+from fakes import CHAT, Admin, FakeBot, photo, set_msk_now, video  # noqa: E402
 from utils import ad_media  # noqa: E402
 
 
@@ -26,9 +26,9 @@ def run_scheduler(monkeypatch, bot):
 
 
 def schedule_in_the_past(monkeypatch, admin, attachments):
-    """Schedules an ad for 01.09.2026 15:30 MSK, so it is already due now."""
-    import handlers.ad as ad
-    monkeypatch.setattr(ad, "now_msk", lambda: datetime(2026, 9, 1, 12, 0))
+    """Schedules an ad for 01.09.2026 15:30 MSK at 12:00, then the clock moves
+    to 15:31: the ad is due."""
+    set_msk_now(monkeypatch, datetime(2026, 9, 1, 12, 0))
     admin.say("/ad")
     admin.say("Реклама с видео")
     admin.say(attachments=attachments)
@@ -43,6 +43,7 @@ def schedule_in_the_past(monkeypatch, admin, attachments):
     admin.press("ad_hour|15")
     admin.press("ad_min|30")
     admin.press("ad_confirm")
+    set_msk_now(monkeypatch, datetime(2026, 9, 1, 15, 31))
 
 
 def test_scheduled_ad_keeps_video_and_matches_preview(monkeypatch):

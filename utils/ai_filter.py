@@ -343,7 +343,7 @@ def _priority_for(source: str, background: bool) -> int:
 async def _queue_worker():
     while True:
         _, _, prompt, schema, future = await _QUEUE.get()
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         try:
             result = await loop.run_in_executor(None, _classify_sync, prompt, schema)
             if not future.done():
@@ -360,7 +360,7 @@ async def _enqueue(prompt: str, schema: dict, source: str, background: bool) -> 
     if _worker_task is None or _worker_task.done():
         _worker_task = asyncio.create_task(_queue_worker())
     priority = _priority_for(source, background)
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     future = loop.create_future()
     await _QUEUE.put((priority, next(_counter), prompt, schema, future))
     return await future

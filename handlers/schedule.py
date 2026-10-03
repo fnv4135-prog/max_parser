@@ -9,7 +9,7 @@
 Время хранится в UTC, показывается и вводится в МСК (UTC+3).
 """
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, edit_or_send
@@ -18,20 +18,13 @@ from state import (
     ScheduleEditStates, set_state, clear_state, in_state,
     user_editing_scheduled_id,
 )
+from utils import clock
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Вспомогательные функции
 # ---------------------------------------------------------------------------
-
-def _utc_to_msk(dt: datetime) -> datetime:
-    return dt + timedelta(hours=3)
-
-
-def _msk_to_utc(dt: datetime) -> datetime:
-    return dt - timedelta(hours=3)
-
 
 def _parse_dt(raw) -> datetime:
     """Строку или datetime приводит к datetime."""
@@ -58,7 +51,7 @@ def _cities_kb(folder_counts: dict, folder_names: dict, total: int) -> list:
 def _sched_list_kb(scheduled: list) -> list:
     items = []
     for sch in scheduled:
-        sched_time = _utc_to_msk(_parse_dt(sch['scheduled_at']))
+        sched_time = clock.to_msk(_parse_dt(sch['scheduled_at']))
         time_str = sched_time.strftime("%H:%M")
         date_str = sched_time.strftime("%m-%d")
         if sch.get('is_ad'):
@@ -224,7 +217,7 @@ def register(dp: MaxDispatcher) -> None:
 
         user_editing_scheduled_id[user_id] = sched_id
 
-        sched_msk = _utc_to_msk(_parse_dt(sch['scheduled_at']))
+        sched_msk = clock.to_msk(_parse_dt(sch['scheduled_at']))
         text_prev = (sch.get('text') or "Без текста")[:200]
         suffix    = "..." if len(sch.get('text') or '') > 200 else ""
 
@@ -416,8 +409,7 @@ def register(dp: MaxDispatcher) -> None:
             )
             return True  # обработали (валидация не прошла) — дальше не передаём
 
-        now_msk = datetime.utcnow() + timedelta(hours=3)
-        if new_time_msk <= now_msk:
+        if new_time_msk <= clock.msk_now():
             await bot.send_message(
                 chat_id=chat_id,
                 text="❌ Время должно быть в будущем. Попробуйте ещё раз:",
@@ -428,7 +420,7 @@ def register(dp: MaxDispatcher) -> None:
         clear_state(user_id)
 
         if sched_id:
-            db.update_scheduled_time(sched_id, _msk_to_utc(new_time_msk))
+            db.update_scheduled_time(sched_id, clock.msk_to_utc(new_time_msk))
             msg = f"✅ Время изменено на {new_time_msk.strftime('%Y-%m-%d %H:%M')} (МСК)"
         else:
             msg = "❌ Ошибка: пост не найден в памяти"

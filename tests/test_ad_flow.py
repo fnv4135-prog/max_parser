@@ -15,7 +15,7 @@ from datetime import datetime
 import pytest
 
 import handlers.ad as ad
-from fakes import CHAT, Admin, FakeBot, labels, payloads, photo
+from fakes import CHAT, Admin, FakeBot, labels, payloads, photo, set_msk_now
 
 
 def reach_preview(admin, signature=False):
@@ -86,7 +86,7 @@ def test_signature_toggle_marks_the_choice():
 
 
 def test_schedule_through_calendar_stores_utc_and_preview_text(monkeypatch):
-    monkeypatch.setattr(ad, "now_msk", lambda: datetime(2026, 9, 30, 22, 50))
+    set_msk_now(monkeypatch, datetime(2026, 9, 30, 22, 50))
     bot = FakeBot()
     admin = Admin(bot)
     reach_preview(admin)
@@ -122,7 +122,7 @@ def test_schedule_through_calendar_stores_utc_and_preview_text(monkeypatch):
 
 
 def test_today_is_hidden_when_no_time_is_left(monkeypatch):
-    monkeypatch.setattr(ad, "now_msk", lambda: datetime(2026, 9, 30, 23, 50))
+    set_msk_now(monkeypatch, datetime(2026, 9, 30, 23, 50))
     bot = FakeBot()
     admin = Admin(bot)
     reach_preview(admin)
@@ -132,7 +132,7 @@ def test_today_is_hidden_when_no_time_is_left(monkeypatch):
 
 
 def test_hours_and_minutes_for_today_skip_the_past(monkeypatch):
-    monkeypatch.setattr(ad, "now_msk", lambda: datetime(2026, 9, 30, 14, 20))
+    set_msk_now(monkeypatch, datetime(2026, 9, 30, 14, 20))
     bot = FakeBot()
     admin = Admin(bot)
     reach_preview(admin)
@@ -146,8 +146,7 @@ def test_hours_and_minutes_for_today_skip_the_past(monkeypatch):
 
 
 def test_confirm_refuses_a_time_that_has_passed(monkeypatch):
-    clock = {"now": datetime(2026, 9, 30, 14, 20)}
-    monkeypatch.setattr(ad, "now_msk", lambda: clock["now"])
+    set_msk_now(monkeypatch, datetime(2026, 9, 30, 14, 20))
     bot = FakeBot()
     admin = Admin(bot)
     reach_preview(admin)
@@ -155,7 +154,7 @@ def test_confirm_refuses_a_time_that_has_passed(monkeypatch):
     admin.press("ad_date|2026-09-30")
     admin.press("ad_hour|14")
     admin.press("ad_min|30")
-    clock["now"] = datetime(2026, 9, 30, 14, 31)    # admin was slow
+    set_msk_now(monkeypatch, datetime(2026, 9, 30, 14, 31))    # admin was slow
     admin.press("ad_confirm")
     conn = sqlite3.connect(ad.db.db_path)
     assert conn.execute("SELECT COUNT(*) FROM scheduled_posts").fetchone()[0] == 0
@@ -182,7 +181,7 @@ def test_result_leads_back_to_main_menu(monkeypatch, finish):
     import handlers.start as start
     from handlers._kb import MAIN_MENU_TEXT
 
-    monkeypatch.setattr(ad, "now_msk", lambda: datetime(2026, 9, 30, 12, 0))
+    set_msk_now(monkeypatch, datetime(2026, 9, 30, 12, 0))
     bot = FakeBot()
     admin = Admin(bot)
     start.register(admin.dp)
