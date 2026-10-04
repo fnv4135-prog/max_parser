@@ -1275,15 +1275,8 @@ class Database:
             count = cursor.fetchone()[0]
         return count
 
-    def get_unclassified_posts_for_autopilot(self, folder_id: int, limit: int = 50) -> List[Dict]:
-        """Посты, которые ИИ-фильтр ещё вообще не видел (ai_model IS NULL) -
-        отдельно от get_posts_for_autopilot, чтобы фоновая доливка пула
-        (replenish_ai_pool) не тратила выборку на уже одобренные посты,
-        которые и так уже учтены в get_ai_pool_count."""
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT * FROM posts
+    # Посты города, которые ИИ-фильтр ещё не видел: кандидаты фоновой доливки пула
+    _UNCLASSIFIED_WHERE = """
                 WHERE folder_id = ? AND is_posted = 0
                   AND ai_model IS NULL
                   AND text IS NOT NULL
@@ -1292,10 +1285,24 @@ class Database:
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
                       WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
-                  )
-                ORDER BY parsed_at DESC
-                LIMIT ?
-            """, (folder_id, folder_id, limit))
+                  )"""
+
+    def count_unclassified_posts_for_autopilot(self, folder_id: int) -> int:
+        """Сколько постов города ждёт проверки ИИ - для строки [AI_POOL]."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM posts" + self._UNCLASSIFIED_WHERE,
+                               (folder_id, folder_id)).fetchone()
+        return row[0]
+
+    def get_unclassified_posts_for_autopilot(self, folder_id: int, limit: int = 50) -> List[Dict]:
+        """Посты, которые ИИ-фильтр ещё вообще не видел (ai_model IS NULL) -
+        отдельно от get_posts_for_autopilot, чтобы фоновая доливка пула
+        (ai_pool_worker) не тратила выборку на уже одобренные посты,
+        которые и так уже учтены в get_ai_pool_count. Новые первыми."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM posts" + self._UNCLASSIFIED_WHERE +
+                           " ORDER BY parsed_at DESC LIMIT ?", (folder_id, folder_id, limit))
             columns = [desc[0] for desc in cursor.description]
             rows = cursor.fetchall()
         result = []
