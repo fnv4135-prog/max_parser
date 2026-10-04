@@ -4,6 +4,7 @@ import os
 import hashlib
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,7 +15,7 @@ sys.path.insert(0, "/root/bots/shared")
 import tg_identity  # noqa: E402 - общая книжка идентичности каналов (news_parser + max_parser)
 
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import ChannelPrivateError, FloodWaitError, RPCError
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import Channel, Message, DocumentAttributeVideo, InputPeerChannel
@@ -79,6 +80,30 @@ class TGPost:
             self.media_urls = [self.image_url] if self.image_url else []
 
 
+@dataclass
+class TgCycleStats:
+    """Счётчики одного цикла Telegram (#23) для строки [TG_CYCLE]."""
+    messages: int = 0          # сообщений прочитано из каналов
+    known: int = 0             # постов уже в базе: медиа не трогали
+    photos: int = 0            # фото скачано из Telegram и загружено в MAX
+    photo_seconds: float = 0.0
+    videos: int = 0            # видео скачано (без взятых из кеша на диске)
+    video_seconds: float = 0.0
+
+
+# Исход чтения одного источника для строки [TG_CYCLE]
+_INVITE_TO_OUTCOME = {"cached": "ok", "resolved": "ok", "dead": "dead", "dead_skipped": "dead",
+                      "flood": "flood", "waiting": "waiting", "network": "network"}
+
+
+def _error_kind(error: Exception) -> str:
+    if isinstance(error, (ConnectionError, OSError, asyncio.TimeoutError)):
+        return "network"
+    if isinstance(error, ChannelPrivateError) or "not part of" in str(error):
+        return "not_member"
+    return "other"
+
+
 def _invite_hash(username: str) -> Optional[str]:
     """'joinchat/HASH' или '+HASH' -> HASH; обычный username -> None."""
     if username.startswith("joinchat/"):
@@ -109,6 +134,10 @@ class TelegramParser:
         # канал по приглашению -> cached | resolved | dead | dead_skipped |
         # flood | waiting | network; за один цикл (#38)
         self.invite_outcomes: dict = {}
+        self.stats = TgCycleStats()
+        # исход последнего get_channel_posts: ok | waiting | flood | dead |
+        # not_member | network | other (#23)
+        self.outcome: Optional[str] = None
 
     async def __aenter__(self):
         await _tg_parse_lock.acquire()
@@ -153,6 +182,14 @@ class TelegramParser:
             return None
 
     async def _download_and_upload_photo(self, message, channel_username):
+        started = time.monotonic()
+        try:
+            return await self._photo_token(message)
+        finally:
+            self.stats.photos += 1
+            self.stats.photo_seconds += time.monotonic() - started
+
+    async def _photo_token(self, message):
         fd, tmp_path = tempfile.mkstemp(suffix=".jpg")
         os.close(fd)
         try:
@@ -217,7 +254,12 @@ class TelegramParser:
 
             file_prefix = os.path.join(save_dir, file_hash)
             logger.info(f"TG: скачиваю видео {int(duration or 0)}с для {post_id}...")
-            downloaded = await self.client.download_media(message.media, file=file_prefix)
+            started = time.monotonic()
+            try:
+                downloaded = await self.client.download_media(message.media, file=file_prefix)
+            finally:
+                self.stats.videos += 1
+                self.stats.video_seconds += time.monotonic() - started
             if downloaded:
                 actual_size = os.path.getsize(downloaded)
                 if actual_size < 50 * 1024:
@@ -433,16 +475,21 @@ class TelegramParser:
 
         invite_hash = _invite_hash(username)
         if invite_hash:
-            return await self._invite_posts(channel, invite_hash, limit)
+            result = await self._invite_posts(channel, invite_hash, limit)
+            self.outcome = _INVITE_TO_OUTCOME.get(self.invite_outcomes.get(channel), "other")
+            return result
 
         if tg_identity.is_in_flood_wait(username):
+            self.outcome = "waiting"
             return [], False
 
         cached = tg_identity.get_cached_peer(username)
         if cached:
             peer = InputPeerChannel(channel_id=cached.peer_id, access_hash=cached.access_hash)
             try:
-                return await self._collect_posts(peer, cached.title or username, username, limit), False
+                posts = await self._collect_posts(peer, cached.title or username, username, limit)
+                self.outcome = "ok"
+                return posts, False
             except Exception as e:
                 logger.warning(f"Кеш устарел для {channel}, холодный резолв: {e}")
                 tg_identity.delete_cached_peer(username)
@@ -451,47 +498,72 @@ class TelegramParser:
             entity = await self._get_entity(username)
             if not isinstance(entity, Channel):
                 logger.warning(f"{channel} — не канал")
+                self.outcome = "other"
                 return [], False
             tg_identity.bump_daily_budget()
             tg_identity.save_resolved(username, entity.id, entity.access_hash, entity.title, resolved_by="max_parser")
-            return await self._collect_posts(entity, entity.title, entity.username or str(entity.id), limit), False
+            posts = await self._collect_posts(entity, entity.title, entity.username or str(entity.id), limit)
+            self.outcome = "ok"
+            return posts, False
         except FloodWaitError as e:
             tg_identity.save_flood_wait(username, e.seconds, resolved_by="max_parser")
             logger.error(f"Ошибка парсинга {channel}: FloodWait {e.seconds}с при резолве")
+            self.outcome = "flood"
             return [], True
         except Exception as e:
             logger.error(f"Ошибка парсинга {channel}: {e}")
+            self.outcome = _error_kind(e)
             return [], False
 
     async def _collect_posts(self, entity, channel_name: str, channel_username: str, limit: int) -> List[TGPost]:
         """Сбор и группировка сообщений в посты. entity может быть полным
         Channel (холодный резолв) или InputPeerChannel (из книжки
-        идентичности) - iter_messages принимает оба одинаково."""
+        идентичности) - iter_messages принимает оба одинаково.
+
+        Возвращает только НОВЫЕ посты (#23). Раньше фото каждого прочитанного
+        сообщения скачивалось и загружалось в MAX, видео скачивалось, и лишь
+        потом задача отбрасывала уже известные посты: каждый цикл заново
+        обрабатывал медиа почти всех постов всех каналов, и цикл шёл дольше
+        часа. Теперь пост, уже лежащий в базе, пропускается до медиа.
+
+        Какие посты берутся, не изменилось: как и раньше, это `limit` самых
+        свежих постов канала; известные из них считаются в этот лимит, но не
+        возвращаются (задача всё равно их не добавляла)."""
         all_messages = []
         async for msg in self.client.iter_messages(entity, limit=limit * 3):
             all_messages.append(msg)
+        self.stats.messages += len(all_messages)
 
         albums = {}
-        singles = []
+        units = []                                   # (дата поста, сообщения поста)
         for msg in all_messages:
             if msg.grouped_id:
                 albums.setdefault(msg.grouped_id, []).append(msg)
             else:
-                singles.append(msg)
-
-        posts = []
-        for msg in singles:
-            post = await self._message_to_post(msg, channel_name, channel_username)
-            if post:
-                posts.append(post)
+                units.append([msg])
         for group_msgs in albums.values():
             group_msgs.sort(key=lambda m: m.id)
-            post = await self._album_to_post(group_msgs, channel_name, channel_username)
+            units.append(group_msgs)
+        units.sort(key=lambda msgs: clock.to_utc(msgs[0].date) if msgs[0].date else datetime.min,
+                   reverse=True)
+
+        posts = []
+        taken = 0
+        for msgs in units:
+            if taken >= limit:
+                break
+            if db.post_exists(f"tg_{channel_username}_{msgs[0].id}"):
+                self.stats.known += 1
+                taken += 1
+                continue
+            if msgs[0].grouped_id:
+                post = await self._album_to_post(msgs, channel_name, channel_username)
+            else:
+                post = await self._message_to_post(msgs[0], channel_name, channel_username)
             if post:
                 posts.append(post)
-
-        posts.sort(key=lambda p: p.published_at or datetime.min, reverse=True)
-        return posts[:limit]
+                taken += 1
+        return posts
 
     async def parse_multiple_channels(self, channels: List[str], posts_per_channel: int = 10) -> List[TGPost]:
         all_posts = []
