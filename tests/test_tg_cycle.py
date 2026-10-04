@@ -1,0 +1,242 @@
+"""A Telegram cycle does not redo known posts, and reports itself (#23).
+
+04.10: a Telegram cycle took 63-84 minutes for ~67 new posts. Every message read
+from a channel had its photo downloaded and uploaded to MAX and its video
+downloaded, and only then the job dropped the posts already in the database -
+nearly all of them. Now a known post is skipped before any media work, the set
+of posts taken from a channel is the same as before, and each cycle writes one
+[TG_CYCLE] line: duration, outcome per source, known and new posts, time spent
+on photos and videos, the slowest sources.
+
+Only Telegram and MAX are faked; the parser, the job and the database are real.
+"""
+import asyncio
+import logging
+import sqlite3
+import sys
+import types
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
+
+from telethon.errors import ChannelPrivateError, FloodWaitError  # noqa: E402
+from telethon.tl.types import Channel, ChatPhotoEmpty  # noqa: E402
+
+from database import db  # noqa: E402
+from parsers import tg_parser  # noqa: E402
+
+START = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
+
+
+class Msg:
+    """A Telegram message as the parser reads it: id, date, text, maybe a
+    photo, maybe part of an album."""
+
+    def __init__(self, mid, photo=True, grouped_id=None, text=None):
+        self.id = mid
+        self.date = START + timedelta(minutes=mid)        # a higher id is newer
+        self.text = self.message = text if text is not None else f"Новость номер {mid} про город"
+        self.photo = object() if photo else None
+        self.video = self.document = self.media = None
+        self.grouped_id = grouped_id
+
+    async def download_media(self, file):
+        with open(file, "wb") as f:
+            f.write(b"jpeg")
+        return file
+
+
+class FakeTelegram:
+    def __init__(self, messages):
+        self.messages = messages
+        self.read_error = None
+
+    def iter_messages(self, entity, limit=None):
+        messages, error = sorted(self.messages, key=lambda m: m.id, reverse=True)[:limit], self.read_error
+
+        async def gen():
+            if error:
+                raise error
+            for m in messages:
+                yield m
+        return gen()
+
+    async def get_entity(self, link):
+        return Channel(id=7, title="Канал", photo=ChatPhotoEmpty(), date=None, access_hash=70, username="chan")
+
+
+class FakeMax:
+    def __init__(self):
+        self.uploads = 0
+
+    async def upload_image_file(self, path):
+        self.uploads += 1
+        return {"photos": {"x": {"token": f"tok-{self.uploads}"}}}
+
+
+def parser_with(messages):
+    max_bot = FakeMax()
+    parser = tg_parser.TelegramParser(1, "hash", "phone", bot=max_bot)
+    parser.client = FakeTelegram(messages)
+    return parser, max_bot
+
+
+def collect(parser, limit=10):
+    return asyncio.run(parser._collect_posts(object(), "Канал", "chan", limit))
+
+
+def known(*mids):
+    for mid in mids:
+        db.add_post(post_id=f"tg_chan_{mid}", source="telegram", title="t", text=f"Известная {mid}",
+                    url="u", author="a", folder_id=1)
+
+
+# --- known posts are skipped before media -------------------------------------------------
+
+def test_known_post_is_not_downloaded_or_uploaded_again():
+    known(2)
+    parser, max_bot = parser_with([Msg(1), Msg(2), Msg(3)])
+    posts = collect(parser)
+    assert [p.post_id for p in posts] == ["tg_chan_3", "tg_chan_1"]
+    assert max_bot.uploads == 2                                  # not 3
+    assert (parser.stats.messages, parser.stats.known, parser.stats.photos) == (3, 1, 2)
+
+
+def test_known_album_is_skipped_too():
+    known(10)
+    parser, max_bot = parser_with([Msg(10, grouped_id=5), Msg(11, grouped_id=5), Msg(12)])
+    posts = collect(parser)
+    assert [p.post_id for p in posts] == ["tg_chan_12"]
+    assert max_bot.uploads == 1
+
+
+def test_the_same_posts_are_taken_as_before():
+    """The newest `limit` posts of the channel, as before: a known post still
+    takes its place in the limit, an older new post beyond it is not taken."""
+    known(3)
+    parser, max_bot = parser_with([Msg(1), Msg(2), Msg(3)])
+    posts = collect(parser, limit=2)
+    assert [p.post_id for p in posts] == ["tg_chan_2"]
+    assert max_bot.uploads == 1
+
+
+def test_newest_post_first_albums_included():
+    """Albums are gathered apart from single messages; the newest post wins the
+    limit whichever kind it is."""
+    parser, _ = parser_with([Msg(1), Msg(2), Msg(5, grouped_id=9), Msg(6, grouped_id=9)])
+    posts = collect(parser, limit=1)
+    assert [p.post_id for p in posts] == ["tg_chan_5"]
+
+
+def test_ad_post_does_not_use_up_the_limit():
+    parser, _ = parser_with([Msg(1), Msg(2), Msg(3, text="Реклама. erid: 2VtzqwXyZ")])
+    posts = collect(parser, limit=2)
+    assert [p.post_id for p in posts] == ["tg_chan_2", "tg_chan_1"]
+
+
+# --- the outcome of each source -------------------------------------------------------------
+
+@pytest.fixture
+def identity(monkeypatch):
+    book = {"waiting": set(), "peers": {}}
+    ident = tg_parser.tg_identity
+    monkeypatch.setattr(ident, "is_in_flood_wait", lambda u: u in book["waiting"], raising=False)
+    monkeypatch.setattr(ident, "get_cached_peer", lambda u: book["peers"].get(u), raising=False)
+    monkeypatch.setattr(ident, "delete_cached_peer", lambda u: book["peers"].pop(u, None), raising=False)
+    monkeypatch.setattr(ident, "bump_daily_budget", lambda: None, raising=False)
+    monkeypatch.setattr(ident, "save_resolved", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(ident, "save_flood_wait", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(tg_parser, "_entity_cache", {})
+    return book
+
+
+def outcome_of(parser, channel):
+    asyncio.run(parser.get_channel_posts(channel, limit=5))
+    return parser.outcome
+
+
+def test_outcomes(identity, monkeypatch):
+    parser, _ = parser_with([Msg(1, photo=False)])
+    assert outcome_of(parser, "good_channel") == "ok"
+
+    identity["waiting"].add("paused")
+    assert outcome_of(parser, "paused") == "waiting"
+
+    async def flood(link):
+        raise FloodWaitError(request=None, capture=30)
+    monkeypatch.setattr(parser.client, "get_entity", flood)
+    assert outcome_of(parser, "flooded") == "flood"
+
+    async def private(link):
+        raise ChannelPrivateError(request=None)
+    monkeypatch.setattr(parser.client, "get_entity", private)
+    assert outcome_of(parser, "closed") == "not_member"
+
+    async def reset(link):
+        raise ConnectionError("reset")
+    monkeypatch.setattr(parser.client, "get_entity", reset)
+    assert outcome_of(parser, "offline") == "network"
+
+
+def test_invite_outcomes_are_mapped(identity):
+    parser, _ = parser_with([])
+    parser.invite_outcomes["+AAA"] = "cached"
+
+    async def invite(channel, invite_hash, limit):
+        return [], False
+    parser._invite_posts = invite
+    assert outcome_of(parser, "+AAA") == "ok"
+    parser.invite_outcomes["+AAA"] = "dead_skipped"
+    assert outcome_of(parser, "+AAA") == "dead"
+
+
+# --- the cycle line ---------------------------------------------------------------------------
+
+def test_cycle_writes_one_line(identity, monkeypatch, caplog):
+    from scheduler import jobs
+    known(2)
+    tg = FakeTelegram([Msg(1), Msg(2), Msg(3)])
+
+    async def fake_client(*args, **kwargs):
+        return tg
+
+    async def no_sleep(*_):
+        return None
+
+    identity["waiting"].add("paused_channel")
+    monkeypatch.setattr(tg_parser, "get_tg_client", fake_client)
+    monkeypatch.setattr(jobs.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(jobs, "get_bot", lambda: object())
+    monkeypatch.setattr("random.shuffle", lambda items: None)
+    for name in ("TG_API_ID", "TG_API_HASH", "TG_PHONE"):
+        monkeypatch.setenv(name, "1")
+    max_bot = FakeMax()
+    real_init = tg_parser.TelegramParser.__init__
+
+    def init_with_max(self, *args, **kwargs):
+        kwargs["bot"] = max_bot
+        real_init(self, *args, **kwargs)
+    monkeypatch.setattr(tg_parser.TelegramParser, "__init__", init_with_max)
+    conn = sqlite3.connect(db.db_path)
+    conn.executemany("INSERT INTO sources (id, folder_id, type, value, name) VALUES (?, 1, 'telegram', ?, ?)",
+                     [(41, "https://t.me/chan", "a"), (42, "https://t.me/paused_channel", "b")])
+    conn.commit()
+    conn.close()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(jobs.parse_telegram_and_save())
+
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[TG_CYCLE]")]
+    assert "sources=2 ok=1 waiting=1 flood=0" in line
+    assert "messages=3 known=1 new=2 photo=2/" in line
+    assert "slowest=" in line and ("41:" in line and "42:" in line)
+    assert max_bot.uploads == 2
+    assert db.post_exists("tg_chan_1") and db.post_exists("tg_chan_3")
+
+
+def test_duration_format():
+    from scheduler import jobs
+    assert jobs._duration(41.2) == "41s"
+    assert jobs._duration(558) == "9.3m"

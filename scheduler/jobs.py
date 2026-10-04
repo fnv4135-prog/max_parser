@@ -90,6 +90,30 @@ def _vk_quota_resume_at(now: _dt | None = None) -> _dt:
     return clock.msk_to_utc(target)
 
 
+TG_OUTCOMES = ("ok", "waiting", "flood", "dead", "not_member", "network", "other")
+
+
+def _duration(seconds: float) -> str:
+    return f"{seconds:.0f}s" if seconds < 60 else f"{seconds / 60:.1f}m"
+
+
+def _tg_cycle_line(seconds: float, outcomes: Counter, stats, new_posts: int, source_seconds: dict) -> str:
+    """Итог цикла Telegram одной строкой (#23):
+    [TG_CYCLE] 9.3m sources=165 ok=150 waiting=0 flood=0 dead=10 not_member=0 network=1 other=0
+               messages=2400 known=2310 new=67 photo=80/1.6m video=12/3.1m slowest=312:41s,77:30s,140:25s
+    known - посты, уже лежавшие в базе (их медиа не обрабатывалось), new - новые
+    посты до фильтров (стоп-слова, дубли), photo/video - сколько и за какое время."""
+    parts = [f"[TG_CYCLE] {_duration(seconds)} sources={sum(outcomes.values())}"]
+    parts += [f"{name}={outcomes[name]}" for name in TG_OUTCOMES]
+    parts += [f"messages={stats.messages}", f"known={stats.known}", f"new={new_posts}",
+              f"photo={stats.photos}/{_duration(stats.photo_seconds)}",
+              f"video={stats.videos}/{_duration(stats.video_seconds)}"]
+    slowest = sorted(source_seconds.items(), key=lambda item: item[1], reverse=True)[:3]
+    if slowest:
+        parts.append("slowest=" + ",".join(f"{sid}:{_duration(sec)}" for sid, sec in slowest))
+    return " ".join(parts)
+
+
 INVITE_OUTCOMES = ("cached", "resolved", "dead", "dead_skipped", "flood", "waiting", "network")
 
 
@@ -265,12 +289,23 @@ async def parse_telegram_and_save():
         stop_hits = Counter()
         flood_streak = 0
         source_ids = {}
+        cycle_started = time.monotonic()
+        outcomes = Counter()
+        source_seconds = {}
+        new_posts = 0
         for src in tg_sources:
             try:
                 await asyncio.sleep(2.0)
                 tg_value = _normalize_source_value(src['value'], 'telegram')
                 source_ids[tg_value] = src['id']
-                posts, flood_occurred = await parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE)
+                parser.outcome = None
+                read_started = time.monotonic()
+                try:
+                    posts, flood_occurred = await parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE)
+                finally:
+                    source_seconds[src['id']] = time.monotonic() - read_started
+                    outcomes[parser.outcome or "other"] += 1
+                new_posts += len(posts)
                 if flood_occurred:
                     flood_streak += 1
                     log.warning(f"TG FloodWait: {src['value']} (подряд разных каналов: {flood_streak})")
@@ -323,6 +358,8 @@ async def parse_telegram_and_save():
                 log.error(f"TG парсинг источника {src['value']}: {e}")
 
     log.info(f"Telegram готово. Добавлено: {new_count}, пропущено: {skipped}")
+    log.info(_tg_cycle_line(time.monotonic() - cycle_started, outcomes, parser.stats, new_posts,
+                            source_seconds))
     if parser.invite_outcomes:
         log.info(_invite_line(parser.invite_outcomes, source_ids))
     if stop_hits:
