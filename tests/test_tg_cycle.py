@@ -240,3 +240,82 @@ def test_duration_format():
     from scheduler import jobs
     assert jobs._duration(41.2) == "41s"
     assert jobs._duration(558) == "9.3m"
+
+
+# --- the circuit breaker counts only answers from Telegram (#11) -----------------------------
+
+@pytest.mark.parametrize("outcomes,successes", [
+    (["ok", "network", "ok"], 2),
+    (["network", "network"], 0),           # a network failure is not a success
+    (["waiting", "dead"], 0),              # no request to Telegram, nothing learned
+    (["not_member", "other"], 2),          # Telegram answered: the API works
+])
+def test_breaker_success_only_when_telegram_answered(monkeypatch, outcomes, successes):
+    from scheduler import jobs
+    calls = {"success": 0, "error": 0}
+    monkeypatch.setattr(jobs.cb_tg, "record_success", lambda st: calls.__setitem__("success", calls["success"] + 1))
+    monkeypatch.setattr(jobs.cb_tg, "record_error", lambda st, code=None: calls.__setitem__("error", calls["error"] + 1))
+    monkeypatch.setattr(jobs.cb_tg, "is_open", lambda st: False)
+    sequence = iter(outcomes)
+
+    async def fake_posts(self, channel, limit=10):
+        self.outcome = next(sequence)
+        return [], False
+
+    async def fake_client(*args, **kwargs):
+        return FakeTelegram([])
+
+    async def no_sleep(*_):
+        return None
+
+    monkeypatch.setattr(tg_parser.TelegramParser, "get_channel_posts", fake_posts)
+    monkeypatch.setattr(tg_parser, "get_tg_client", fake_client)
+    monkeypatch.setattr(jobs.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(jobs, "get_bot", lambda: object())
+    monkeypatch.setattr("random.shuffle", lambda items: None)
+    for name in ("TG_API_ID", "TG_API_HASH", "TG_PHONE"):
+        monkeypatch.setenv(name, "1")
+    conn = sqlite3.connect(db.db_path)
+    conn.executemany("INSERT INTO sources (id, folder_id, type, value, name) VALUES (?, 1, 'telegram', ?, ?)",
+                     [(50 + i, f"https://t.me/chan{i}", "a") for i in range(len(outcomes))])
+    conn.commit()
+    conn.close()
+    asyncio.run(jobs.parse_telegram_and_save())
+    assert calls == {"success": successes, "error": 0}
+
+
+def test_flood_streak_is_not_reset_by_a_network_failure(monkeypatch):
+    """flood, network, flood, flood: three FloodWaits on different channels in a
+    row (the network failure between them says nothing) - the breaker gets one
+    error."""
+    from scheduler import jobs
+    errors = []
+    monkeypatch.setattr(jobs.cb_tg, "record_success", lambda st: None)
+    monkeypatch.setattr(jobs.cb_tg, "record_error", lambda st, code=None: errors.append(st) or False)
+    monkeypatch.setattr(jobs.cb_tg, "is_open", lambda st: False)
+    sequence = iter([("flood", True), ("network", False), ("flood", True), ("flood", True)])
+
+    async def fake_posts(self, channel, limit=10):
+        self.outcome, flood = next(sequence)
+        return [], flood
+
+    async def fake_client(*args, **kwargs):
+        return FakeTelegram([])
+
+    async def no_sleep(*_):
+        return None
+
+    monkeypatch.setattr(tg_parser.TelegramParser, "get_channel_posts", fake_posts)
+    monkeypatch.setattr(tg_parser, "get_tg_client", fake_client)
+    monkeypatch.setattr(jobs.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(jobs, "get_bot", lambda: object())
+    monkeypatch.setattr("random.shuffle", lambda items: None)
+    for name in ("TG_API_ID", "TG_API_HASH", "TG_PHONE"):
+        monkeypatch.setenv(name, "1")
+    conn = sqlite3.connect(db.db_path)
+    conn.executemany("INSERT INTO sources (id, folder_id, type, value, name) VALUES (?, 1, 'telegram', ?, ?)",
+                     [(60 + i, f"https://t.me/fl{i}", "a") for i in range(4)])
+    conn.commit()
+    conn.close()
+    asyncio.run(jobs.parse_telegram_and_save())
+    assert errors == ["tg"]
