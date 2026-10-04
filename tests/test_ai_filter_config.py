@@ -43,3 +43,35 @@ def test_tyumen_72_finds_its_region(text, stem):
 
 def test_tyumen_72_does_not_take_other_regions():
     assert af.find_region_marker("В Воронеже открыли парк", 25) is None
+
+
+# --- Ярославль (folder 26, 05.10) ------------------------------------------------------
+
+@pytest.mark.parametrize("text,stem", [
+    ("В Ярославле открыли новую школу", "ярославл"),
+    ("Ярославский областной суд вынес решение", "ярославск"),
+    ("Ярославцы вышли на субботник", "ярославц"),
+    ("В Рыбинске отремонтировали мост", "рыбинск"),
+    ("Переславль-Залесский принял туристов", "переславл"),
+    ("Фестиваль в Угличе собрал тысячи гостей", "углич"),
+    ("Тутаевский район получил новые автобусы", "тутаев"),
+    ("ДТП в Гаврилов-Яме", "гаврилов-ям"),
+    ("Жители Пошехонья ждут новый мост", "пошехонь"),
+])
+def test_yaroslavl_finds_its_region(text, stem):
+    assert af.find_region_marker(text, 26) == stem
+
+
+@pytest.mark.parametrize("text", [
+    "Ярослав Петров стал чемпионом мира",          # a name, not the city
+    "В Ростове-на-Дону открыли парк",              # Rostov-on-Don is folder 6
+    "Борисоглебск получил новый мост",             # a Voronezh region town too
+    "Любимый парк горожан закрыли на ремонт",
+])
+def test_yaroslavl_does_not_take_names_and_other_regions(text):
+    assert af.find_region_marker(text, 26) is None
+
+
+def test_yaroslavl_prompt_names_the_city_and_region():
+    prompt = af.city_prompt("Пост", 26)
+    assert "Ярославль" in prompt and "Ярославская область" in prompt
