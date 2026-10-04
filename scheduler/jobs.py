@@ -22,7 +22,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from bot_instance import get_bot
 from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
 from database import db
-from scheduler.autopilot_jobs import run_autopilot_planner, replenish_ai_pool
+from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
@@ -67,6 +67,7 @@ def _normalize_source_value(value: str, src_type: str) -> str:
 # Пояс задан явно: по умолчанию APScheduler берёт пояс сервера, и cron с часом
 # (vacuum в 04:00) сдвинулся бы при его смене (docs/time.md).
 scheduler = AsyncIOScheduler(timezone=UTC)
+_ai_pool_task = None
 
 
 # ---------------------------------------------------------------------------
@@ -860,7 +861,7 @@ def setup_scheduler() -> None:
     # scheduler.add_job(parse_rss_and_save,      'interval', seconds=PARSE_INTERVAL, id='parse_rss', max_instances=1, misfire_grace_time=300, start_date=_start)
     scheduler.add_job(check_scheduled_posts,   'interval', seconds=60,             id='check_sched')
     scheduler.add_job(run_autopilot_planner,   'interval', seconds=60,             id='autopilot_planner', max_instances=1, misfire_grace_time=300)
-    scheduler.add_job(replenish_ai_pool,       'interval', seconds=10,            id='ai_pool_replenish', max_instances=1, misfire_grace_time=300)
+    scheduler.add_job(log_ai_pool,             'interval', hours=1,                id='ai_pool_log')
     scheduler.add_job(cleanup_old_posts,       'interval', hours=1,                id='cleanup')
     scheduler.add_job(cleanup_channel_messages, 'interval', hours=24, id='cleanup_channel_messages', max_instances=1, misfire_grace_time=3600)
     scheduler.add_job(vacuum_database,         'cron',     day_of_week='sun',
@@ -869,4 +870,9 @@ def setup_scheduler() -> None:
     scheduler.add_job(preload_media, 'interval', seconds=media_preload.PASS_SECONDS, id='media_preload',
                       max_instances=1, misfire_grace_time=300)
     scheduler.start()
+    # Доливка пула ИИ - постоянная задача-очередь, а не задача по расписанию
+    # (#23): круги идут подряд, пока есть работа. Ссылка держится в модуле,
+    # иначе задачу может собрать сборщик мусора.
+    global _ai_pool_task
+    _ai_pool_task = asyncio.get_running_loop().create_task(ai_pool_worker())
     log.info("Планировщик запущен")

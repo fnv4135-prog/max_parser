@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, date
@@ -24,26 +25,28 @@ def _normalize_title(text: str) -> str:
 async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name: str,
                        posts_per_day: int = None, date_str: str = None) -> List[Dict]:
     """
-    14.08: резерв доклассифицируется целиком, не только до набора needed - иначе
-    часть кандидатов остаётся непроверенной, и "Заменить" вынужден классифицировать
-    их вживую после нажатия кнопки. Уже проверенные ранее (post['ai_model'] заполнен)
-    повторно не классифицируются - раз они в выборке, значит уже прошли (см.
-    get_posts_for_autopilot, она отсеивает отклонённые по ai_reject_reason).
+    Посты для пустых слотов плана: самые свежие кандидаты, которые прошли
+    ИИ-фильтр (проверенные раньше берутся без модели).
 
-    Приоритет в общей очереди к ollama: пока в плане реально остаются пустые
-    слоты - высокий приоритет (наравне с "заполняет слот"). Как только слоты
-    заполнены и цикл просто доливает резерв про запас - приоритет ниже, могут
-    подождать позади срочных (см. ai_filter._priority_for). "Есть ли ещё пустые
-    слоты" проверяется живым запросом к БД на каждой итерации, а не по счётчику
-    needed, посчитанному один раз в начале - если posts_per_day/date_str не
-    переданы (папка не в ENABLED_FOLDER_IDS), проверка не нужна, background
-    всегда False.
+    05.10 (#23, справедливая очередь): проверка идёт только до заполнения
+    слотов. Раньше (с 14.08) после этого проверялся ещё весь резерв города
+    "для Заменить": планы строятся по городам по очереди, и план второго города
+    ждал резерв первого. Резерв теперь целиком у фоновой доливки
+    (ai_pool_worker), которая работает весь день и наполняет пулы всех городов
+    поровну.
+
+    Приоритет в очереди к модели: пока в плане реально есть пустые слоты -
+    "слот"; если параллельно (ручное переформирование того же города) слоты уже
+    заполнены - фон. Пустые слоты проверяются живым запросом к БД на каждой
+    итерации, а не по счётчику needed, посчитанному один раз в начале.
     """
     reserve_multiplier = 3 if folder_id in ENABLED_FOLDER_IDS else 5
     candidates = db.get_posts_for_autopilot(folder_id, limit=needed * reserve_multiplier)
     seen = set()
     selected = []
     for post in candidates:
+        if len(selected) >= needed:
+            break
         norm = _normalize_title(post.get('text') or post.get('title') or '')
         if norm and norm in seen:
             continue
@@ -65,10 +68,8 @@ async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name
                 if not passed:
                     db.set_ai_reject_reason(post['id'], result['reason'])
 
-        if passed and len(selected) < needed:
+        if passed:
             selected.append(post)
-        # цикл НЕ прерываем на needed - доклассифицируем весь резерв, чтобы прошедшие
-        # проверку посты уже лежали готовыми (ai_model заполнен) для "Заменить"
     return selected
 
 
@@ -291,60 +292,114 @@ async def run_autopilot_planner():
             log.error(f"Ошибка планировщика для папки {folder_id}: {e}")
 
 
-async def replenish_ai_pool():
-    """
-    14.08: отдельная периодическая доливка пула уже проверенных ИИ-фильтром
-    постов - не привязана к plan_time, в отличие от run_autopilot_planner.
-    Цель на город - posts_per_day * 3 (тот же множитель резерва, что и в
-    _build_plan). Классифицирует новых кандидатов с background=True - самый
-    низкий приоритет в очереди к ollama (см. ai_filter._priority_for), не
-    мешает ни срочным, ни активной постройке плана. Останавливается, как
-    только цель достигнута для города - не тратит вызовы ollama сверх нужного.
-    """
-    from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
+# --- Фоновая доливка пула проверенных постов (#23, 05.10) ---------------------
+#
+# Пул города - посты, уже проверенные ИИ и одобренные: из них "Заменить" берёт
+# пост мгновенно. Цель - posts_per_day * POOL_TARGET_DAYS. Доливка работает
+# весь день справедливой очередью: за один круг каждый город с неполным пулом
+# получает не больше POOL_BATCH проверок, следующий круг начинается с города
+# после последнего обслуженного. Раньше города обходились по порядку и каждому
+# сразу давалось до "нехватка x 3" проверок: город, где почти всё отклоняется
+# (Казань 04.10: 81% отказов, пул 0 из 30), занимал модель часами, и города в
+# конце списка (Ярославль) не получали ни одной проверки.
+# Приоритет в очереди к модели - фон (3): "Заменить", слоты плана и "Срочные"
+# идут впереди. Доливка кладёт в очередь по одному посту и ждёт ответа, так что
+# перед "Заменить" никогда не стоит пачка фоновых проверок.
 
-    all_settings = db.get_all_autopilot_settings()
-    for settings in all_settings:
+POOL_TARGET_DAYS = 3        # пул = posts_per_day * 3
+POOL_BATCH = 3              # проверок на город за круг
+POOL_IDLE_SECONDS = 10      # пауза, когда за круг не было ни одной проверки
+
+_pool_cursor: int | None = None          # папка, обслуженная последней
+_pool_hour: dict = {}                    # папка -> {"checked": n, "rejected": n} с прошлой [AI_POOL]
+
+
+def _pool_folders() -> list:
+    """Города с автопилотом и ИИ-фильтром, по номеру папки, начиная со
+    следующего после последнего обслуженного."""
+    folders = sorted((s for s in db.get_all_autopilot_settings() if s['folder_id'] in ENABLED_FOLDER_IDS),
+                     key=lambda s: s['folder_id'])
+    if _pool_cursor is None:
+        return folders
+    after = [s for s in folders if s['folder_id'] > _pool_cursor]
+    return after + [s for s in folders if s['folder_id'] <= _pool_cursor]
+
+
+async def refill_round() -> int:
+    """Один круг доливки. Возвращает число вынесенных вердиктов (0 - работы не
+    было или модель недоступна)."""
+    global _pool_cursor
+    verdicts = 0
+    for settings in _pool_folders():
         folder_id = settings['folder_id']
-        if folder_id not in ENABLED_FOLDER_IDS:
-            continue  # без ИИ-фильтра пополнять нечего - обычные посты и так все "готовы"
-
-        posts_per_day = settings['posts_per_day']
-        target = posts_per_day * 3
-        current = db.get_ai_pool_count(folder_id)
-        if current >= target:
+        missing = settings['posts_per_day'] * POOL_TARGET_DAYS - db.get_ai_pool_count(folder_id)
+        if missing <= 0:
             continue
-
-        needed_more = target - current
+        candidates = db.get_unclassified_posts_for_autopilot(folder_id, limit=min(POOL_BATCH, missing))
+        if not candidates:
+            continue
         folder = db.get_folder_by_id(folder_id)
         folder_name = folder['name'] if folder else f"Город #{folder_id}"
-
-        # запас x3 на случай, если часть кандидатов отклонится как реклама/чужой регион
-        candidates = db.get_unclassified_posts_for_autopilot(folder_id, limit=needed_more * 3)
-        added = 0
+        stats = _pool_hour.setdefault(folder_id, {"checked": 0, "rejected": 0})
         for post in candidates:
-            if added >= needed_more:
-                break
             try:
-                result = await classify_post(
-                    post.get('text') or '', folder_id=folder_id, city=folder_name,
-                    source="автопилот", post_id=post['id'], background=True,
-                )
+                result = await classify_post(post.get('text') or '', folder_id=folder_id, city=folder_name,
+                                             source="автопилот", post_id=post['id'], background=True)
             except Exception as e:
                 log.error(f"Пул ИИ-фильтра [{folder_name}]: ошибка классификации поста {post['id']}: {e}")
                 continue
             if not result.get('model'):
-                # Модель не отработала: пустой текст (ранний выход из classify_post)
-                # или fail open при недоступности ollama. Вердикта нет - сохранять
-                # нечего. Раньше added всё равно рос, в лог шло "пополнено +N", а
-                # ai_model оставался NULL: на следующем тике тот же пост снова
-                # первый в выборке, и так каждые 10 секунд без конца.
+                # Вердикта нет (модель недоступна, fail open) - сохранять нечего;
+                # пост останется непроверенным и придёт в следующий круг.
                 continue
             db.set_ai_model(post['id'], result['model'])
-            if result['passed']:
-                added += 1
-            else:
+            stats["checked"] += 1
+            verdicts += 1
+            if not result['passed']:
+                stats["rejected"] += 1
                 db.set_ai_reject_reason(post['id'], result['reason'])
+        _pool_cursor = folder_id
+    return verdicts
 
-        if added:
-            log.info(f"Пул ИИ-фильтра [{folder_name}]: пополнено +{added} (было {current}, цель {target})")
+
+async def ai_pool_worker():
+    """Работает всё время жизни бота: круг за кругом, пауза, если работы нет.
+    Ошибка круга не останавливает доливку."""
+    while True:
+        try:
+            verdicts = await refill_round()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.exception(f"Пул ИИ-фильтра: круг упал: {e}")
+            verdicts = 0
+        if not verdicts:
+            await asyncio.sleep(POOL_IDLE_SECONDS)
+
+
+def ai_pool_line() -> str:
+    """Состояние пулов одной строкой (#23), раз в час:
+    [AI_POOL] 26 Ярославль 12/30 +15 rej=3 wait=303; 8 Казань 4/30 +9 rej=7 wait=236; avg=24s/41
+    готово/цель, проверено и отклонено доливкой за час, сколько ждёт проверки;
+    avg - среднее время проверки моделью (с ожиданием в очереди) и их число за
+    час по всем источникам. Обнуляет счётчики часа."""
+    from utils.ai_filter import FOLDER_CITIES, take_latency
+    parts = []
+    for settings in sorted(db.get_all_autopilot_settings(), key=lambda s: s['folder_id']):
+        folder_id = settings['folder_id']
+        if folder_id not in ENABLED_FOLDER_IDS:
+            continue
+        folder = db.get_folder_by_id(folder_id)
+        name = FOLDER_CITIES.get(folder_id) or (folder['name'] if folder else f"#{folder_id}")
+        stats = _pool_hour.get(folder_id, {"checked": 0, "rejected": 0})
+        parts.append(f"{folder_id} {name} {db.get_ai_pool_count(folder_id)}/"
+                     f"{settings['posts_per_day'] * POOL_TARGET_DAYS} +{stats['checked']} "
+                     f"rej={stats['rejected']} wait={db.count_unclassified_posts_for_autopilot(folder_id)}")
+    _pool_hour.clear()
+    count, seconds = take_latency()
+    avg = f"{seconds / count:.0f}s/{count}" if count else "-/0"
+    return "[AI_POOL] " + "; ".join(parts) + f"; avg={avg}"
+
+
+def log_ai_pool() -> None:
+    log.info(ai_pool_line())

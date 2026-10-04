@@ -346,6 +346,18 @@ _SOURCE_PRIORITY = {
 _PRIORITY_AUTOPILOT_BACKGROUND = 3
 _DEFAULT_PRIORITY = 1
 
+# Сколько проверок модель сделала и сколько секунд они заняли вместе с ожиданием
+# в очереди - для строки [AI_POOL] (среднее время проверки). take_latency()
+# отдаёт накопленное и обнуляет.
+_latency = {"count": 0, "seconds": 0.0}
+
+
+def take_latency() -> tuple:
+    count, seconds = _latency["count"], _latency["seconds"]
+    _latency["count"], _latency["seconds"] = 0, 0.0
+    return count, seconds
+
+
 _QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue()
 _counter = itertools.count()  # разбивает равенство приоритетов, не даёт PriorityQueue
                                # пытаться сравнивать между собой сами Future/прочие объекты
@@ -460,6 +472,8 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
             reason = "; ".join(parts) or "ок"
 
         elapsed = time.monotonic() - t0
+        _latency["count"] += 1
+        _latency["seconds"] += elapsed
         reason = f"{tag}{reason}"
         verdict = "OK" if passed else "REJECT"
         log.info(f"[AI-фильтр] {pid}{label}: {verdict} ({elapsed:.1f}s) - {reason}")
