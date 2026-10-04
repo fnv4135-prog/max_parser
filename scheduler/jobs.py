@@ -92,6 +92,7 @@ def _vk_quota_resume_at(now: _dt | None = None) -> _dt:
 
 
 TG_OUTCOMES = ("ok", "waiting", "flood", "dead", "not_member", "network", "other")
+TG_ANSWERED = ("ok", "not_member", "other")     # исходы, на которых Telegram ответил
 
 
 def _duration(seconds: float) -> str:
@@ -315,9 +316,14 @@ async def parse_telegram_and_save():
                         if tripped:
                             log.critical("TG FloodWait — circuit breaker сработал, парсинг остановлен")
                             break
-                else:
-                    if flood_streak > 0:
-                        flood_streak = 0
+                elif parser.outcome in TG_ANSWERED:
+                    # Telegram ответил - API доступен (#11). Сетевой сбой и
+                    # пропуск без запроса (пауза, мёртвое приглашение) ничего не
+                    # говорят о доступности: не сбрасывают ни счёт FloodWait
+                    # подряд, ни ошибки предохранителя. Ошибкой сетевой сбой не
+                    # считается: порог Telegram - 3 подряд и пауза 6 ч, разовый
+                    # сбой сети сервера остановил бы Telegram на полдня.
+                    flood_streak = 0
                     cb_tg.record_success("tg")
                 loop = asyncio.get_running_loop()
                 for post in posts:
