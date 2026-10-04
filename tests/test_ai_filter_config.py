@@ -75,3 +75,26 @@ def test_yaroslavl_does_not_take_names_and_other_regions(text):
 def test_yaroslavl_prompt_names_the_city_and_region():
     prompt = af.city_prompt("Пост", 26)
     assert "Ярославль" in prompt and "Ярославская область" in prompt
+
+
+# --- Москва 77 (folder 27, 05.10) -----------------------------------------------------
+
+def test_both_moscow_folders_share_one_list():
+    assert af.REGION_MARKERS[27] is af.REGION_MARKERS[22]
+    assert af.FOLDER_REGIONS[27] == af.FOLDER_REGIONS[22]
+    assert af.FOLDER_CITIES[27] == af.FOLDER_CITIES[22]
+
+
+@pytest.mark.parametrize("text,stem", [
+    ("В Москве открыли новую станцию метро", "москв"),
+    ("Подмосковье накрыл снегопад", "подмосковь"),
+    ("Жители Подмосковья получили выплаты", "подмосковь"),
+    ("Подмосковная электричка задержалась", "подмосковн"),
+    ("В Химках отремонтировали дорогу", "химк"),
+])
+def test_moscow_77_finds_its_region(text, stem):
+    assert af.find_region_marker(text, 27) == stem
+
+
+def test_moscow_77_does_not_take_other_regions():
+    assert af.find_region_marker("В Ярославле открыли новую школу", 27) is None
