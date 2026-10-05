@@ -214,6 +214,7 @@ class Database:
             self._migrate_channel_cleanup(cursor)
             self._migrate_circuit_breaker(cursor)
             self._migrate_tg_invite_peers(cursor)
+            self._migrate_urgent_city_rounds(cursor)
 
             # Индекс на posts.folder_id после миграции
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_folder ON posts(folder_id)')
@@ -1106,8 +1107,9 @@ class Database:
 
     # --- очередь проверки "Срочных" (#23) ------------------------------------
     # Цикл парсинга не ждёт модель: пост со срочным словом получает
-    # urgent_status='pending' и идёт в очередь, urgent_worker проверяет его
-    # и только тогда делает срочным ('new') или отклоняет ('rejected').
+    # urgent_status='pending' и идёт в очередь. urgent_worker обходит города
+    # не чаще раза в час на город (urgent_city_rounds) и делает пост срочным
+    # ('new'), отклоняет ('rejected') или снимает лимитом ('limited').
     # Очередь в базе, а не в памяти: перезапуск бота её не теряет.
 
     def queue_urgent_check(self, post_id: int, urgent_word: str) -> None:
@@ -1128,14 +1130,63 @@ class Database:
             conn.commit()
             return cursor.rowcount
 
-    def next_urgent_check(self) -> Optional[Dict]:
-        """Самый свежий пост в очереди. Опубликованный, пока ждал, не берётся."""
+    # Кандидаты захода - посты города, всё ещё ждущие в очереди. Это и есть
+    # "новые после прошлого захода": заход снимает лимитом все свои
+    # непроверенные посты. Сравнивать parsed_at со временем захода нельзя:
+    # пост, сохранённый в ту же секунду, потерялся бы навсегда.
+    _URGENT_NEW_SINCE_ROUND = "p.urgent_status='pending' AND p.is_posted=0"
+
+    def urgent_due_folders(self, due_before: str) -> List[int]:
+        """Города, в которые пора зайти: есть новые срочные посты и прошлый
+        заход был не позже due_before (или его не было). Первым - кто дольше
+        всех не проверялся, никогда не проверявшийся - раньше всех."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT p.folder_id FROM posts p "
+                "LEFT JOIN urgent_city_rounds r ON r.folder_id = p.folder_id "
+                "WHERE " + self._URGENT_NEW_SINCE_ROUND + " "
+                "AND (r.last_round_at IS NULL OR r.last_round_at <= ?) "
+                "GROUP BY p.folder_id "
+                "ORDER BY MAX(r.last_round_at IS NOT NULL), MAX(r.last_round_at), p.folder_id",
+                (due_before,)).fetchall()
+        return [row[0] for row in rows]
+
+    def urgent_waiting_folders(self, due_before: str) -> int:
+        """Сколько городов с новыми срочными постами ещё ждут своего часа."""
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT COUNT(DISTINCT p.folder_id) FROM posts p "
+                "JOIN urgent_city_rounds r ON r.folder_id = p.folder_id "
+                "WHERE " + self._URGENT_NEW_SINCE_ROUND + " AND r.last_round_at > ?",
+                (due_before,)).fetchone()[0]
+
+    def urgent_candidates(self, folder_id: int) -> List[Dict]:
+        """Новые срочные посты города, самые свежие первыми."""
         with self.connect() as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT * FROM posts WHERE urgent_status='pending' AND is_posted=0 "
-                "ORDER BY parsed_at DESC, id DESC LIMIT 1").fetchone()
-        return dict(row) if row else None
+            rows = conn.execute(
+                "SELECT p.* FROM posts p "
+                "WHERE p.folder_id = ? AND " + self._URGENT_NEW_SINCE_ROUND + " "
+                "ORDER BY p.parsed_at DESC, p.id DESC", (folder_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def limit_urgent(self, post_ids: List[int]) -> None:
+        """Срочные посты, не попавшие в заход города, снимаются лимитом."""
+        if not post_ids:
+            return
+        with self.connect() as conn:
+            conn.executemany("UPDATE posts SET urgent_status='limited' WHERE id=? AND urgent_status='pending'",
+                             [(pid,) for pid in post_ids])
+            conn.commit()
+
+    def save_urgent_round(self, folder_id: int, at: str, outcome: str, attempts: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO urgent_city_rounds (folder_id, last_round_at, outcome, attempts) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(folder_id) DO UPDATE SET "
+                "last_round_at=excluded.last_round_at, outcome=excluded.outcome, attempts=excluded.attempts",
+                (folder_id, at, outcome, attempts))
+            conn.commit()
 
     def count_urgent_checks(self) -> int:
         with self.connect() as conn:
@@ -2079,6 +2130,21 @@ class Database:
         return row[0] if row else None
 
     # --- Каналы Telegram по ссылкам-приглашениям (#38) -----------------------
+
+    def _migrate_urgent_city_rounds(self, cursor):
+        """Последний заход очереди "Срочных" в каждый город (#23, 06.10):
+        когда, чем закончился (found - нашли срочный, exhausted - кончились
+        попытки модели, empty - кончились кандидаты), сколько проверок
+        моделью. Город проверяется не чаще раза в час; в базе, а не в памяти,
+        чтобы перезапуск бота не открывал все города разом."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS urgent_city_rounds (
+                folder_id INTEGER PRIMARY KEY,
+                last_round_at TIMESTAMP NOT NULL,
+                outcome TEXT NOT NULL,
+                attempts INTEGER NOT NULL
+            )
+        """)
 
     def _migrate_tg_invite_peers(self, cursor):
         """Канал по приглашению, однажды найденный, читается напрямую, без

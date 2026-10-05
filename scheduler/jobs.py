@@ -795,69 +795,115 @@ async def _send_or_edit_urgent_notice(admin_id: int, text: str, bot) -> None:
 
 
 # ---------------------------------------------------------------------------
-# "Срочные" (#23, 05.10). Раньше цикл парсинга проверял каждый срочный пост
-# моделью сам и ждал ответа: утром 05.10 94 проверки ждали модель 62 минуты, и
-# цикл Telegram шёл 60 минут вместо 20. Теперь цикл только ставит пост в
-# очередь в базе (queue_urgent), а постоянная задача urgent_worker проверяет
-# по одному, свежие первыми, и шлёт уведомление админу.
+# "Срочные" (#23). 05.10: цикл парсинга проверял каждый срочный пост моделью
+# сам и ждал ответа - 94 проверки ждали модель 62 минуты, цикл Telegram шёл 60
+# минут вместо 20. Теперь цикл только ставит пост в очередь (queue_urgent).
+# 06.10: после этого модель проверяла ~60 срочных в час, почти половину своего
+# времени, а пользуются срочными пока мало. Теперь urgent_worker обходит
+# города, а не посты:
+#   - в город заходим не чаще раза в час, и только если после прошлого захода
+#     пришли новые срочные посты; первым - город, который дольше всех ждёт;
+#   - в заходе: самый свежий пост; отказ модели - следующий; не больше
+#     URGENT_ATTEMPTS проверок моделью; нашли срочный - город готов;
+#   - остальные новые посты города снимаются лимитом ('limited');
+#   - модель не ответила - решения нет: пост остаётся в очереди, заход не
+#     засчитан (город и в следующий раз первый), обход прерывается.
+# Заходы хранятся в базе (urgent_city_rounds): перезапуск их не сбрасывает.
+# Только города с ИИ-фильтром.
 # ---------------------------------------------------------------------------
 
-URGENT_IDLE_SECONDS = 10      # пауза, когда очередь пуста
-URGENT_MAX_AGE_HOURS = 3      # старше - уже не срочная новость, не проверяем
+URGENT_IDLE_SECONDS = 10      # пауза между обходами городов
+URGENT_ROUND_HOURS = 1        # заход в один город - не чаще
+URGENT_ATTEMPTS = 2           # проверок моделью за заход
+URGENT_MAX_AGE_HOURS = 3      # страховка: старше - уже не срочная новость
 
 _urgent_hour: dict = {}
 
 
+def _count(key: str, n: int = 1) -> None:
+    _urgent_hour[key] = _urgent_hour.get(key, 0) + n
+
+
 def queue_urgent(source_post_id: str, text: str) -> None:
-    """Новый пост со срочным словом - в очередь проверки. Модель не ждём."""
+    """Новый пост со срочным словом из города с ИИ-фильтром - в очередь.
+    Модель не ждём."""
+    from utils.ai_filter import ENABLED_FOLDER_IDS
     urgent_word = db.post_has_urgent_words(text)
     if not urgent_word:
         return
     post = db.get_post_by_source_id(source_post_id)
-    if post:
+    if post and post.get('folder_id') in ENABLED_FOLDER_IDS:
         db.queue_urgent_check(post['id'], urgent_word)
 
 
-async def _urgent_reject_reason(post: dict) -> str | None:
-    """Причина отказа ИИ-фильтра или None (пост срочный). Модель недоступна -
-    пост срочный, как и раньше (fail open)."""
-    from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
-    if post.get('folder_id') not in ENABLED_FOLDER_IDS:
-        return None
-    if post.get('ai_model'):                       # доливка пула уже проверила
-        return post.get('ai_reject_reason') or None
+async def _urgent_verdict(post: dict) -> tuple[bool | None, bool]:
+    """(прошёл ли пост, звали ли модель). None - модель не ответила, решения
+    нет. Пост, который доливка пула уже проверила, модель второй раз не видит,
+    и такая проверка не тратит попытку."""
+    from utils.ai_filter import classify_post
+    if post.get('ai_model'):
+        return not post.get('ai_reject_reason'), False
     folder = db.get_folder_by_id(post['folder_id'])
     result = await classify_post(post.get('text') or '', folder_id=post['folder_id'],
                                  city=folder['name'] if folder else '', source="срочные",
                                  post_id=post['id'])
-    if result.get('model'):
-        # Вердикт годится и пулу замен: второй раз этот пост модель не увидит.
-        db.set_ai_model(post['id'], result['model'])
-        _urgent_hour["model"] = _urgent_hour.get("model", 0) + 1
+    if not result.get('model'):
+        return None, True
+    _count("model")
+    db.set_ai_model(post['id'], result['model'])       # вердикт годится и пулу замен
     if not result['passed']:
         db.set_ai_reject_reason(post['id'], result['reason'])
-        return result['reason']
-    return None
+        return False, True
+    return True, True
 
 
-async def check_next_urgent() -> bool:
-    """Проверяет один пост из очереди. False - очередь пуста."""
-    expired = db.expire_urgent_checks(clock.to_db(clock.utc_now() - _td(hours=URGENT_MAX_AGE_HOURS)))
-    if expired:
-        _urgent_hour["expired"] = _urgent_hour.get("expired", 0) + expired
-    post = db.next_urgent_check()
-    if not post:
-        return False
-    if await _urgent_reject_reason(post):
+async def urgent_round(folder_id: int) -> str:
+    """Заход в город. Возвращает found / exhausted / empty, или no_verdict -
+    модель не ответила, заход не засчитан."""
+    candidates = db.urgent_candidates(folder_id)
+    attempts, outcome, checked = 0, "empty", set()
+    for post in candidates:
+        passed, used_model = await _urgent_verdict(post)
+        if passed is None:
+            _count("noverdict")
+            return "no_verdict"
+        checked.add(post['id'])
+        attempts += used_model
+        if passed:
+            db.mark_post_urgent(post['id'], post.get('urgent_word') or '')
+            age = (clock.utc_now() - _dt.strptime(str(post['parsed_at'])[:19], "%Y-%m-%d %H:%M:%S"))
+            _urgent_hour.setdefault("ages", []).append(age.total_seconds())
+            outcome = "found"
+            await _notify_urgent_admins()
+            break
         db.set_urgent_status(post['id'], 'rejected')
-        _urgent_hour["rejected"] = _urgent_hour.get("rejected", 0) + 1
-    else:
-        db.mark_post_urgent(post['id'], post.get('urgent_word') or '')
-        _urgent_hour["urgent"] = _urgent_hour.get("urgent", 0) + 1
-        await _notify_urgent_admins()
-    age = (clock.utc_now() - _dt.strptime(str(post['parsed_at'])[:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
-    _urgent_hour.setdefault("ages", []).append(age)
-    return True
+        _count("rejected")
+        if attempts >= URGENT_ATTEMPTS:
+            outcome = "exhausted"
+            break
+    limited = [p['id'] for p in candidates if p['id'] not in checked]
+    db.limit_urgent(limited)
+    _count("limited", len(limited))
+    db.save_urgent_round(folder_id, clock.to_db(clock.utc_now()), outcome, attempts)
+    _count("rounds")
+    _count(outcome)
+    return outcome
+
+
+async def urgent_pass() -> None:
+    """Один обход городов, которым пора. Модель не ответила - обход прерван."""
+    expired = db.expire_urgent_checks(clock.to_db(clock.utc_now() - _td(hours=URGENT_MAX_AGE_HOURS)))
+    _count("expired", expired)
+    from utils.ai_filter import ENABLED_FOLDER_IDS
+    for folder_id in db.urgent_due_folders(_urgent_due_before()):
+        if folder_id not in ENABLED_FOLDER_IDS:
+            continue                  # ставились в очередь до 06.10; истекут сами
+        if await urgent_round(folder_id) == "no_verdict":
+            return
+
+
+def _urgent_due_before() -> str:
+    return clock.to_db(clock.utc_now() - _td(hours=URGENT_ROUND_HOURS))
 
 
 async def _notify_urgent_admins() -> None:
@@ -870,33 +916,38 @@ async def _notify_urgent_admins() -> None:
 
 
 async def urgent_worker() -> None:
-    """Работает всё время жизни бота: пост за постом, пауза, если очередь
-    пуста. Ошибка не останавливает очередь."""
+    """Работает всё время жизни бота: обход, пауза, обход. Ошибка не
+    останавливает очередь."""
     while True:
         try:
-            checked = await check_next_urgent()
+            await urgent_pass()
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.exception(f"Срочные: проверка упала: {e}")
-            checked = False
-        if not checked:
-            await asyncio.sleep(URGENT_IDLE_SECONDS)
+        await asyncio.sleep(URGENT_IDLE_SECONDS)
 
 
 def urgent_line() -> str:
     """Очередь срочных за час одной строкой и обнуление счётчиков:
-    [URGENT] urgent=9 rejected=3 model=10 expired=0 pending=2 age=95s/300s
-    urgent/rejected - решено за час, model - из них проверено моделью (у
-    остальных вердикт уже был от доливки пула), expired - пролежали дольше
-    URGENT_MAX_AGE_HOURS, pending - ждут сейчас, age - средний/наибольший
-    возраст поста в момент решения (как поздно пришло уведомление)."""
-    ages = _urgent_hour.get("ages", [])
+    [URGENT] rounds=22 found=18 exhausted=2 empty=2 rejected=9 limited=31 model=27
+             noverdict=0 expired=0 pending=4 waiting=15 age=95s/300s
+    rounds - заходов в города (found - нашли срочный, exhausted - кончились
+    попытки модели, empty - кончились кандидаты); rejected - отклонено;
+    limited - снято лимитом; model - проверок моделью; noverdict - модель не
+    ответила; expired - пролежали дольше URGENT_MAX_AGE_HOURS; pending - ждут
+    сейчас; waiting - городов с новыми постами, у которых не прошёл час; age -
+    средний/наибольший возраст найденного поста (как поздно пришло
+    уведомление)."""
+    h = _urgent_hour
+    ages = h.get("ages", [])
     age = f"{sum(ages) / len(ages):.0f}s/{max(ages):.0f}s" if ages else "-"
-    line = (f"[URGENT] urgent={_urgent_hour.get('urgent', 0)} rejected={_urgent_hour.get('rejected', 0)} "
-            f"model={_urgent_hour.get('model', 0)} expired={_urgent_hour.get('expired', 0)} "
-            f"pending={db.count_urgent_checks()} age={age}")
-    _urgent_hour.clear()
+    line = (f"[URGENT] rounds={h.get('rounds', 0)} found={h.get('found', 0)} "
+            f"exhausted={h.get('exhausted', 0)} empty={h.get('empty', 0)} rejected={h.get('rejected', 0)} "
+            f"limited={h.get('limited', 0)} model={h.get('model', 0)} noverdict={h.get('noverdict', 0)} "
+            f"expired={h.get('expired', 0)} pending={db.count_urgent_checks()} "
+            f"waiting={db.urgent_waiting_folders(_urgent_due_before())} age={age}")
+    h.clear()
     return line
 
 
