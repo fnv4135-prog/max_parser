@@ -149,6 +149,13 @@ def _src_action_kb(source_id: int, folder_id: int) -> list:
     ])
 
 
+def _deleted_src_kb(folder_id: int) -> list:
+    return [
+        [btn_back("◀ К источникам", f"src_list_{folder_id}")],
+        [btn_callback("🏠 Главное меню", "cancel_sources")],
+    ]
+
+
 def _confirm_del_src_kb(source_id: int) -> list:
     return [
         [btn_callback("✅ Да, удалить", f"confirm_del_source_{source_id}")],
@@ -231,8 +238,8 @@ def register(dp: MaxDispatcher) -> None:
                     msg_mid, text,
                     attachments=[inline_keyboard(_sources_list_kb(sources, folder_id))],
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                log.error(f"[SRC_LIST] error: {e}")
         await bot.answer_callback(cb_id)
 
     # ------------------------------------------------------------------
@@ -415,12 +422,28 @@ def register(dp: MaxDispatcher) -> None:
         payload = bot.extract_callback_data(update) or ""
         source_id = int(payload.split("_")[3])
 
+        src = db.get_source(source_id)
+        if not src:
+            # Второе нажатие "Да, удалить", пока экран не сменился: источник
+            # уже удалён первым, экран "удалён" нарисован им же.
+            log.info(f"[SOURCE] delete id={source_id}: already deleted")
+            await bot.answer_callback(cb_id)
+            return
         db.delete_source(source_id)
+        log.info(f"[SOURCE] deleted id={source_id} {src['type']} {src['value']} "
+                 f"folder={src['folder_id']} by admin={user_id}")
 
+        # 05.10 (#77): правили только текст, а MAX без новой клавиатуры
+        # оставлял старые кнопки "Да, удалить" / "Нет", ошибка глоталась.
         msg_mid = bot.extract_message_id(update)
         if msg_mid:
-            try: await bot.edit_message(msg_mid, "✅ Источник удалён.")
-            except Exception: pass
+            try:
+                await bot.edit_message(
+                    msg_mid, f"✅ Источник «{src['name']}» удалён.",
+                    attachments=[inline_keyboard(_deleted_src_kb(src['folder_id']))],
+                )
+            except Exception as e:
+                log.error(f"[DEL_SRC] error: {e}")
         await bot.answer_callback(cb_id)
 
     # ------------------------------------------------------------------

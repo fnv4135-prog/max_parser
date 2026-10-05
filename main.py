@@ -21,12 +21,16 @@ import asyncio
 import logging
 import os
 import sys
+import time
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Настраиваем логирование ДО импорта остальных модулей
+# Настраиваем логирование ДО импорта остальных модулей.
+# Время в логе - UTC явно, а не "время сервера, которое случайно UTC" (#14,
+# правило времени - docs/time.md): команды разбора лога режут его по UTC.
+logging.Formatter.converter = time.gmtime
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
