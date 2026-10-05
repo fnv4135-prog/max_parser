@@ -26,7 +26,7 @@ Flow:
 import logging
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, build_list_kb, post_publish_kb, post_restart_kb
+from handlers._kb import is_admin, build_list_kb, post_publish_kb, post_restart_kb, city_button, city_kb
 from handlers.posts import sort_newest_first
 from database import db
 from state import (
@@ -120,9 +120,8 @@ def register(dp: MaxDispatcher) -> None:
             await bot.answer_callback(cb_id)
             return
 
-        items = [btn_callback(f['name'], f"pub_city|{f['id']}|{post['id']}") for f in folders]
-        extra = [btn_callback("❌ Отмена", f"cancel_publish|{post['id']}")]
-        kb    = build_list_kb(items, extra)
+        items = [city_button(f, f"pub_city|{f['id']}|{post['id']}") for f in folders]
+        kb    = city_kb(items, [btn_callback("❌ Отмена", f"cancel_publish|{post['id']}")])
 
         if msg_mid:
             try:

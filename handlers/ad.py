@@ -38,7 +38,7 @@ import logging
 from datetime import date, datetime, timedelta
 
 from database import db
-from handlers._kb import extract_mid, is_admin, open_menu, show_main
+from handlers._kb import CITY_COLUMNS, extract_mid, grid, is_admin, open_menu, short_city_name, show_main
 from max_api import (
     MaxDispatcher,
     btn_callback,
@@ -52,8 +52,6 @@ MAX_MEDIA = 10        # максимум файлов в рекламном по
 TEXT_LIMIT = 4000     # лимит текста сообщения MAX
 HOURS = range(8, 24)                 # часы публикации 08-23 (решено 30.09)
 MINUTES = (0, 15, 30, 45)
-KB_MAX_ROWS = 30                     # лимиты клавиатуры MAX: 30 рядов, 7 кнопок в ряду, 210 кнопок
-KB_MAX_PER_ROW = 7
 CALENDAR_MONTHS_AHEAD = 12
 
 MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль",
@@ -144,22 +142,15 @@ def _media_kb(count: int) -> list:
     return [[first], [_btn_cancel()]]
 
 
-def _grid(buttons: list, footer_rows: int) -> list:
-    """Раскладывает кнопки выбора по рядам: по одной, пока влезают в лимит MAX
-    по рядам, иначе в несколько столбцов (до 7). footer_rows - сколько рядов
-    займут кнопки под списком."""
-    free = KB_MAX_ROWS - footer_rows
-    per_row = min(KB_MAX_PER_ROW, max(1, -(-len(buttons) // free)))
-    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
-
-
 def _checkbox(label: str, checked: bool) -> str:
     return f"✓ {label}" if checked else label
 
 
-def _pick_kb(items: list, selected: set, prefix: str, done: str, back: str | None) -> list:
+def _pick_kb(items: list, selected: set, prefix: str, done: str, back: str | None,
+             columns: int = 1) -> list:
     """Экран выбора галочками: список, "Выбрать все" / "Снять все", "Далее",
-    "Назад" (если есть) и "Отмена". items - [(id, подпись)]."""
+    "Назад" (если есть) и "Отмена". items - [(id, подпись)]. Список - по
+    columns в ряд, а если рядов не хватает (лимит MAX), в несколько столбцов."""
     buttons = [btn_callback(_checkbox(label, key in selected), f"{prefix}|{key}") for key, label in items]
     all_selected = bool(items) and all(key in selected for key, _ in items)
     footer = [
@@ -167,7 +158,7 @@ def _pick_kb(items: list, selected: set, prefix: str, done: str, back: str | Non
         [btn_callback("Далее", done)],
         [btn_callback("Назад", back), _btn_cancel()] if back else [_btn_cancel()],
     ]
-    return _grid(buttons, len(footer)) + footer
+    return grid(buttons, len(footer), columns) + footer
 
 
 def _signature_kb(with_signature: bool) -> list:
@@ -365,8 +356,9 @@ async def _ask_city(bot, chat_id: int, user_id: int) -> None:
         await _show(bot, chat_id, user_id, "Нет городов с каналами. Сначала добавьте канал.", [[_btn_cancel()]])
         return
     set_state(user_id, AdStates.waiting_city)
-    items = [(f["id"], f["name"]) for f in folders]
-    kb = _pick_kb(items, set(_ad_data(user_id)["cities"]), "ad_city", "ad_cities_done", None)
+    items = [(f["id"], short_city_name(f["name"])) for f in folders]
+    kb = _pick_kb(items, set(_ad_data(user_id)["cities"]), "ad_city", "ad_cities_done", None,
+                  columns=CITY_COLUMNS)
     await _show(bot, chat_id, user_id, CITIES_PROMPT, kb)
 
 

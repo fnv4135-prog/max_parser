@@ -12,7 +12,7 @@ import logging
 from datetime import datetime
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, edit_or_send
+from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, edit_or_send, city_button, city_kb
 from database import db
 from state import (
     ScheduleEditStates, set_state, clear_state, in_state,
@@ -33,19 +33,17 @@ def _parse_dt(raw) -> datetime:
     return raw
 
 
-def _cities_kb(folder_counts: dict, folder_names: dict, total: int) -> list:
-    items = [
-        btn_callback(
-            f"🏙 {folder_names.get(fid, f'Город #{fid}')} ({cnt})",
-            f"sched_city|{fid}"
-        )
-        for fid, cnt in folder_counts.items()
-    ]
-    extra = [
+def _city_buttons(folder_counts: dict) -> list:
+    """Города с отложенными постами, в общем порядке городов."""
+    return [city_button(f, f"sched_city|{f['id']}", count=folder_counts[f['id']])
+            for f in db.get_folders() if f['id'] in folder_counts]
+
+
+def _cities_kb(folder_counts: dict, total: int) -> list:
+    return city_kb(_city_buttons(folder_counts), [
         btn_callback(f"📋 Все ({total})", "sched_city|all"),
         btn_close("close_scheduled_list"),
-    ]
-    return build_list_kb(items, extra)
+    ])
 
 
 def _sched_list_kb(scheduled: list) -> list:
@@ -140,15 +138,7 @@ async def _show_scheduled_for_user(bot, update: dict, user_id: int) -> None:
         target_mid = msg_mid or old_mid
         await _show_list(bot, target_mid, folder_id, user_id, chat_id=chat_id)
         return
-    folders = db.get_folders()
-    items = [
-        btn_callback(
-            f"{f['name']} ({folder_counts.get(f['id'], 0)})",
-            f"sched_city|{f['id']}"
-        )
-        for f in folders if f['id'] in folder_counts
-    ]
-    kb = build_list_kb(items, [btn_callback("◀ Главное меню", "back_to_main_menu")])
+    kb = city_kb(_city_buttons(folder_counts), [btn_callback("◀ Главное меню", "back_to_main_menu")])
     await open_menu(bot, update, user_id, "🏙 Выберите город:", kb)
 
 
@@ -180,12 +170,10 @@ def register(dp: MaxDispatcher) -> None:
             await _show_list(bot, None, folder_id, user_id, chat_id=chat_id)
             return
 
-        folders = db.get_folders()
-        folder_names = {f['id']: f['name'] for f in folders}
         await bot.send_message(
             chat_id=chat_id,
             text=f"📋 Запланированных постов: {total}\n\nВыберите город:",
-            attachments=[inline_keyboard(_cities_kb(folder_counts, folder_names, total))],
+            attachments=[inline_keyboard(_cities_kb(folder_counts, total))],
         )
 
     @dp.on_callback("sched_city|")
@@ -355,18 +343,15 @@ def register(dp: MaxDispatcher) -> None:
             await bot.answer_callback(cb_id)
             return
 
-        folders = db.get_folders()
-        folder_names = {f['id']: f['name'] for f in folders}
         if msg_mid:
             try:
                 await bot.edit_message(
                     msg_mid,
                     f"📋 Запланированных: {total}\n\nВыберите город:",
-                    attachments=[inline_keyboard(
-                        _cities_kb(folder_counts, folder_names, total)
-                    )],
+                    attachments=[inline_keyboard(_cities_kb(folder_counts, total))],
                 )
-            except Exception: pass
+            except Exception as e:
+                log.error(f"[SCHED] список городов: экран не обновился: {e}")
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("close_scheduled_list")

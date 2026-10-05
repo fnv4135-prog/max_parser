@@ -30,7 +30,7 @@ from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import (
     is_admin, extract_mid,
     post_preview_kb, post_restart_kb,
-    open_menu, show_main, build_list_kb,
+    open_menu, show_main, city_button, city_kb,
 )
 from database import db
 from state import (
@@ -252,9 +252,13 @@ async def _show_posts_for_user(bot, update: dict, user_id: int) -> None:
         user_main_msg_id[user_id] = mid
         return
     # Несколько городов — показываем выбор
-    items = [btn_callback(f["name"], f"posts_city|{f['id']}") for f in folders]
-    kb = build_list_kb(items, [btn_callback("❌ Отмена", "cancel_posts")])
-    await open_menu(bot, update, user_id, "🏙 Выберите город:", kb)
+    await open_menu(bot, update, user_id, "🏙 Выберите город:", _cities_kb(folders))
+
+
+def _cities_kb(folders: list) -> list:
+    """Выбор города для постов - один на все три входа (команда, меню, "назад")."""
+    return city_kb([city_button(f, f"posts_city|{f['id']}") for f in folders],
+                   [btn_callback("❌ Отмена", "cancel_posts")])
 
 
 def register(dp: MaxDispatcher) -> None:
@@ -307,8 +311,7 @@ def register(dp: MaxDispatcher) -> None:
                 return
 
             # Несколько городов — выбор
-            rows = [[btn_callback(f['name'], f"posts_city|{f['id']}")] for f in folders]
-            rows.append([btn_callback("❌ Отмена", "cancel_posts")])
+            rows = _cities_kb(folders)
             resp = await bot.send_message(
                 chat_id=chat_id,
                 text="🏙 Выберите город для просмотра постов:",
@@ -707,8 +710,7 @@ def register(dp: MaxDispatcher) -> None:
             await bot.answer_callback(cb_id)
             return
 
-        rows = [[btn_callback(f['name'], f"posts_city|{f['id']}")] for f in folders]
-        rows.append([btn_callback("❌ Отмена", "cancel_posts")])
+        rows = _cities_kb(folders)
 
         if msg_mid:
             try:
