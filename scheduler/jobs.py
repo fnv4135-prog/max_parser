@@ -68,6 +68,7 @@ def _normalize_source_value(value: str, src_type: str) -> str:
 # (vacuum в 04:00) сдвинулся бы при его смене (docs/time.md).
 scheduler = AsyncIOScheduler(timezone=UTC)
 _ai_pool_task = None
+_urgent_task = None
 
 
 # ---------------------------------------------------------------------------
@@ -237,11 +238,7 @@ async def parse_vk_and_save():
                             folder_id=fid,
                         ))
                         new_count += 1
-                        urgent_word = db.post_has_urgent_words(post.text)
-                        if urgent_word:
-                            new_post = db.get_post_by_source_id(post.post_id)
-                            if new_post:
-                                await notify_urgent_post(new_post['id'], urgent_word)
+                        queue_urgent(post.post_id, post.text)
                     await asyncio.sleep(0)
             except Exception as e:
                 log.error(f"VK парсинг источника {src['value']}: {e}")
@@ -355,12 +352,11 @@ async def parse_telegram_and_save():
                             folder_id=fid,
                         ))
                         new_count += 1
-                        urgent_word = db.post_has_urgent_words(post.text)
-                        if urgent_word:
-                            new_post = db.get_post_by_source_id(post.post_id)
-                            if new_post:
-                                await notify_urgent_post(new_post['id'], urgent_word)
-                    await asyncio.sleep(0.5)
+                        queue_urgent(post.post_id, post.text)
+                    # Было 0.5 с (с первого коммита, причина не записана): в этом
+                    # цикле нет запросов к Telegram, а уведомления о срочных
+                    # теперь шлёт urgent_worker по одному (#23). Как в VK.
+                    await asyncio.sleep(0)
             except Exception as e:
                 log.error(f"TG парсинг источника {src['value']}: {e}")
 
@@ -421,11 +417,7 @@ async def parse_rss_and_save():
                             folder_id=fid,
                         ))
                         new_count += 1
-                        urgent_word = db.post_has_urgent_words(post.text)
-                        if urgent_word:
-                            new_post = db.get_post_by_source_id(post.post_id)
-                            if new_post:
-                                await notify_urgent_post(new_post['id'], urgent_word)
+                        queue_urgent(post.post_id, post.text)
                     await asyncio.sleep(0)
         except Exception as e:
             log.error(f"RSS парсинг источника {src['value']}: {e}")
@@ -799,30 +791,114 @@ async def _send_or_edit_urgent_notice(admin_id: int, text: str, bot) -> None:
             log.error(f"urgent_notice: send_message_to_user админ {admin_id}: {e}")
 
 
-async def notify_urgent_post(post_id: int, urgent_word: str) -> None:
-    """Помечает пост как срочный и обновляет/создаёт уведомление у каждого админа."""
-    try:
-        from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
-        post = db.get_post_by_id(post_id)
-        if post and post.get('folder_id') in ENABLED_FOLDER_IDS:
-            folder = db.get_folder_by_id(post['folder_id'])
-            folder_name = folder['name'] if folder else ''
-            result = await classify_post(post.get('text') or '', folder_id=post['folder_id'], city=folder_name, source="срочные", post_id=post_id)
-            if not result['passed']:
-                db.set_ai_reject_reason(post_id, result['reason'])
-                return
-    except Exception as e:
-        log.error(f"notify_urgent_post: AI-проверка упала, пропускаем как раньше: {e}")
+# ---------------------------------------------------------------------------
+# "Срочные" (#23, 05.10). Раньше цикл парсинга проверял каждый срочный пост
+# моделью сам и ждал ответа: утром 05.10 94 проверки ждали модель 62 минуты, и
+# цикл Telegram шёл 60 минут вместо 20. Теперь цикл только ставит пост в
+# очередь в базе (queue_urgent), а постоянная задача urgent_worker проверяет
+# по одному, свежие первыми, и шлёт уведомление админу.
+# ---------------------------------------------------------------------------
 
-    try:
-        db.mark_post_urgent(post_id, urgent_word)
-        count = db.get_urgent_count()
-        bot = get_bot()
-        text = f"Срочных новостей: <b>{count}</b>\n\nНажмите кнопку Срочные в меню"
-        for admin_id in ADMIN_IDS:
-            await _send_or_edit_urgent_notice(admin_id, text, bot)
-    except Exception as e:
-        log.error(f"notify_urgent_post: {e}")
+URGENT_IDLE_SECONDS = 10      # пауза, когда очередь пуста
+URGENT_MAX_AGE_HOURS = 3      # старше - уже не срочная новость, не проверяем
+
+_urgent_hour: dict = {}
+
+
+def queue_urgent(source_post_id: str, text: str) -> None:
+    """Новый пост со срочным словом - в очередь проверки. Модель не ждём."""
+    urgent_word = db.post_has_urgent_words(text)
+    if not urgent_word:
+        return
+    post = db.get_post_by_source_id(source_post_id)
+    if post:
+        db.queue_urgent_check(post['id'], urgent_word)
+
+
+async def _urgent_reject_reason(post: dict) -> str | None:
+    """Причина отказа ИИ-фильтра или None (пост срочный). Модель недоступна -
+    пост срочный, как и раньше (fail open)."""
+    from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
+    if post.get('folder_id') not in ENABLED_FOLDER_IDS:
+        return None
+    if post.get('ai_model'):                       # доливка пула уже проверила
+        return post.get('ai_reject_reason') or None
+    folder = db.get_folder_by_id(post['folder_id'])
+    result = await classify_post(post.get('text') or '', folder_id=post['folder_id'],
+                                 city=folder['name'] if folder else '', source="срочные",
+                                 post_id=post['id'])
+    if result.get('model'):
+        # Вердикт годится и пулу замен: второй раз этот пост модель не увидит.
+        db.set_ai_model(post['id'], result['model'])
+        _urgent_hour["model"] = _urgent_hour.get("model", 0) + 1
+    if not result['passed']:
+        db.set_ai_reject_reason(post['id'], result['reason'])
+        return result['reason']
+    return None
+
+
+async def check_next_urgent() -> bool:
+    """Проверяет один пост из очереди. False - очередь пуста."""
+    expired = db.expire_urgent_checks(clock.to_db(clock.utc_now() - _td(hours=URGENT_MAX_AGE_HOURS)))
+    if expired:
+        _urgent_hour["expired"] = _urgent_hour.get("expired", 0) + expired
+    post = db.next_urgent_check()
+    if not post:
+        return False
+    if await _urgent_reject_reason(post):
+        db.set_urgent_status(post['id'], 'rejected')
+        _urgent_hour["rejected"] = _urgent_hour.get("rejected", 0) + 1
+    else:
+        db.mark_post_urgent(post['id'], post.get('urgent_word') or '')
+        _urgent_hour["urgent"] = _urgent_hour.get("urgent", 0) + 1
+        await _notify_urgent_admins()
+    age = (clock.utc_now() - _dt.strptime(str(post['parsed_at'])[:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
+    _urgent_hour.setdefault("ages", []).append(age)
+    return True
+
+
+async def _notify_urgent_admins() -> None:
+    """Обновляет у каждого админа уведомление со счётчиком срочных."""
+    count = db.get_urgent_count()
+    bot = get_bot()
+    text = f"Срочных новостей: <b>{count}</b>\n\nНажмите кнопку Срочные в меню"
+    for admin_id in ADMIN_IDS:
+        await _send_or_edit_urgent_notice(admin_id, text, bot)
+
+
+async def urgent_worker() -> None:
+    """Работает всё время жизни бота: пост за постом, пауза, если очередь
+    пуста. Ошибка не останавливает очередь."""
+    while True:
+        try:
+            checked = await check_next_urgent()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.exception(f"Срочные: проверка упала: {e}")
+            checked = False
+        if not checked:
+            await asyncio.sleep(URGENT_IDLE_SECONDS)
+
+
+def urgent_line() -> str:
+    """Очередь срочных за час одной строкой и обнуление счётчиков:
+    [URGENT] urgent=9 rejected=3 model=10 expired=0 pending=2 age=95s/300s
+    urgent/rejected - решено за час, model - из них проверено моделью (у
+    остальных вердикт уже был от доливки пула), expired - пролежали дольше
+    URGENT_MAX_AGE_HOURS, pending - ждут сейчас, age - средний/наибольший
+    возраст поста в момент решения (как поздно пришло уведомление)."""
+    ages = _urgent_hour.get("ages", [])
+    age = f"{sum(ages) / len(ages):.0f}s/{max(ages):.0f}s" if ages else "-"
+    line = (f"[URGENT] urgent={_urgent_hour.get('urgent', 0)} rejected={_urgent_hour.get('rejected', 0)} "
+            f"model={_urgent_hour.get('model', 0)} expired={_urgent_hour.get('expired', 0)} "
+            f"pending={db.count_urgent_checks()} age={age}")
+    _urgent_hour.clear()
+    return line
+
+
+def log_urgent() -> None:
+    log.info(urgent_line())
 
 
 async def check_urgent_notify() -> None:
@@ -868,6 +944,7 @@ def setup_scheduler() -> None:
     scheduler.add_job(check_scheduled_posts,   'interval', seconds=60,             id='check_sched')
     scheduler.add_job(run_autopilot_planner,   'interval', seconds=60,             id='autopilot_planner', max_instances=1, misfire_grace_time=300)
     scheduler.add_job(log_ai_pool,             'interval', hours=1,                id='ai_pool_log')
+    scheduler.add_job(log_urgent,              'interval', hours=1,                id='urgent_log')
     scheduler.add_job(cleanup_old_posts,       'interval', hours=1,                id='cleanup')
     scheduler.add_job(cleanup_channel_messages, 'interval', hours=24, id='cleanup_channel_messages', max_instances=1, misfire_grace_time=3600)
     scheduler.add_job(vacuum_database,         'cron',     day_of_week='sun',
@@ -879,6 +956,8 @@ def setup_scheduler() -> None:
     # Доливка пула ИИ - постоянная задача-очередь, а не задача по расписанию
     # (#23): круги идут подряд, пока есть работа. Ссылка держится в модуле,
     # иначе задачу может собрать сборщик мусора.
-    global _ai_pool_task
+    global _ai_pool_task, _urgent_task
     _ai_pool_task = asyncio.get_running_loop().create_task(ai_pool_worker())
+    # Проверка "Срочных" - так же постоянная очередь (#23), циклы её не ждут.
+    _urgent_task = asyncio.get_running_loop().create_task(urgent_worker())
     log.info("Планировщик запущен")

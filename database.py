@@ -1092,6 +1092,44 @@ class Database:
             conn.execute("UPDATE posts SET urgent_status=? WHERE id=?", (status, post_id))
             conn.commit()
 
+    # --- очередь проверки "Срочных" (#23) ------------------------------------
+    # Цикл парсинга не ждёт модель: пост со срочным словом получает
+    # urgent_status='pending' и идёт в очередь, urgent_worker проверяет его
+    # и только тогда делает срочным ('new') или отклоняет ('rejected').
+    # Очередь в базе, а не в памяти: перезапуск бота её не теряет.
+
+    def queue_urgent_check(self, post_id: int, urgent_word: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE posts SET urgent_status='pending', urgent_word=? "
+                "WHERE id=? AND is_urgent=0 AND COALESCE(urgent_status, '')=''",
+                (urgent_word, post_id))
+            conn.commit()
+
+    def expire_urgent_checks(self, older_than: str) -> int:
+        """Посты в очереди, собранные раньше older_than (UTC, строка базы),
+        уже не срочные - 'expired'. Возвращает их число."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "UPDATE posts SET urgent_status='expired' "
+                "WHERE urgent_status='pending' AND parsed_at < ?", (older_than,))
+            conn.commit()
+            return cursor.rowcount
+
+    def next_urgent_check(self) -> Optional[Dict]:
+        """Самый свежий пост в очереди. Опубликованный, пока ждал, не берётся."""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM posts WHERE urgent_status='pending' AND is_posted=0 "
+                "ORDER BY parsed_at DESC, id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def count_urgent_checks(self) -> int:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM posts WHERE urgent_status='pending' AND is_posted=0").fetchone()[0]
+
     # ------------------------------------------------------------------
     # Стоп-слова
     # ------------------------------------------------------------------
