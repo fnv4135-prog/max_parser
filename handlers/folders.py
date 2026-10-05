@@ -7,7 +7,7 @@ FSM-состояния: FolderStates.waiting_name, FolderStates.waiting_edit_nam
 """
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, btn_close, open_menu, show_main
+from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, btn_close, open_menu, show_main, city_button, city_kb
 from database import db
 from state import (
     FolderStates, set_state, clear_state, in_state,
@@ -21,12 +21,12 @@ log = logging.getLogger(__name__)
 
 def _cities_kb(folders: list) -> list:
     """Клавиатура списка городов."""
-    items = [btn_callback(f['name'], f"city_{f['id']}") for f in folders]
+    items = [city_button(f, f"city_{f['id']}") for f in folders]
     extra = [
         btn_callback("➕ Добавить город", "add_city"),
         btn_close("cancel_cities"),
     ]
-    return build_list_kb(items, extra)
+    return city_kb(items, extra)
 
 
 def _city_actions_kb(city_id: int) -> list:

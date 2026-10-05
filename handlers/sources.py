@@ -12,7 +12,7 @@ import logging
 import aiohttp
 import ssl
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main
+from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
 from database import db
 from state import (
     SourceStates, set_state, clear_state, in_state,
@@ -85,8 +85,7 @@ async def _validate_rss_url(url: str) -> tuple:
 # ---------------------------------------------------------------------------
 
 def _folders_kb(folders: list, cb_prefix: str, cancel_payload: str) -> list:
-    items = [btn_callback(f['name'], f"{cb_prefix}{f['id']}") for f in folders]
-    return build_list_kb(items, [btn_cancel(cancel_payload)])
+    return city_kb([city_button(f, f"{cb_prefix}{f['id']}") for f in folders], [btn_cancel(cancel_payload)])
 
 
 def _sources_list_kb(sources: list, folder_id: int,

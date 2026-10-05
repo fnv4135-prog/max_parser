@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timedelta
 
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, show_main
+from handlers._kb import is_admin, extract_mid, show_main, city_button, city_kb
 from database import db
 from utils import clock
 from state import (
@@ -21,8 +21,8 @@ def _cities_kb(folders: list) -> list:
     for f in folders:
         s = db.get_autopilot_settings(f['id'])
         icon = "+" if s and s['is_enabled'] else "-"
-        items.append(btn_callback(f"[{icon}] {f['name']}", f"ap_city|{f['id']}"))
-    return build_list_kb(items, [btn_callback("Закрыть", "ap_close")])
+        items.append(city_button(f, f"ap_city|{f['id']}", prefix=f"[{icon}] "))
+    return city_kb(items, [btn_callback("Закрыть", "ap_close")])
 
 
 def _city_text(folder_id: int, fname: str) -> str:
@@ -307,19 +307,13 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
 def _today_cities_kb():
     """Список городов с активным автопилотом для 'План на сегодня' (главное меню).
     Кнопки ведут в today_plan, не в ap_plan. Возвращает None, если городов нет."""
-    all_settings = db.get_all_autopilot_settings()
-    if not all_settings:
+    enabled = {s['folder_id'] for s in db.get_all_autopilot_settings()}
+    folders = [f for f in db.get_folders() if f['id'] in enabled]     # порядок - как во всех списках
+    if not folders:
         return None
-    items = []
-    for s in all_settings:
-        folder = db.get_folder_by_id(s['folder_id'])
-        if not folder: continue
-        count = len(db.get_scheduled_by_folder(s['folder_id']))
-        items.append(btn_callback(
-            f"{folder['name']} ({count} постов)",
-            f"today_plan|{s['folder_id']}"
-        ))
-    return build_list_kb(items, [btn_callback("Закрыть", "ap_close")])
+    items = [city_button(f, f"today_plan|{f['id']}", count=len(db.get_scheduled_by_folder(f['id'])))
+             for f in folders]
+    return city_kb(items, [btn_callback("Закрыть", "ap_close")])
 
 
 async def cmd_today_cb(update: dict, bot) -> None:
@@ -339,7 +333,8 @@ async def cmd_today_cb(update: dict, bot) -> None:
                 "Выберите город для просмотра плана:",
                 attachments=[inline_keyboard(kb)],
             )
-        except Exception: pass
+        except Exception as e:
+            log.error(f"[TODAY] город для плана: экран не обновился: {e}")
     if cb_id:
         await bot.answer_callback(cb_id)
 

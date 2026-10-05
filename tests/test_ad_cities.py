@@ -39,21 +39,21 @@ def admin():
 def test_cities_start_unchecked_and_skip_cities_without_channels(admin):
     text, buttons = admin.bot.last_screen()
     assert text == ad.CITIES_PROMPT
-    assert labels(buttons) == ["Второй город", "Город", "Выбрать все", "Далее", "Отмена"]
+    assert labels(buttons) == ["Город", "Второй город", "Выбрать все", "Далее", "Отмена"]
     assert "ad_city|3" not in payloads(buttons)
 
 
 def test_two_cities_then_channels_of_both(admin):
+    admin.press("ad_city|2")                       # clicked in the reverse of screen order
     admin.press("ad_city|1")
-    admin.press("ad_city|2")
     _, buttons = admin.bot.last_screen()
-    assert labels(buttons)[:2] == ["✓ Второй город", "✓ Город"]
+    assert labels(buttons)[:2] == ["✓ Город", "✓ Второй город"]
     admin.press("ad_cities_done")
 
     text, buttons = admin.bot.last_screen()
     assert text == ad.CHANNELS_PROMPT
-    # grouped by city in screen order (Второй город, then Город), not by click order
-    assert labels(buttons) == ["Канал В", "Канал А", "Канал Б", "Выбрать все", "Далее", "Назад", "Отмена"]
+    # grouped by city in screen order (Город, then Второй город), not by click order
+    assert labels(buttons) == ["Канал А", "Канал Б", "Канал В", "Выбрать все", "Далее", "Назад", "Отмена"]
 
     admin.press("ad_toggle|-501")
     admin.press("ad_toggle|-601")
@@ -68,14 +68,14 @@ def test_two_cities_then_channels_of_both(admin):
 def test_select_all_and_clear_all(admin):
     admin.press("ad_city|all")
     _, buttons = admin.bot.last_screen()
-    assert labels(buttons)[:3] == ["✓ Второй город", "✓ Город", "Снять все"]
+    assert labels(buttons)[:3] == ["✓ Город", "✓ Второй город", "Снять все"]
     admin.press("ad_cities_done")
     admin.press("ad_toggle|all")
     _, buttons = admin.bot.last_screen()
-    assert labels(buttons)[:4] == ["✓ Канал В", "✓ Канал А", "✓ Канал Б", "Снять все"]
+    assert labels(buttons)[:4] == ["✓ Канал А", "✓ Канал Б", "✓ Канал В", "Снять все"]
     admin.press("ad_toggle|all")
     _, buttons = admin.bot.last_screen()
-    assert labels(buttons)[:4] == ["Канал В", "Канал А", "Канал Б", "Выбрать все"]
+    assert labels(buttons)[:4] == ["Канал А", "Канал Б", "Канал В", "Выбрать все"]
 
 
 def test_unchecking_a_city_drops_its_channels(admin):

@@ -53,6 +53,54 @@ def build_list_kb(
 
 
 # ---------------------------------------------------------------------------
+# Кнопки городов (06.10). Раньше каждый экран раскладывал города по-своему, и
+# одна и та же клавиатура, открытая через "Назад", менялась с двух столбцов на
+# один. Теперь все экраны выбора города строят кнопки только здесь: 2 столбца,
+# короткое имя, порядок - db.get_folders() (folders.position). В кнопке - номер
+# папки, позиция влияет только на место кнопки.
+# ---------------------------------------------------------------------------
+
+KB_MAX_ROWS = 30              # лимиты клавиатуры MAX: 30 рядов, 7 кнопок в ряду
+KB_MAX_PER_ROW = 7
+CITY_COLUMNS = 2
+CITY_NAME_MAX = 16            # длиннее - обрезается с "…"; 16 - "Великий Новгород" целиком
+_CITY_NAME_SEPARATORS = (" | ", " - ", " — ", " – ")
+
+
+def short_city_name(name: str) -> str:
+    """"Сыктывкар - йозъяс Республики" -> "Сыктывкар…", "Кемерово | Кузбасс" ->
+    "Кемерово…"; длинное без разделителя - по CITY_NAME_MAX с "…"."""
+    for separator in _CITY_NAME_SEPARATORS:
+        if separator in name:
+            return name.split(separator, 1)[0].rstrip() + "…"
+    if len(name) > CITY_NAME_MAX:
+        return name[:CITY_NAME_MAX - 1].rstrip() + "…"
+    return name
+
+
+def city_button(folder: dict, payload: str, *, count: Optional[int] = None, prefix: str = "") -> dict:
+    """Кнопка города: [prefix]короткое имя[ (count)]."""
+    label = prefix + short_city_name(folder["name"])
+    if count is not None:
+        label += f" ({count})"
+    return btn_callback(label, payload)
+
+
+def grid(buttons: List[dict], footer_rows: int, columns: int) -> List[List[dict]]:
+    """Кнопки по columns в ряд; если рядов не хватает (лимит MAX), столбцов
+    больше, до KB_MAX_PER_ROW."""
+    free = max(1, KB_MAX_ROWS - footer_rows)
+    per_row = min(KB_MAX_PER_ROW, max(columns, -(-len(buttons) // free)))
+    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
+
+
+def city_kb(cities: List[dict], footer: List[dict] = None) -> List[List[dict]]:
+    """Города в 2 столбца, под ними управляющие кнопки по одной в ряд."""
+    footer = footer or []
+    return grid(cities, len(footer), CITY_COLUMNS) + [[button] for button in footer]
+
+
+# ---------------------------------------------------------------------------
 # Стандартные кнопки
 # ---------------------------------------------------------------------------
 

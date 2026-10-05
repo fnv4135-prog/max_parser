@@ -4,7 +4,7 @@ table autopilot_summary_messages folder_id:INTEGER,id:INTEGER,mid:TEXT,user_id:I
 table bot_messages chat_id:INTEGER,key:TEXT,message_id:TEXT,updated_at:TEXT
 table channel_cleanup_log channel_id:TEXT,created_at:TIMESTAMP,error_detail:TEXT,folder_id:INTEGER,id:INTEGER,is_dry_run:INTEGER,message_id:TEXT,message_timestamp:INTEGER,result:TEXT,text_preview:TEXT
 table circuit_breaker_state consecutive_errors:INTEGER,id:INTEGER,opened_at:TIMESTAMP,pause_seconds:INTEGER,resume_at:TIMESTAMP,source_type:TEXT,state:TEXT,updated_at:TIMESTAMP
-table folders created_at:TIMESTAMP,id:INTEGER,name:TEXT
+table folders created_at:TIMESTAMP,id:INTEGER,name:TEXT,position:INTEGER
 table post_deletions deleted_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,source:TEXT,source_key:TEXT,was_posted:INTEGER
 table post_fingerprints fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,posted_at:TIMESTAMP
 table post_history channel_id:TEXT,id:INTEGER,message_id:INTEGER,post_id:INTEGER,posted_at:TIMESTAMP

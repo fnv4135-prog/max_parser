@@ -215,6 +215,7 @@ class Database:
             self._migrate_circuit_breaker(cursor)
             self._migrate_tg_invite_peers(cursor)
             self._migrate_urgent_city_rounds(cursor)
+            self._migrate_folder_position(cursor)
 
             # Индекс на posts.folder_id после миграции
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_folder ON posts(folder_id)')
@@ -1589,7 +1590,8 @@ class Database:
     def get_folders(self) -> List[Dict]:
         with self.connect() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM folders ORDER BY name")
+            # Порядок кнопок городов во всех списках бота (handlers/_kb.city_kb)
+            cursor.execute("SELECT * FROM folders ORDER BY position IS NULL, position, id")
             columns = [desc[0] for desc in cursor.description]
             folders = [dict(zip(columns, row)) for row in cursor.fetchall()]
         return folders
@@ -2137,6 +2139,14 @@ class Database:
         return row[0] if row else None
 
     # --- Каналы Telegram по ссылкам-приглашениям (#38) -----------------------
+
+    def _migrate_folder_position(self, cursor):
+        """Место города в списках кнопок (06.10): сначала по position, города
+        без позиции (новые) - внизу, в порядке создания. Только порядок показа:
+        везде, где город что-то значит, используется его id."""
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(folders)")}
+        if "position" not in columns:
+            cursor.execute("ALTER TABLE folders ADD COLUMN position INTEGER")
 
     def _migrate_urgent_city_rounds(self, cursor):
         """Последний заход очереди "Срочных" в каждый город (#23, 06.10):
