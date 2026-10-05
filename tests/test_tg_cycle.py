@@ -236,12 +236,11 @@ def test_cycle_writes_one_line(identity, monkeypatch, caplog):
     assert db.post_exists("tg_chan_1") and db.post_exists("tg_chan_3")
 
 
-def test_cycle_queues_urgent_posts_without_waiting_for_the_model(identity, monkeypatch):
-    """05.10: 94 urgent checks waited 62 minutes inside the cycles. The cycle
-    now only queues an urgent post; the 0.5 s pause per post is gone too."""
+def _run_cycle(monkeypatch, messages, folder_id=4):
+    """One real Telegram cycle over a channel with these messages; Telegram
+    and MAX faked. Returns the pauses the cycle made."""
     from scheduler import jobs
-    from utils import ai_filter
-    tg = FakeTelegram([Msg(1, text="ДТП на Ленина"), Msg(2)])
+    tg = FakeTelegram(messages)
     sleeps = []
 
     async def fake_client(*args, **kwargs):
@@ -250,11 +249,6 @@ def test_cycle_queues_urgent_posts_without_waiting_for_the_model(identity, monke
     async def record_sleep(seconds):
         sleeps.append(seconds)
 
-    async def no_model(*args, **kwargs):
-        raise AssertionError("the cycle must not wait for the model")
-
-    db.add_urgent_word("дтп")
-    monkeypatch.setattr(ai_filter, "classify_post", no_model)
     monkeypatch.setattr(tg_parser, "get_tg_client", fake_client)
     monkeypatch.setattr(jobs.asyncio, "sleep", record_sleep)
     monkeypatch.setattr(jobs, "get_bot", lambda: object())
@@ -267,17 +261,39 @@ def test_cycle_queues_urgent_posts_without_waiting_for_the_model(identity, monke
         real_init(self, *args, **kwargs)
     monkeypatch.setattr(tg_parser.TelegramParser, "__init__", init_with_max)
     conn = sqlite3.connect(db.db_path)
-    conn.execute("INSERT INTO sources (id, folder_id, type, value, name) VALUES (41, 4, 'telegram', "
-                 "'https://t.me/chan', 'a')")
+    conn.execute("INSERT INTO sources (id, folder_id, type, value, name) VALUES (41, ?, 'telegram', "
+                 "'https://t.me/chan', 'a')", (folder_id,))
     conn.commit()
     conn.close()
-
     asyncio.run(jobs.parse_telegram_and_save())
+    return sleeps
+
+
+def test_cycle_queues_urgent_posts_without_waiting_for_the_model(identity, monkeypatch):
+    """05.10: 94 urgent checks waited 62 minutes inside the cycles. The cycle
+    now only queues an urgent post; the 0.5 s pause per post is gone too."""
+    from utils import ai_filter
+
+    async def no_model(*args, **kwargs):
+        raise AssertionError("the cycle must not wait for the model")
+
+    db.add_urgent_word("дтп")
+    monkeypatch.setattr(ai_filter, "classify_post", no_model)
+    sleeps = _run_cycle(monkeypatch, [Msg(1, text="ДТП на Ленина"), Msg(2)])
 
     urgent = db.get_post_by_source_id("tg_chan_1")
     assert (urgent["urgent_status"], urgent["urgent_word"]) == ("pending", "дтп")
     assert db.get_post_by_source_id("tg_chan_2")["urgent_status"] == ""
     assert sleeps == [2.0, 0, 0]          # the pause before the source, then no pause per post
+
+
+def test_cycle_keeps_the_raw_text(identity, monkeypatch):
+    """#53: the text as the channel sent it is kept next to the cleaned one."""
+    raw = "Открыли новый сквер на Ленина.\n\nПодпишитесь на наш канал"
+    _run_cycle(monkeypatch, [Msg(1, text=raw), Msg(5, grouped_id=9, text=raw), Msg(6, grouped_id=9, text="")])
+    for key in ("tg_chan_1", "tg_chan_5"):                 # a single message and an album
+        post = db.get_post_by_source_id(key)
+        assert (post["text"], post["text_raw"]) == ("Открыли новый сквер на Ленина.", raw)
 
 
 def test_duration_format():

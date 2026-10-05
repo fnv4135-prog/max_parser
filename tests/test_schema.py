@@ -36,11 +36,12 @@ def test_code_builds_the_production_schema(tmp_path):
     assert schema_snapshot.snapshot(db_file) == SNAPSHOT.read_text(encoding="utf-8")
 
 
-def test_old_database_gets_the_missing_column_and_keeps_its_posts(tmp_path):
+def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
     db_file = tmp_path / "old.db"
     _fresh(db_file)
     conn = sqlite3.connect(db_file)
     conn.execute("ALTER TABLE posts DROP COLUMN ai_reject_reason")        # as a base from before the column
+    conn.execute("ALTER TABLE posts DROP COLUMN text_raw")                # the production base before #53
     conn.execute("INSERT INTO posts (post_id, source, title, text) VALUES ('vk_-1_1', 'vk', 't', 'Новость')")
     conn.commit()
     conn.close()
@@ -49,7 +50,7 @@ def test_old_database_gets_the_missing_column_and_keeps_its_posts(tmp_path):
 
     assert schema_snapshot.snapshot(db_file) == SNAPSHOT.read_text(encoding="utf-8")
     conn = sqlite3.connect(db_file)
-    assert conn.execute("SELECT post_id, ai_reject_reason FROM posts").fetchall() == [("vk_-1_1", None)]
+    assert conn.execute("SELECT post_id, ai_reject_reason, text_raw FROM posts").fetchall() == [("vk_-1_1", None, None)]
     conn.close()
 
 

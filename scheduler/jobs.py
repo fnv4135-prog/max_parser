@@ -236,6 +236,7 @@ async def parse_vk_and_save():
                             media_urls=p.media_urls,
                             published_at=p.published_at,
                             folder_id=fid,
+                            text_raw=p.text_raw,
                         ))
                         new_count += 1
                         queue_urgent(post.post_id, post.text)
@@ -350,6 +351,7 @@ async def parse_telegram_and_save():
                             media_urls=p.media_urls,
                             published_at=p.published_at,
                             folder_id=fid,
+                            text_raw=p.text_raw,
                         ))
                         new_count += 1
                         queue_urgent(post.post_id, post.text)
@@ -415,6 +417,7 @@ async def parse_rss_and_save():
                             media_urls=p.media_urls,
                             published_at=p.published_at,
                             folder_id=fid,
+                            # RSS выключен (14.08): сырой текст не пишется
                         ))
                         new_count += 1
                         queue_urgent(post.post_id, post.text)
