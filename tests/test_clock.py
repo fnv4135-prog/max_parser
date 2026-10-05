@@ -261,3 +261,15 @@ def test_sql_does_not_shift_to_moscow_by_hand():
     found = [f"{rel}:{node.lineno}" for rel, tree in _project_files() for node in ast.walk(tree)
              if isinstance(node, ast.Constant) and isinstance(node.value, str) and "+3 hours" in node.value]
     assert found == []
+
+
+def test_log_time_is_utc():
+    """#14: the log shows UTC because the bot says so, not because the server
+    happens to be in UTC (log commands cut it by UTC)."""
+    import logging
+    import time as _time
+    import main  # noqa: F401  (configures logging on import)
+    assert logging.Formatter.converter is _time.gmtime
+    record = logging.LogRecord("x", logging.INFO, "", 0, "m", None, None)
+    record.created = 0.0                                    # 1970-01-01 00:00:00 UTC
+    assert logging.Formatter("%(asctime)s").format(record).startswith("1970-01-01 00:00:00")

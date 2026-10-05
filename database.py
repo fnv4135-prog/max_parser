@@ -1660,6 +1660,13 @@ class Database:
             sources = [dict(zip(columns, row)) for row in cursor.fetchall()]
         return sources
 
+    def get_source(self, source_id: int) -> Optional[Dict]:
+        """Источник по номеру, в том числе отключённый."""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        return dict(row) if row else None
+
     def delete_source(self, source_id: int):
         with self.connect() as conn:
             cursor = conn.cursor()
