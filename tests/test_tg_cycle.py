@@ -236,6 +236,50 @@ def test_cycle_writes_one_line(identity, monkeypatch, caplog):
     assert db.post_exists("tg_chan_1") and db.post_exists("tg_chan_3")
 
 
+def test_cycle_queues_urgent_posts_without_waiting_for_the_model(identity, monkeypatch):
+    """05.10: 94 urgent checks waited 62 minutes inside the cycles. The cycle
+    now only queues an urgent post; the 0.5 s pause per post is gone too."""
+    from scheduler import jobs
+    from utils import ai_filter
+    tg = FakeTelegram([Msg(1, text="ДТП на Ленина"), Msg(2)])
+    sleeps = []
+
+    async def fake_client(*args, **kwargs):
+        return tg
+
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+
+    async def no_model(*args, **kwargs):
+        raise AssertionError("the cycle must not wait for the model")
+
+    db.add_urgent_word("дтп")
+    monkeypatch.setattr(ai_filter, "classify_post", no_model)
+    monkeypatch.setattr(tg_parser, "get_tg_client", fake_client)
+    monkeypatch.setattr(jobs.asyncio, "sleep", record_sleep)
+    monkeypatch.setattr(jobs, "get_bot", lambda: object())
+    for name in ("TG_API_ID", "TG_API_HASH", "TG_PHONE"):
+        monkeypatch.setenv(name, "1")
+    real_init = tg_parser.TelegramParser.__init__
+
+    def init_with_max(self, *args, **kwargs):
+        kwargs["bot"] = FakeMax()
+        real_init(self, *args, **kwargs)
+    monkeypatch.setattr(tg_parser.TelegramParser, "__init__", init_with_max)
+    conn = sqlite3.connect(db.db_path)
+    conn.execute("INSERT INTO sources (id, folder_id, type, value, name) VALUES (41, 4, 'telegram', "
+                 "'https://t.me/chan', 'a')")
+    conn.commit()
+    conn.close()
+
+    asyncio.run(jobs.parse_telegram_and_save())
+
+    urgent = db.get_post_by_source_id("tg_chan_1")
+    assert (urgent["urgent_status"], urgent["urgent_word"]) == ("pending", "дтп")
+    assert db.get_post_by_source_id("tg_chan_2")["urgent_status"] == ""
+    assert sleeps == [2.0, 0, 0]          # the pause before the source, then no pause per post
+
+
 def test_duration_format():
     from scheduler import jobs
     assert jobs._duration(41.2) == "41s"
