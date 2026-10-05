@@ -39,6 +39,7 @@ class VKPost:
     media_urls: List[str] = None  # все медиа (фото + видео)
     source: str = "vk"
     video: Optional[dict] = None  # описание видео из вложения, качается позже (utils/vk_video.py)
+    text_raw: str = ""  # текст до очистки (posts.text_raw, #53)
 
     def __post_init__(self):
         if self.media_urls is None:
@@ -206,6 +207,7 @@ class VKParser:
             from utils.text_cleaner import clean_text, is_ad_post
             if is_ad_post(text):
                 return None
+            text_raw = text
             text = clean_text(text)
             if not text and not media_urls and not video:
                 return None
@@ -221,6 +223,7 @@ class VKParser:
                     image_url=image_url,
                     media_urls=media_urls,
                     video=video,
+                    text_raw=text_raw[:10000],
                 )
         except Exception as e:
             logger.error(f"Ошибка конвертации VK поста: {e}")

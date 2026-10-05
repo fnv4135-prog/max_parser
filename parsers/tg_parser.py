@@ -74,6 +74,7 @@ class TGPost:
     image_url: Optional[str]
     media_urls: List[str] = None
     source: str = "telegram"
+    text_raw: str = ""  # текст до очистки (posts.text_raw, #53)
 
     def __post_init__(self):
         if self.media_urls is None:
@@ -287,6 +288,7 @@ class TelegramParser:
             from utils.text_cleaner import clean_text, is_ad_post
             if is_ad_post(text):
                 return None
+            text_raw = text
             text = clean_text(text)
             title = text.split("\n")[0][:100] if text else "Медиа"
             url = f"https://t.me/{channel_username}/{message.id}"
@@ -322,7 +324,8 @@ class TelegramParser:
                 author_url=f"https://t.me/{channel_username}",
                 published_at=clock.to_utc(message.date) if message.date else None,
                 image_url=image_url,
-                media_urls=media_urls
+                media_urls=media_urls,
+                text_raw=text_raw[:10000],
             )
         except Exception as e:
             logger.error(f"Ошибка конвертации сообщения: {e}")
@@ -341,6 +344,7 @@ class TelegramParser:
             from utils.text_cleaner import clean_text, is_ad_post
             if is_ad_post(text):
                 return None
+            text_raw = text
             text = clean_text(text)
             title = text.split("\n")[0][:100] if text else "Альбом"
             url = f"https://t.me/{channel_username}/{first.id}"
@@ -380,7 +384,8 @@ class TelegramParser:
                 author_url=f"https://t.me/{channel_username}",
                 published_at=clock.to_utc(first.date) if first.date else None,
                 image_url=image_url,
-                media_urls=media_urls
+                media_urls=media_urls,
+                text_raw=text_raw[:10000],
             )
         except Exception as e:
             logger.error(f"Ошибка конвертации альбома: {e}")

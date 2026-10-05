@@ -207,6 +207,7 @@ class Database:
             self._migrate_autopilot(cursor)
             self._migrate_ai_model(cursor)
             self._migrate_ai_reject_reason(cursor)
+            self._migrate_text_raw(cursor)
             self._migrate_dedup(cursor)
             self._migrate_post_deletions(cursor)   # до склейки дублей: она удаляет посты
             self._migrate_posts_fingerprint(cursor)
@@ -322,7 +323,8 @@ class Database:
     def add_post(self, post_id: str, source: str, title: str, text: str,
                  url: str, author: str, image_url: str = None,
                  source_name: str = None, published_at: datetime = None,
-                 folder_id: int = None, media_urls: List[str] = None) -> bool:
+                 folder_id: int = None, media_urls: List[str] = None,
+                 text_raw: str = None) -> bool:
         with self.connect() as conn:
             cursor = conn.cursor()
             try:
@@ -340,10 +342,11 @@ class Database:
 
                 cursor.execute('''
                     INSERT OR IGNORE INTO posts 
-                    (post_id, source, source_name, title, text, url, author, image_url, media_urls, published_at, folder_id, fingerprint)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (post_id, source, source_name, title, text, url, author, image_url, media_urls, published_at,
+                     folder_id, fingerprint, text_raw)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (post_id, source, source_name, title, text, url, author, image_url,
-                      media_urls_json, published_at, folder_id, fingerprint))
+                      media_urls_json, published_at, folder_id, fingerprint, text_raw))
                 conn.commit()
                 return cursor.rowcount > 0
             except Exception as e:
@@ -706,6 +709,15 @@ class Database:
         columns = {row[1] for row in cursor.execute("PRAGMA table_info(posts)")}
         if "ai_reject_reason" not in columns:
             cursor.execute("ALTER TABLE posts ADD COLUMN ai_reject_reason TEXT")
+
+    def _migrate_text_raw(self, cursor):
+        """Текст поста как его отдал источник, до очистки (text - после).
+        Нужен, чтобы проверять правки очистителя на настоящих постах: старый и
+        новый очиститель на одном сыром тексте (#53, text_cleaner 2). Живёт
+        столько же, сколько пост. Так же устроено в news_parser."""
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(posts)")}
+        if "text_raw" not in columns:
+            cursor.execute("ALTER TABLE posts ADD COLUMN text_raw TEXT")
 
     def _migrate_dedup(self, cursor):
         """Отпечатки опубликованных постов - защита от повторной публикации
