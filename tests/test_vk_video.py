@@ -294,3 +294,19 @@ def test_failed_video_is_tried_again_after_a_day(monkeypatch):
     vk_video._failed_at["vk_-1_9"] -= vk_video.RETRY_AFTER_SECONDS + 1
     run(vk_video.attach(post(ref()), 1, "/m", vk_video.VideoStats(), downloader=dl))
     assert dl.calls == 2
+
+
+def test_repeats_are_counted_not_logged_one_by_one(parse_job, monkeypatch, caplog):
+    """#14: the VK cycle counts repeats in its summary line instead of one
+    [DEDUP] INFO line per repeat (tests/test_tg_cycle.py, the same for Telegram)."""
+    import logging
+    jobs, _ = parse_job
+    monkeypatch.setenv("VK_VIDEO_FOLDERS", "")
+    monkeypatch.setattr(jobs.db, "post_is_duplicate", lambda folder_id, text, **k: text.startswith("Пожар"))
+    _vk_source(1)
+    with caplog.at_level(logging.INFO):
+        run(jobs.parse_vk_and_save())
+    lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert not [line for line in lines if "[DEDUP]" in line]
+    [summary] = [line for line in lines if line.startswith("VK готово.")]
+    assert summary.endswith("пропущено: 2, из них повторов: 1")   # the video-only post is skipped too

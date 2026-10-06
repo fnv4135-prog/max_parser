@@ -379,3 +379,18 @@ def test_flood_streak_is_not_reset_by_a_network_failure(monkeypatch):
     conn.close()
     asyncio.run(jobs.parse_telegram_and_save())
     assert errors == ["tg"]
+
+
+def test_repeats_are_counted_not_logged_one_by_one(identity, monkeypatch, caplog):
+    """#14: one [DEDUP] line per repeat was 53% of the log on 06.10 (14 205 of
+    26 731 lines). Each repeat is DEBUG now; the count is in the summary line."""
+    from scheduler import jobs
+    monkeypatch.setattr(jobs.db, "post_is_duplicate", lambda folder_id, text, **k: text.startswith("Открыли"))
+    with caplog.at_level(logging.INFO):
+        _run_cycle(monkeypatch, [Msg(1, text="Открыли новый сквер на Ленина"),
+                                 Msg(2, text="Открыли новый мост через реку"),
+                                 Msg(3, text="Длинная новость. " * 300)])     # > 4000 chars: skipped, not a repeat
+    lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert not [line for line in lines if "[DEDUP]" in line]
+    [summary] = [line for line in lines if line.startswith("Telegram готово.")]
+    assert summary.endswith("пропущено: 3, из них повторов: 2")
