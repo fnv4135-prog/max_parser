@@ -163,6 +163,7 @@ async def parse_vk_and_save():
     async with VKParser(token, media_path=MEDIA_PATH_VK) as parser:
         new_count = 0
         skipped = 0
+        dups = 0              # [DEDUP] per post is DEBUG; the count goes to the summary line (#14)
         stop_hits = Counter()
         for i, src in enumerate(vk_sources):
             await asyncio.sleep(4.0)
@@ -208,8 +209,9 @@ async def parse_vk_and_save():
                         skipped += 1
                         continue
                     if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
-                        log.info(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
+                        log.debug(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
                         skipped += 1
+                        dups += 1
                         continue
                     if len(post.text or '') > 4000:
                         skipped += 1
@@ -244,7 +246,7 @@ async def parse_vk_and_save():
             except Exception as e:
                 log.error(f"VK парсинг источника {src['value']}: {e}")
 
-    log.info(f"VK готово. Добавлено: {new_count}, пропущено: {skipped}")
+    log.info(f"VK готово. Добавлено: {new_count}, пропущено: {skipped}, из них повторов: {dups}")
     if stop_hits:
         log.info(_stop_words_line("VK", stop_hits))
     if video_stats.line():
@@ -286,6 +288,7 @@ async def parse_telegram_and_save():
     ) as parser:
         new_count = 0
         skipped = 0
+        dups = 0              # [DEDUP] per post is DEBUG; the count goes to the summary line (#14)
         stop_hits = Counter()
         flood_streak = 0
         source_ids = {}
@@ -331,8 +334,9 @@ async def parse_telegram_and_save():
                         skipped += 1
                         continue
                     if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
-                        log.info(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
+                        log.debug(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
                         skipped += 1
+                        dups += 1
                         continue
                     if len(post.text or '') > 4000:
                         skipped += 1
@@ -362,7 +366,7 @@ async def parse_telegram_and_save():
             except Exception as e:
                 log.error(f"TG парсинг источника {src['value']}: {e}")
 
-    log.info(f"Telegram готово. Добавлено: {new_count}, пропущено: {skipped}")
+    log.info(f"Telegram готово. Добавлено: {new_count}, пропущено: {skipped}, из них повторов: {dups}")
     log.info(_tg_cycle_line(time.monotonic() - cycle_started, outcomes, parser.stats, new_posts,
                             source_seconds))
     if parser.invite_outcomes:
