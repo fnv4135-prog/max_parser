@@ -211,9 +211,9 @@ def register(dp: MaxDispatcher) -> None:
                     msg_mid,
                     "✍️ Введите текст подписи для этого канала.\n\n"
                     "Подпись добавляется в конец каждого поста.\n\n"
-                    "💡 Поддерживается HTML-форматирование:\n"
-                    "• <b>Жирный</b>, <i>курсив</i>\n"
-                    "• <a href=\"https://example.com\">Ссылки</a>\n"
+                    "💡 Форматирование - выделите текст в редакторе MAX:\n"
+                    "• <b>жирный</b>, <i>курсив</i>, <u>подчёркнутый</u>\n"
+                    "• ссылка на слове\n"
                     "• @username каналов",
                     attachments=[inline_keyboard(_sig_edit_kb(ch_db_id))],
                     format="html",
@@ -398,10 +398,10 @@ def register(dp: MaxDispatcher) -> None:
             if ch_db_id_str:
                 db.update_publish_channel_signature(int(ch_db_id_str), signature)
 
-            sig_preview = signature[:80] + "..." if len(signature) > 80 else signature
+            # Подпись целиком, как в канале: обрезка HTML ломала бы теги (#28).
             resp = await bot.send_message(
                 chat_id=chat_id,
-                text=f"✅ Подпись сохранена!\n\n📝 {sig_preview}",
+                text=f"✅ Подпись сохранена!\n\n📝 {signature}",
                 format="html",
             )
             confirm_mid = extract_mid(resp)

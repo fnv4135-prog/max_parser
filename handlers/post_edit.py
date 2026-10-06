@@ -509,7 +509,7 @@ def register(dp: MaxDispatcher) -> None:
             prompt = f"📝 Текущая подпись:\n{current_sig}\n\n✍️ Введите новую подпись:"
         else:
             prompt = ("✍️ Введите подпись для этого поста.\n\n"
-                      "💡 Поддерживается HTML-форматирование и ссылки.\n\n"
+                      "💡 Форматирование и ссылки - выделите текст в редакторе MAX.\n\n"
                       "По умолчанию используется подпись из настроек канала.")
 
         if msg_mid:
@@ -583,10 +583,12 @@ def register(dp: MaxDispatcher) -> None:
         if not in_state(user_id, PostEditStates.waiting_signature):
             return
 
-        signature = bot.extract_text(update).strip()
+        # Ссылки и выделения админа сохраняются, как у подписи канала (#28).
+        signature = bot.extract_text_with_markup(update).strip()
+        plain     = bot.extract_text(update).strip()
         chat_id   = bot.extract_chat_id(update) or user_id
 
-        if not signature:
+        if not plain:
             await bot.send_message(chat_id=chat_id, text="❌ Подпись не может быть пустой. Введите текст или нажмите «Стандартная подпись»:")
             return True
 
@@ -594,7 +596,7 @@ def register(dp: MaxDispatcher) -> None:
         user_custom_signature[user_id] = signature
         post = user_current_post.get(user_id)
 
-        sig_preview = signature[:50] + ("..." if len(signature) > 50 else "")
+        sig_preview = plain[:50] + ("..." if len(plain) > 50 else "")
         resp = await bot.send_message(
             chat_id=chat_id,
             text=f"✅ Подпись установлена!\n\n📝 {sig_preview}\n\nВыберите действие:",
