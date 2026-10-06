@@ -120,13 +120,17 @@ class Admin:
     def run(self, update):
         asyncio.run(self.dp._dispatch(update))
 
-    def say(self, text="", attachments=None):
+    def say(self, text="", attachments=None, markup=None):
+        """An admin's message; markup is MAX's formatting list, as MAX sends it."""
+        body = {"mid": self._next(), "text": text, "attachments": attachments or []}
+        if markup is not None:
+            body["markup"] = markup
         self.run({
             "update_type": "message_created",
             "message": {
                 "sender": {"user_id": ADMIN},
                 "recipient": {"chat_id": CHAT},
-                "body": {"mid": self._next(), "text": text, "attachments": attachments or []},
+                "body": body,
             },
         })
 

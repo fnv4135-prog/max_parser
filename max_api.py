@@ -619,56 +619,12 @@ class MaxBot:
         return update.get("message", {}).get("body", {}).get("text", "") or ""
 
     def extract_text_with_markup(self, update: Dict) -> str:
-        """
-        Извлекает текст с форматированием из update.
-        Конвертирует MAX markup в HTML теги.
-        Поддерживает: link, bold, italic.
-        """
-        body = update.get("message", {}).get("body", {})
-        text = body.get("text", "") or ""
-        markup = body.get("markup", [])
-
-        if not markup or not text:
-            return text
-
-        # Сортируем по позиции, обрабатываем с конца чтобы не сбивать индексы
-        # Группируем по позиции: один диапазон может иметь несколько атрибутов
-        from collections import defaultdict
-        ranges = defaultdict(dict)
-        for m in markup:
-            key = (m.get("from", 0), m.get("length", 0))
-            if m.get("type") == "link":
-                ranges[key]["url"] = m.get("url", "")
-            elif m.get("type") == "bold":
-                ranges[key]["bold"] = True
-            elif m.get("type") == "italic":
-                ranges[key]["italic"] = True
-
-        # Строим список замен (from, to, open_tag, close_tag)
-        replacements = []
-        for (start, length), attrs in ranges.items():
-            end = start + length
-            open_tag = ""
-            close_tag = ""
-            if "url" in attrs:
-                open_tag += f'<a href="{attrs["url"]}">'
-                close_tag = "</a>" + close_tag
-            if attrs.get("bold"):
-                open_tag += "<b>"
-                close_tag = "</b>" + close_tag
-            if attrs.get("italic"):
-                open_tag += "<i>"
-                close_tag = "</i>" + close_tag
-            if open_tag:
-                replacements.append((start, end, open_tag, close_tag))
-
-        # Применяем с конца
-        result = list(text)
-        for start, end, open_tag, close_tag in sorted(replacements, key=lambda x: -x[0]):
-            result.insert(end, close_tag)
-            result.insert(start, open_tag)
-
-        return "".join(result)
+        """Текст сообщения с форматированием админа как HTML для format="html"
+        (utils/max_markup.py, #28): отступы MAX в UTF-16, все типы MAX,
+        экранирование текста и ссылок."""
+        from utils.max_markup import markup_to_html
+        body = update.get("message", {}).get("body", {}) or {}
+        return markup_to_html(body.get("text", "") or "", body.get("markup"))
 
     def extract_callback_data(self, update: Dict) -> Optional[str]:
         """Извлекает payload из callback-кнопки."""
