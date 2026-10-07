@@ -259,6 +259,33 @@ class MaxBot:
     # Messages
     # ------------------------------------------------------------------
 
+    # MAX accepts an uploaded video and processes it afterwards; a message that
+    # uses it too early is refused with code "attachment.not.ready" (07.10: two
+    # plan posts lost at 07:00 UTC, #95). Waiting and resending the same
+    # attachments is what works; uploading again only makes the video newer.
+    # The community SDK (love-apples/maxapi) does the same: retries this code.
+    NOT_READY_WAITS = (2, 4, 8, 16)          # seconds between tries: 5 tries, up to 30 s
+
+    async def _message_request(self, method: str, params: Dict, body: Dict) -> Dict:
+        """POST/PUT /messages, waiting while MAX processes the attachments."""
+        waited = 0
+        for attempt, pause in enumerate((*self.NOT_READY_WAITS, None), start=1):
+            try:
+                result = await self._request(method, "/messages", params=params, json_body=body)
+            except MaxAPIError as e:
+                if e.code != "attachment.not.ready":
+                    raise
+                if pause is None:
+                    log.error(f"[MAX_NOT_READY] gave up: tries={attempt} waited={waited}s {method} {params}")
+                    raise
+                await asyncio.sleep(pause)
+                waited += pause
+                continue
+            if attempt > 1:
+                log.warning(f"[MAX_NOT_READY] sent after tries={attempt} waited={waited}s {method} {params}")
+            return result
+        raise AssertionError("unreachable")
+
     async def send_message(
         self,
         chat_id: int,
@@ -283,10 +310,8 @@ class MaxBot:
         if disable_link_preview:
             body["disable_link_preview"] = True
 
-        result = await self._request(
-            "POST", "/messages",
-            params={"chat_id": chat_id},
-            json_body=body,
+        result = await self._message_request(
+            "POST", params={"chat_id": chat_id}, body=body,
         )
         log.debug(f"[MAX] send_message → chat={chat_id}, mid={result.get('message',{}).get('body',{}).get('mid')}")
         return result
@@ -308,11 +333,7 @@ class MaxBot:
         if attachments:
             body["attachments"] = attachments
 
-        return await self._request(
-            "POST", "/messages",
-            params={"user_id": user_id},
-            json_body=body,
-        )
+        return await self._message_request("POST", params={"user_id": user_id}, body=body)
 
     async def edit_message(
         self,
@@ -329,11 +350,7 @@ class MaxBot:
         if attachments is not None:
             body["attachments"] = attachments
 
-        return await self._request(
-            "PUT", "/messages",
-            params={"message_id": message_id},
-            json_body=body,
-        )
+        return await self._message_request("PUT", params={"message_id": message_id}, body=body)
 
     async def delete_message(self, message_id: str) -> Dict:
         """DELETE /messages — удалить сообщение по message_id (query param).
