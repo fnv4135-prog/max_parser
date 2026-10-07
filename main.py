@@ -19,53 +19,17 @@
 """
 import asyncio
 import logging
-import os
 import sys
-import time
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Настраиваем логирование ДО импорта остальных модулей.
-# Время в логе - UTC явно, а не "время сервера, которое случайно UTC" (#14,
-# правило времени - docs/time.md): команды разбора лога режут его по UTC.
-logging.Formatter.converter = time.gmtime
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
-)
-os.makedirs("logs", exist_ok=True)
-_file_handler = logging.FileHandler("logs/bot_error.log", encoding="utf-8")
-_file_handler.setLevel(logging.INFO)
-_file_handler.setFormatter(logging.Formatter(
-    "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-))
-logging.getLogger().addHandler(_file_handler)
+# Логирование - ДО импорта остальных модулей (файлы, уровни, UTC: #14,
+# utils/logging_setup.py, docs/logging.md).
+from utils.logging_setup import setup_logging
 
-
-class _DropNoisyLines(logging.Filter):
-    """Убирает строки, которые лились построчно на каждое фото/видео и не
-    несли диагностической ценности - топили в потоке редкие полезные строки
-    того же логгера (например "TG видео слишком длинное"). Логгер при этом
-    остаётся на INFO, вырезается только конкретный текст сообщения, а не
-    весь источник целиком."""
-    _NOISY = ("[TG] Фото загружено, token получен",)
-
-    def filter(self, record):
-        msg = record.getMessage()
-        return not any(s in msg for s in self._NOISY)
-
-
-logging.getLogger("parsers.tg_parser").addFilter(_DropNoisyLines())
-
-# Построчный технический шум на каждую операцию (URL загрузки, чанки скачивания) -
-# самостоятельной диагностической ценности не несёт, реальные ошибки идут отдельным
-# уровнем ERROR и не гасятся. 20.08: до фикса эти два логгера вместе с построчным
-# шумом tg_parser выше давали ~93% объёма logs/bot_error.log и logs/bot.log.
-logging.getLogger("max_api").setLevel(logging.WARNING)
-logging.getLogger("telethon.client.downloads").setLevel(logging.WARNING)
+setup_logging()
 
 log = logging.getLogger(__name__)
 

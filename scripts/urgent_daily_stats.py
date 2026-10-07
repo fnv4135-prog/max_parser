@@ -3,7 +3,8 @@
 
 Запуск из папки бота (пути к логам относительные):
     cd /root/bots/max_parser && venv/bin/python scripts/urgent_daily_stats.py [ГГГГ-ММ-ДД]
-Без даты - вчерашний день (UTC). Логи хранятся неделю, старше не посчитать.
+Без даты - вчерашний день (UTC). Логи хранятся 14 дней (docs/logging.md),
+старше не посчитать. Читает bot.log: в bot_error.log с #14 только предупреждения.
 """
 import re, gzip, glob, sys, subprocess
 from collections import defaultdict
@@ -16,7 +17,7 @@ else:
         ["date", "-u", "-d", "yesterday", "+%Y-%m-%d"]
     ).decode().strip()
 
-files = ["logs/bot_error.log"] + sorted(glob.glob("logs/bot_error.log.*"))
+files = ["logs/bot.log"] + sorted(glob.glob("logs/bot.log.*"))
 pat = re.compile(r'^(\d{4}-\d{2}-\d{2}).*\[AI-фильтр\]\s+(?:post=\d+\s+)?([^:]+):\s+(OK|REJECT).*?\[срочные\]')
 
 counts = defaultdict(lambda: [0, 0])
