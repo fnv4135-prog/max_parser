@@ -14,7 +14,7 @@ import pytest
 sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from parsers.vk_parser import VKParser, VKPost  # noqa: E402
-from utils import vk_video  # noqa: E402
+from utils import video_rule, vk_video  # noqa: E402
 
 VIDEO = {"owner_id": -80040324, "id": 456324085, "access_key": "k3y", "duration": 53}
 
@@ -45,9 +45,9 @@ def run(coro):
 ])
 def test_switch(monkeypatch, value, folder, expected):
     if value is None:
-        monkeypatch.delenv("VK_VIDEO_FOLDERS", raising=False)
+        monkeypatch.delenv("VIDEO_FOLDERS", raising=False)
     else:
-        monkeypatch.setenv("VK_VIDEO_FOLDERS", value)
+        monkeypatch.setenv("VIDEO_FOLDERS", value)
     assert vk_video.enabled_for(folder) is expected
 
 
@@ -121,16 +121,16 @@ class Downloader:
 
 
 def test_disabled_folder_downloads_nothing_and_keeps_the_post(monkeypatch):
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "1")
-    p, dl, stats = post(ref()), Downloader(), vk_video.VideoStats()
+    monkeypatch.setenv("VIDEO_FOLDERS", "1")
+    p, dl, stats = post(ref()), Downloader(), video_rule.VideoStats()
     assert run(vk_video.attach(p, 3, "/media/vk", stats, downloader=dl)) is True
     assert dl.calls == 0 and p.media_urls == []
     assert stats.reasons["disabled"] == 1 and stats.dropped == 0
 
 
 def test_enabled_folder_attaches_the_file(monkeypatch):
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "1")
-    p, dl, stats = post(ref()), Downloader(), vk_video.VideoStats()
+    monkeypatch.setenv("VIDEO_FOLDERS", "1")
+    p, dl, stats = post(ref()), Downloader(), video_rule.VideoStats()
     assert run(vk_video.attach(p, 1, "/media/vk", stats, downloader=dl)) is True
     assert p.media_urls == [{"type": "video", "path": "/media/vk/x.mp4"}]
     assert p.image_url == "/media/vk/x.mp4"
@@ -138,15 +138,15 @@ def test_enabled_folder_attaches_the_file(monkeypatch):
 
 
 def test_video_of_three_minutes_is_downloaded(monkeypatch):
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "*")
+    monkeypatch.setenv("VIDEO_FOLDERS", "*")
     p, dl = post(ref(duration=180)), Downloader()
-    assert run(vk_video.attach(p, 1, "/media/vk", vk_video.VideoStats(), downloader=dl)) is True
+    assert run(vk_video.attach(p, 1, "/media/vk", video_rule.VideoStats(), downloader=dl)) is True
     assert dl.calls == 1 and p.media_urls
 
 
 def test_longer_video_drops_the_post_without_download(monkeypatch, caplog):
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "*")
-    p, dl, stats = post(ref(duration=181)), Downloader(), vk_video.VideoStats()
+    monkeypatch.setenv("VIDEO_FOLDERS", "*")
+    p, dl, stats = post(ref(duration=181)), Downloader(), video_rule.VideoStats()
     with caplog.at_level("INFO"):
         assert run(vk_video.attach(p, 1, "/media/vk", stats, downloader=dl)) is False
     assert dl.calls == 0 and stats.reasons["long"] == 1
@@ -155,8 +155,8 @@ def test_longer_video_drops_the_post_without_download(monkeypatch, caplog):
 
 
 def test_failed_download_drops_the_post(monkeypatch, caplog):
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "*")
-    p, stats = post(ref()), vk_video.VideoStats()
+    monkeypatch.setenv("VIDEO_FOLDERS", "*")
+    p, stats = post(ref()), video_rule.VideoStats()
     with caplog.at_level("WARNING"):
         assert run(vk_video.attach(p, 1, "/media/vk", stats, downloader=Downloader((None, "timeout")))) is False
     assert p.media_urls == []
@@ -166,11 +166,11 @@ def test_failed_download_drops_the_post(monkeypatch, caplog):
 
 @pytest.mark.parametrize("duration,result,downloads", [(53, (None, "timeout"), 1), (181, None, 0)])
 def test_dropped_post_is_not_logged_again_in_the_next_cycle(monkeypatch, caplog, duration, result, downloads):
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "*")
+    monkeypatch.setenv("VIDEO_FOLDERS", "*")
     dl = Downloader(result)
-    run(vk_video.attach(post(ref(duration=duration)), 1, "/m", vk_video.VideoStats(), downloader=dl))
+    run(vk_video.attach(post(ref(duration=duration)), 1, "/m", video_rule.VideoStats(), downloader=dl))
     caplog.clear()
-    stats = vk_video.VideoStats()
+    stats = video_rule.VideoStats()
     with caplog.at_level("INFO"):
         assert run(vk_video.attach(post(ref(duration=duration)), 1, "/m", stats, downloader=dl)) is False
     assert dl.calls == downloads and caplog.text == ""
@@ -246,7 +246,7 @@ def parse_job(monkeypatch):
 
 def test_each_video_is_downloaded_once_across_cycles(parse_job, monkeypatch):
     jobs, dl = parse_job
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "1")
+    monkeypatch.setenv("VIDEO_FOLDERS", "1")
     _vk_source(1)
     run(jobs.parse_vk_and_save())
     run(jobs.parse_vk_and_save())       # the same wall again
@@ -257,7 +257,7 @@ def test_each_video_is_downloaded_once_across_cycles(parse_job, monkeypatch):
 
 def test_video_only_post_is_dropped_when_video_is_off(parse_job, monkeypatch):
     jobs, dl = parse_job
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "")
+    monkeypatch.setenv("VIDEO_FOLDERS", "")
     _vk_source(1)
     run(jobs.parse_vk_and_save())
     assert dl.calls == 0
@@ -268,7 +268,7 @@ def test_video_only_post_is_dropped_when_video_is_off(parse_job, monkeypatch):
 def test_posts_whose_video_failed_are_not_saved_nor_retried_every_cycle(parse_job, monkeypatch):
     jobs, dl = parse_job
     dl.result = (None, "error: ERROR: [vk] Video only available to followers")
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "1")
+    monkeypatch.setenv("VIDEO_FOLDERS", "1")
     _vk_source(1)
     run(jobs.parse_vk_and_save())
     run(jobs.parse_vk_and_save())
@@ -279,8 +279,8 @@ def test_posts_whose_video_failed_are_not_saved_nor_retried_every_cycle(parse_jo
 
 def test_text_post_with_a_long_video_is_not_saved(parse_job, monkeypatch):
     jobs, dl = parse_job
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "*")
-    monkeypatch.setattr(vk_video, "MAX_SECONDS", 10)   # the test videos last 53 s
+    monkeypatch.setenv("VIDEO_FOLDERS", "*")
+    monkeypatch.setattr(video_rule, "MAX_SECONDS", 10)   # the test videos last 53 s
     _vk_source(1)
     run(jobs.parse_vk_and_save())
     assert dl.calls == 0
@@ -288,11 +288,11 @@ def test_text_post_with_a_long_video_is_not_saved(parse_job, monkeypatch):
 
 
 def test_failed_video_is_tried_again_after_a_day(monkeypatch):
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "*")
+    monkeypatch.setenv("VIDEO_FOLDERS", "*")
     dl = Downloader((None, "timeout"))
-    run(vk_video.attach(post(ref()), 1, "/m", vk_video.VideoStats(), downloader=dl))
-    vk_video._failed_at["vk_-1_9"] -= vk_video.RETRY_AFTER_SECONDS + 1
-    run(vk_video.attach(post(ref()), 1, "/m", vk_video.VideoStats(), downloader=dl))
+    run(vk_video.attach(post(ref()), 1, "/m", video_rule.VideoStats(), downloader=dl))
+    video_rule._failed_at["vk_-1_9"] -= video_rule.RETRY_AFTER_SECONDS + 1
+    run(vk_video.attach(post(ref()), 1, "/m", video_rule.VideoStats(), downloader=dl))
     assert dl.calls == 2
 
 
@@ -301,7 +301,7 @@ def test_repeats_are_counted_not_logged_one_by_one(parse_job, monkeypatch, caplo
     [DEDUP] INFO line per repeat (tests/test_tg_cycle.py, the same for Telegram)."""
     import logging
     jobs, _ = parse_job
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "")
+    monkeypatch.setenv("VIDEO_FOLDERS", "")
     monkeypatch.setattr(jobs.db, "post_is_duplicate", lambda folder_id, text, **k: text.startswith("Пожар"))
     _vk_source(1)
     with caplog.at_level(logging.INFO):

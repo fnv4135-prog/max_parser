@@ -1,5 +1,6 @@
 import sqlite3
 import json
+import os
 import logging
 from contextlib import contextmanager
 
@@ -2130,6 +2131,36 @@ class Database:
         with self.connect() as conn:
             conn.execute("DELETE FROM scheduled_posts WHERE folder_id=? AND status='pending'", (folder_id,))
             conn.commit()
+
+    def referenced_media_files(self) -> set:
+        """Имена файлов (basename) медиа, на которые ещё ссылается пост в базе
+        или слот плана. Очистка диска их не трогает, сколько бы им ни было
+        дней: пост из плана не должен уйти без своего видео (#96)."""
+        names = set()
+
+        def collect(value):
+            if isinstance(value, dict):
+                collect(value.get("path"))
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+            elif isinstance(value, str) and value:
+                if value.startswith(("[", "{")):
+                    try:
+                        collect(json.loads(value))
+                    except ValueError:
+                        pass
+                elif "://" not in value:
+                    names.add(os.path.basename(value))
+
+        with self.connect() as conn:
+            for query in ("SELECT image_url, media_urls FROM posts",
+                          "SELECT image_url, media_list FROM scheduled_posts WHERE status = 'pending'"):
+                for row in conn.execute(query):
+                    for value in row:
+                        collect(value)
+        names.discard("")
+        return names
 
     def update_scheduled_text(self, scheduled_id: int, text: str, text_markup: str = None) -> None:
         """Новый текст слота. Разметка пишется всегда вместе с текстом: старая

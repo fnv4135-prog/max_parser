@@ -21,7 +21,7 @@ from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import Channel, Message, DocumentAttributeVideo, InputPeerChannel
 
 from database import db
-from utils import clock
+from utils import clock, video_rule
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,9 @@ class TGPost:
             self.media_urls = [self.image_url] if self.image_url else []
 
 
+ALBUM_MEDIA_LIMIT = 10        # вложений в одном сообщении MAX
+
+
 @dataclass
 class TgCycleStats:
     """Счётчики одного цикла Telegram (#23) для строки [TG_CYCLE]."""
@@ -136,6 +139,11 @@ class TelegramParser:
         # flood | waiting | network; за один цикл (#38)
         self.invite_outcomes: dict = {}
         self.stats = TgCycleStats()
+        # Видео по правилу utils/video_rule.py (#96): включены ли для папки
+        # текущего источника (ставит задача перед чтением источника) и итог
+        # цикла строкой [TG_VIDEO].
+        self.videos_on = True
+        self.video_stats = video_rule.VideoStats("TG_VIDEO")
         # исход последнего get_channel_posts: ok | waiting | flood | dead |
         # not_member | network | other (#23)
         self.outcome: Optional[str] = None
@@ -216,32 +224,33 @@ class TelegramParser:
         logger.error(f"[TG] Неожиданная структура payload: {payload}")
         return None
 
-    async def _download_message_video(self, message, post_id: str, idx: int = 0,
-                                       max_duration: int = 90, max_size_mb: int = 50) -> Optional[str]:
-        """Скачивает видео из TG-сообщения локально. Возвращает путь или None."""
-        if not message.video and not (
-            message.document and getattr(message.document, 'mime_type', '').startswith('video')
-        ):
-            return None
+    @staticmethod
+    def _is_video(message) -> bool:
+        """Видео поста. Видеостикер (webm) - не видео поста, его не качаем."""
+        if getattr(message, 'sticker', None):
+            return False
+        return bool(message.video or (
+            message.document and (getattr(message.document, 'mime_type', '') or '').startswith('video')))
+
+    @staticmethod
+    def _complete(path: str, expected: Optional[int]) -> bool:
+        """Файл скачан целиком: размер как у Telegram, а если размер неизвестен -
+        не меньше 50 КБ (так отбрасывались огрызки до #96)."""
+        size = os.path.getsize(path)
+        return size >= expected if expected else size >= 50 * 1024
+
+    async def _download_message_video(self, message, post_id: str, idx: int = 0) -> tuple:
+        """Скачивает видео из TG-сообщения. (путь или None, причина):
+        ok, cached, long, too_big, incomplete, error."""
+        video = message.video or message.document
+        duration = next((attr.duration for attr in getattr(video, 'attributes', [])
+                         if isinstance(attr, DocumentAttributeVideo)), None)
+        size = getattr(video, 'size', None)
+        if duration and duration > video_rule.MAX_SECONDS:
+            return None, f"long {int(duration)}s"
+        if size and size > video_rule.TG_MAX_MB * 1024 * 1024:
+            return None, f"too_big {size // 1024 // 1024}MB"
         try:
-            video = message.video or message.document
-            if not video:
-                return None
-
-            duration = None
-            for attr in getattr(video, 'attributes', []):
-                if isinstance(attr, DocumentAttributeVideo):
-                    duration = attr.duration
-                    break
-
-            size = getattr(video, 'size', None)
-            if duration and duration > max_duration:
-                logger.info(f"TG видео слишком длинное: {int(duration)}с > {max_duration}с")
-                return None
-            if size and size > max_size_mb * 1024 * 1024:
-                logger.info(f"TG видео слишком большое: {size // 1024 // 1024}MB > {max_size_mb}MB")
-                return None
-
             save_dir = self.video_path or self.media_path or "media/telegram_video"
             Path(save_dir).mkdir(parents=True, exist_ok=True)
 
@@ -251,7 +260,12 @@ class TelegramParser:
                 if f.startswith(file_hash)
             ), None)
             if existing:
-                return os.path.abspath(existing)
+                if self._complete(existing, size):
+                    return os.path.abspath(existing), "cached"
+                try:
+                    os.remove(existing)         # огрызок прошлой прерванной загрузки: качаем заново
+                except OSError:
+                    pass
 
             file_prefix = os.path.join(save_dir, file_hash)
             logger.info(f"TG: скачиваю видео {int(duration or 0)}с для {post_id}...")
@@ -261,23 +275,49 @@ class TelegramParser:
             finally:
                 self.stats.videos += 1
                 self.stats.video_seconds += time.monotonic() - started
-            if downloaded:
-                actual_size = os.path.getsize(downloaded)
-                if actual_size < 50 * 1024:
-                    logger.warning(
-                        f"TG видео для {post_id} скачалось не полностью "
-                        f"({actual_size} байт < 50KB) -- отбрасываем, удаляем огрызок"
-                    )
-                    try:
-                        os.remove(downloaded)
-                    except OSError:
-                        pass
-                    return None
-                logger.info(f"TG: видео скачано {os.path.basename(downloaded)}")
-                return os.path.abspath(downloaded)
+            if not downloaded:
+                return None, "no_file"
+            if not self._complete(downloaded, size):
+                size_left = os.path.getsize(downloaded)
+                try:
+                    os.remove(downloaded)       # огрызок: не оставляем на диске
+                except OSError:
+                    pass
+                return None, f"incomplete {size_left}B"
+            return os.path.abspath(downloaded), "ok"
         except Exception as e:
-            logger.warning(f"Не удалось скачать TG видео: {e}")
-        return None
+            return None, f"error: {type(e).__name__}: {str(e)[:80]}"
+
+    async def _attach_videos(self, post_id: str, messages: list) -> Optional[list]:
+        """Видео поста по общему правилу (utils/video_rule.py, #96).
+
+        [] - видео нет или выключены для папки: пост берётся без них;
+        список вложений - все видео прикрепились;
+        None - видео было, а прикрепить его не вышло: пост не берём."""
+        videos = [m for m in messages if self._is_video(m)]
+        if not videos:
+            return []
+        if not self.videos_on:
+            self.video_stats.add("disabled")
+            return []
+        now = time.time()
+        if video_rule.failed_recently(post_id, now):
+            self.video_stats.add("failed_before")
+            return None
+        attached = []
+        for idx, message in enumerate(messages):
+            if not self._is_video(message):
+                continue
+            path, reason = await self._download_message_video(message, post_id, idx)
+            self.video_stats.add(reason.split(" ")[0])
+            if not path:
+                video_rule.remember_failed(post_id, now)
+                self.video_stats.dropped += 1
+                level = logging.INFO if reason.startswith("long") else logging.WARNING
+                logger.log(level, f"[TG_VIDEO] {post_id}: {reason}, post dropped")
+                return None
+            attached.append({'type': 'video', 'path': path})
+        return attached
 
     async def _message_to_post(self, message: Message, channel_name: str, channel_username: str) -> Optional[TGPost]:
         try:
@@ -294,6 +334,12 @@ class TelegramParser:
             url = f"https://t.me/{channel_username}/{message.id}"
             post_id = f"tg_{channel_username}_{message.id}"
 
+            # Видео - первым: пост без своего видео не берётся, и тогда фото
+            # не нужно ни скачивать, ни загружать в MAX (#96).
+            videos = await self._attach_videos(post_id, [message])
+            if videos is None:
+                return None
+
             media_urls = []
 
             # Фото
@@ -303,12 +349,9 @@ class TelegramParser:
                     media_urls.append(token)
                 else:
                     logger.warning(f"Не удалось получить фото для поста {post_id}")
-
-            # Видео
-            if message.video or (message.document and getattr(message.document, 'mime_type', '').startswith('video')):
-                video_path = await self._download_message_video(message, post_id, 0)
-                if video_path:
-                    media_urls.append({'type': 'video', 'path': video_path})
+            media_urls += videos
+            if not text and not media_urls:
+                return None                     # ни текста, ни медиа: показывать нечего
 
             image_url = None
             if media_urls:
@@ -350,22 +393,20 @@ class TelegramParser:
             url = f"https://t.me/{channel_username}/{first.id}"
             post_id = f"tg_{channel_username}_{first.id}"
 
+            # Все видео альбома - первыми: не прикрепилось хоть одно - пост не
+            # берём, и фото тогда не трогаем (#96, решение 07.10).
+            videos = await self._attach_videos(post_id, messages)
+            if videos is None:
+                return None
+
             media_urls = []
 
-            # Фото из всех сообщений альбома (до 9 — оставляем место для видео)
-            for msg in messages[:9]:
-                if msg.photo:
-                    token = await self._download_and_upload_photo(msg, channel_username)
-                    if token:
-                        media_urls.append(token)
-
-            # Видео из альбома — первое найденное
-            for i, msg in enumerate(messages):
-                if msg.video or (msg.document and getattr(msg.document, 'mime_type', '').startswith('video')):
-                    video_path = await self._download_message_video(msg, post_id, i)
-                    if video_path:
-                        media_urls.append({'type': 'video', 'path': video_path})
-                    break
+            # Фото альбома - сколько влезает рядом с видео (в сообщении MAX до 10 вложений)
+            for msg in [m for m in messages if m.photo][:max(0, ALBUM_MEDIA_LIMIT - len(videos))]:
+                token = await self._download_and_upload_photo(msg, channel_username)
+                if token:
+                    media_urls.append(token)
+            media_urls += videos
 
             if not text and not media_urls:
                 return None

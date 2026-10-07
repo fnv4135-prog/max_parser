@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 os.environ["ADMIN_ID"] = "1"
-for _switch in ("VK_VIDEO_FOLDERS", "PHOTO_PRELOAD_FOLDERS"):
+for _switch in ("VIDEO_FOLDERS", "VK_VIDEO_FOLDERS", "PHOTO_PRELOAD_FOLDERS"):
     os.environ[_switch] = ""                # load_dotenv does not override what is set
 _workdir = tempfile.mkdtemp(prefix="max_parser_tests_")
 os.chdir(_workdir)
@@ -39,8 +39,8 @@ def clean_state_and_db():
     for name, value in vars(state).items():
         if name.startswith("user_") and isinstance(value, dict):
             value.clear()
-    from utils import media_preload, post_sender, vk_video
-    vk_video._failed_at.clear()
+    from utils import media_preload, post_sender, video_rule
+    video_rule._failed_at.clear()
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
     conn = sqlite3.connect(Database().db_path)

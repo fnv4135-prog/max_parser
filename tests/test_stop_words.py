@@ -25,7 +25,7 @@ def test_summary_line_lists_words_by_count():
 
 def test_vk_cycle_counts_the_post_cut_by_a_stop_word(request, monkeypatch, caplog):
     parse_job_module, _ = request.getfixturevalue("parse_job")
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "")
+    monkeypatch.setenv("VIDEO_FOLDERS", "")
     db.add_stop_word("пожар")
     _vk_source(1)
     with caplog.at_level(logging.INFO):
@@ -36,7 +36,7 @@ def test_vk_cycle_counts_the_post_cut_by_a_stop_word(request, monkeypatch, caplo
 
 def test_no_summary_line_without_hits(request, monkeypatch, caplog):
     parse_job_module, _ = request.getfixturevalue("parse_job")
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "")
+    monkeypatch.setenv("VIDEO_FOLDERS", "")
     _vk_source(1)
     with caplog.at_level(logging.INFO):
         asyncio.run(parse_job_module.parse_vk_and_save())
