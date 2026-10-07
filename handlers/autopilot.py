@@ -7,11 +7,13 @@ from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, show_main, city_button, city_kb
 from database import db
 from utils import clock
+from utils.message_text import admin_text, dump_markup, render
 from state import (
     AutopilotStates, set_state, clear_state, in_state, user_autopilot_folder, user_editing_scheduled_id,
 )
 
 log = logging.getLogger(__name__)
+REVIEW_PREVIEW_CHARS = 800   # сколько текста слота видно на экране плана
 # ---------------------------------------------------------------------------
 # Клавиатуры
 # ---------------------------------------------------------------------------
@@ -200,13 +202,7 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
     sched_msk = clock.to_msk(sched_time)
     time_str  = sched_msk.strftime("%H:%M")
 
-    text_preview = (sch.get('text') or '')[:800]
-    nav_text = (
-        f"<b>{fname}</b> — пост {index + 1}/{total}\n"
-        f"Слот: {time_str}\n\n"
-        f"{text_preview}"
-        f"{'...' if len(sch.get('text') or '') > 800 else ''}"
-    )
+    nav_text = _review_text(sch, fname, index, total, time_str)
 
     post       = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
     media_urls = []
@@ -231,6 +227,14 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
     new_mid = extract_mid(resp)
     if new_mid:
         user_main_msg_id[chat_id] = new_mid
+
+
+def _review_text(sch: dict, fname: str, index: int, total: int, time_str: str) -> str:
+    """Экран слота плана: текст слота с форматированием админа, первые 800
+    символов, экранирован (#91, #92)."""
+    return render(sch.get('text'), sch.get('text_markup'),
+                  before=f"<b>{fname}</b> — пост {index + 1}/{total}\nСлот: {time_str}\n\n",
+                  max_visible=REVIEW_PREVIEW_CHARS)
 
 
 async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: str, cb_prefix: str = "ap") -> None:
@@ -261,13 +265,7 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
     sched_msk = clock.to_msk(sched_time)
     time_str  = sched_msk.strftime("%H:%M")
 
-    text_preview = (sch.get('text') or '')[:800]
-    nav_text = (
-        f"<b>{fname}</b> — пост {index + 1}/{total}\n"
-        f"Слот: {time_str}\n\n"
-        f"{text_preview}"
-        f"{'...' if len(sch.get('text') or '') > 800 else ''}"
-    )
+    nav_text = _review_text(sch, fname, index, total, time_str)
 
     post       = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
     media_urls = []
@@ -772,6 +770,7 @@ def register(dp: MaxDispatcher) -> None:
             text=replacement.get('text'),
             image_url=replacement.get('image_url'),
             media_list=replacement.get('media_urls'),
+            text_markup=replacement.get('text_markup'),
         )
         if old_post_id and old_post_id != replacement['id']:
             try:
@@ -834,7 +833,7 @@ def register(dp: MaxDispatcher) -> None:
 
         set_state(user_id, AutopilotStates.waiting_edit_text)
 
-        prompt_text = f"{(current.get('text') or '')[:3500]}"
+        prompt_text = render(current.get('text'), current.get('text_markup'), max_visible=3500)
         prompt_kb = [[
             btn_callback("Отмена", f"{cb_prefix}_edit_cancel|{scheduled_id}|{folder_id}|{index}|{date_str}")
         ]]
@@ -950,7 +949,7 @@ def register(dp: MaxDispatcher) -> None:
         if not in_state(user_id, AutopilotStates.waiting_edit_text):
             return
 
-        text    = (bot.extract_text(update) or "").strip()
+        text, markup = admin_text(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         data         = user_editing_scheduled_id.pop(user_id, {})
@@ -966,7 +965,7 @@ def register(dp: MaxDispatcher) -> None:
             return True
 
         try:
-            db.update_scheduled_text(scheduled_id, text)
+            db.update_scheduled_text(scheduled_id, text, dump_markup(markup))
         except Exception as e:
             log.error(f"[AP_FSM] Ошибка UPDATE: {e}")
             return True

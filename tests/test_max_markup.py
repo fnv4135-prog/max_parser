@@ -163,6 +163,8 @@ def test_any_markup_gives_well_nested_html_with_the_same_text():
 def test_maxbot_reads_markup_from_the_update():
     update = {"message": {"body": {"text": "abc", "markup": [{"type": "underline", "from": 0, "length": 3}]}}}
     assert MaxBot.extract_text_with_markup(None, update) == "<u>abc</u>"
+    padded = {"message": {"body": {"text": "  abc \n", "markup": [{"type": "underline", "from": 2, "length": 3}]}}}
+    assert MaxBot.extract_text_with_markup(None, padded) == "<u>abc</u>"     # stripped, the range kept on "abc"
 
 
 @pytest.fixture

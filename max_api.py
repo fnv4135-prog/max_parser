@@ -26,8 +26,26 @@ log = logging.getLogger(__name__)
 
 BASE_URL = "https://platform-api2.max.ru"
 
-# Лимит текста MAX (символов)
-MAX_TEXT_LIMIT = 4000
+# Лимит текста MAX
+MAX_TEXT_LIMIT = 4000   # UTF-16 units of `text`, HTML included (checked 07.10, utils/message_text.py)
+
+
+def _fit_text(text: str) -> str:
+    """Last line of defence: post texts are fitted by utils/message_text.render,
+    so an over-long text here is a bug in the caller. It is logged and cut by
+    UTF-16 units (MAX's unit), not by Python characters, which let texts with
+    emoji through the old check and MAX refused them with 400."""
+    if len(text) * 2 <= MAX_TEXT_LIMIT or len(text.encode("utf-16-le")) // 2 <= MAX_TEXT_LIMIT:
+        return text
+    units, cut = 0, 0
+    for i, ch in enumerate(text):
+        units += 2 if ord(ch) > 0xFFFF else 1
+        if units > MAX_TEXT_LIMIT:
+            cut = i
+            break
+    log.error(f"[MAX] text over {MAX_TEXT_LIMIT} UTF-16 units ({len(text.encode('utf-16-le')) // 2}), "
+              f"cut; the caller should fit it: {text[:60]!r}")
+    return text[:cut]
 MAX_CAPTION_LIMIT = 4000  # caption = тот же text в MAX, нет отдельного лимита
 
 
@@ -256,7 +274,7 @@ class MaxBot:
         Возвращает объект message с полем message.body.mid (message_id).
         """
         body: Dict[str, Any] = {
-            "text": text[:MAX_TEXT_LIMIT],
+            "text": _fit_text(text),
             "format": format,
             "notify": notify,
         }
@@ -283,7 +301,7 @@ class MaxBot:
     ) -> Dict:
         """POST /messages с user_id вместо chat_id."""
         body: Dict[str, Any] = {
-            "text": text[:MAX_TEXT_LIMIT],
+            "text": _fit_text(text),
             "format": format,
             "notify": notify,
         }
@@ -305,7 +323,7 @@ class MaxBot:
     ) -> Dict:
         """PUT /messages — редактировать сообщение."""
         body: Dict[str, Any] = {
-            "text": text[:MAX_TEXT_LIMIT],
+            "text": _fit_text(text),
             "format": format,
         }
         if attachments is not None:
@@ -623,8 +641,8 @@ class MaxBot:
         (utils/max_markup.py, #28): отступы MAX в UTF-16, все типы MAX,
         экранирование текста и ссылок."""
         from utils.max_markup import markup_to_html
-        body = update.get("message", {}).get("body", {}) or {}
-        return markup_to_html(body.get("text", "") or "", body.get("markup"))
+        from utils.message_text import admin_text
+        return markup_to_html(*admin_text(update))      # stripped, ranges kept on their letters
 
     def extract_callback_data(self, update: Dict) -> Optional[str]:
         """Извлекает payload из callback-кнопки."""

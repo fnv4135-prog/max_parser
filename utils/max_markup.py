@@ -19,6 +19,7 @@ Text and URLs are escaped; tags are always properly nested (a range that
 crosses another one is closed and reopened). An unknown type keeps its text
 and is logged, so a new MAX style is seen instead of silently lost.
 """
+import bisect
 import html
 import logging
 
@@ -54,11 +55,9 @@ def _utf16_starts(text: str) -> list[int]:
 
 
 def _py_index(starts: list[int], unit: int) -> int:
-    """First character that starts at or after this UTF-16 offset."""
-    for i, start in enumerate(starts):
-        if start >= unit:
-            return i
-    return len(starts) - 1
+    """First character that starts at or after this UTF-16 offset (starts is
+    sorted: a binary search, so long texts with many ranges stay fast)."""
+    return min(bisect.bisect_left(starts, unit), len(starts) - 1)
 
 
 def _tags_for(element: dict) -> tuple[str, str] | None:

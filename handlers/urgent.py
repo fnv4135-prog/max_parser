@@ -9,14 +9,17 @@
 27.07.2026. "Далее" помечает пост skipped и переходит к следующему; отдельной
 кнопки "Пропустить" больше нет -- она объединена с "Далее".
 """
+import html
 import logging
 from max_api import MaxDispatcher, btn_callback, inline_keyboard
 from handlers._kb import is_admin, extract_mid, show_main
 from database import db
 from state import set_state, clear_state, in_state, UrgentStates, user_editing_urgent_id
 from utils.delete_utils import delete_message_later
+from utils.message_text import admin_text, dump_markup, render
 
 log = logging.getLogger(__name__)
+URGENT_PREVIEW_CHARS = 900   # сколько текста срочной видно на экране
 _DEFAULT_URGENT_WORDS = [
     "дтп", "авария", "пожар", "чс", "срочно", "экстренно",
     "взрыв", "эвакуация", "погиб", "задержан", "обрушение",
@@ -64,16 +67,15 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
 
     folder = db.get_folder_by_id(post.get('folder_id'))
     city   = folder['name'] if folder else 'Неизвестный город'
-    text_preview = (post.get('text') or '')[:900]
     urgent_word  = post.get('urgent_word', '')
     total = db.get_urgent_count()
 
-    nav_text = (
-        f"<b>СРОЧНАЯ</b> — {city}\n\n"
-        f"{text_preview}"
-        f"{'...' if len(post.get('text') or '') > 900 else ''}\n\n"
-        f"Ключевое слово: <b>{urgent_word}</b>\n"
-        f"Всего в очереди: {total}"
+    # Текст экранирован, форматирование админа видно, первые 900 символов (#91, #92).
+    nav_text = render(
+        post.get('text'), post.get('text_markup'),
+        before=f"<b>СРОЧНАЯ</b> — {city}\n\n",
+        after=f"\n\nКлючевое слово: <b>{html.escape(urgent_word or '')}</b>\nВсего в очереди: {total}",
+        max_visible=URGENT_PREVIEW_CHARS,
     )
 
     kb_att = inline_keyboard(_urgent_kb(post['id']))
@@ -281,7 +283,7 @@ def register(dp: MaxDispatcher) -> None:
 
         set_state(user_id, UrgentStates.waiting_edit_text)
 
-        prompt_text = f"{(post.get('text') or '')[:3500]}"
+        prompt_text = render(post.get('text'), post.get('text_markup'), max_visible=3500)
         prompt_kb = [[
             btn_callback("Отмена", f"urg_edit_cancel|{post_id}")
         ]]
@@ -338,7 +340,7 @@ def register(dp: MaxDispatcher) -> None:
         if not in_state(user_id, UrgentStates.waiting_edit_text):
             return
 
-        text    = (bot.extract_text(update) or "").strip()
+        text, markup = admin_text(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         data       = user_editing_urgent_id.pop(user_id, {})
@@ -351,7 +353,7 @@ def register(dp: MaxDispatcher) -> None:
             return True
 
         try:
-            db.update_post_text(post_id, text)
+            db.update_post_text(post_id, text, dump_markup(markup))
         except Exception as e:
             log.error(f"[URGENT_FSM] Ошибка UPDATE: {e}")
             return True

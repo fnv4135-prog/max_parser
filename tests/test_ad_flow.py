@@ -18,9 +18,12 @@ import handlers.ad as ad
 from fakes import CHAT, Admin, FakeBot, labels, payloads, photo, set_msk_now
 
 
+BOLD = [{"type": "strong", "from": 0, "length": 6}]   # the admin made "Скидки" bold in the MAX editor
+
+
 def reach_preview(admin, signature=False):
     admin.say("/ad")
-    admin.say("<b>Скидки</b> до конца недели")
+    admin.say("Скидки до конца недели", markup=BOLD)
     admin.say(attachments=[photo("tok-1")])
     admin.press("ad_media_done")
     admin.press("ad_city|1")
@@ -110,12 +113,13 @@ def test_schedule_through_calendar_stores_utc_and_preview_text(monkeypatch):
 
     conn = sqlite3.connect(ad.db.db_path)
     rows = conn.execute(
-        "SELECT channel_ids, scheduled_at, text, is_ad, signature, media_list FROM scheduled_posts ORDER BY id"
+        "SELECT channel_ids, scheduled_at, text, is_ad, signature, media_list, text_markup FROM scheduled_posts ORDER BY id"
     ).fetchall()
     conn.close()
     assert [json.loads(r[0]) for r in rows] == [["-501"], ["-502"]]
     assert all(r[1] == "2026-10-05 12:30:00" for r in rows)      # 15:30 MSK = 12:30 UTC
-    assert all(r[2] == "<b>Скидки</b> до конца недели" for r in rows)
+    assert all(r[2] == "Скидки до конца недели" for r in rows)          # plain text ...
+    assert all(json.loads(r[6]) == BOLD for r in rows)                   # ... and the admin's formatting (#92)
     assert all(r[3] == 1 and r[4] is None for r in rows)
     assert json.loads(rows[0][5]) == [{"type": "image", "file_id": "tok-1"}]
     assert not bot.sends_to(-501)                               # nothing published yet
@@ -281,6 +285,12 @@ def test_calendar_does_not_go_back_before_the_current_month():
 
 
 def test_compose_text_cuts_the_text_not_the_signature():
-    text = ad.compose_text("x" * 5000, "Подпись")
-    assert len(text) == ad.TEXT_LIMIT
-    assert text.endswith("\n\nПодпись")
+    from utils.message_text import LIMIT, size
+    text = ad.compose_text("x" * 5000, None, "Подпись")
+    assert size(text) == LIMIT
+    assert text.endswith("…\n\nПодпись")
+
+
+def test_typed_tags_are_text_now():
+    """#91: tags typed by hand are shown as typed; formatting comes from the MAX editor."""
+    assert ad.compose_text("Рекл<b>ама & скидки", None, None) == "Рекл&lt;b&gt;ама &amp; скидки"

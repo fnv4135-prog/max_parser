@@ -17,6 +17,7 @@ from state import (
     user_target_folder, user_editing_channel,
 )
 from utils.delete_utils import delete_message_later
+from utils.message_text import signature_too_long
 
 log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
@@ -388,9 +389,14 @@ def register(dp: MaxDispatcher) -> None:
 
         # FSM: ввод подписи канала
         if in_state(user_id, ChannelStates.waiting_signature):
-            signature = bot.extract_text_with_markup(update).strip()
+            signature = bot.extract_text_with_markup(update)
             log.info(f"[SIG] raw body: {update.get('message',{}).get('body',{})}")
             chat_id   = bot.extract_chat_id(update) or user_id
+
+            problem = signature_too_long(signature)
+            if problem:                      # state is kept: the admin sends a shorter one
+                await bot.send_message(chat_id=chat_id, text=problem)
+                return True
 
             ch_db_id_str = user_editing_channel.pop(user_id, None)
             clear_state(user_id)

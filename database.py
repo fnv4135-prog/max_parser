@@ -208,6 +208,7 @@ class Database:
             self._migrate_ai_model(cursor)
             self._migrate_ai_reject_reason(cursor)
             self._migrate_text_raw(cursor)
+            self._migrate_text_markup(cursor)
             self._migrate_dedup(cursor)
             self._migrate_post_deletions(cursor)   # до склейки дублей: она удаляет посты
             self._migrate_posts_fingerprint(cursor)
@@ -429,6 +430,7 @@ class Database:
                     text=replacement.get('text'),
                     image_url=replacement.get('image_url'),
                     media_list=replacement.get('media_urls'),
+                    text_markup=replacement.get('text_markup'),
                 )
             else:
                 with self.connect() as conn2:
@@ -720,6 +722,16 @@ class Database:
         columns = {row[1] for row in cursor.execute("PRAGMA table_info(posts)")}
         if "text_raw" not in columns:
             cursor.execute("ALTER TABLE posts ADD COLUMN text_raw TEXT")
+
+    def _migrate_text_markup(self, cursor):
+        """Форматирование админа к тексту поста: разметка MAX (JSON, отступы в
+        UTF-16) - в posts (правка срочной) и scheduled_posts (правка в плане,
+        реклама, отложенная публикация). Пусто - текст простой. HTML из текста
+        и разметки собирает utils/message_text.py при отправке и показе (#92)."""
+        for table in ("posts", "scheduled_posts"):
+            columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+            if "text_markup" not in columns:
+                cursor.execute(f"ALTER TABLE {table} ADD COLUMN text_markup TEXT")
 
     def _migrate_dedup(self, cursor):
         """Отпечатки опубликованных постов - защита от повторной публикации
@@ -1479,19 +1491,21 @@ class Database:
         return result
 
     def update_scheduled_post(self, scheduled_id: int, post_id: int,
-                               text: str, image_url: str, media_list):
+                               text: str, image_url: str, media_list, text_markup: str = None):
+        """Другой пост в слоте плана: текст и его разметка (#92) - вместе."""
         import json as _json
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE scheduled_posts
-                SET post_id = ?, text = ?, image_url = ?, media_list = ?
+                SET post_id = ?, text = ?, image_url = ?, media_list = ?, text_markup = ?
                 WHERE id = ?
             """, (
                 post_id,
                 text,
                 image_url,
                 _json.dumps(media_list) if isinstance(media_list, list) else media_list,
+                text_markup,
                 scheduled_id
             ))
             conn.commit()
@@ -1778,15 +1792,19 @@ class Database:
                            scheduled_at: datetime, text: str = None,
                            image_url: str = None, video_url: str = None,
                            signature: str = None, is_ad: int = 0,
-                           folder_id: int = None, media_list: str = None) -> int:
+                           folder_id: int = None, media_list: str = None,
+                           text_markup: str = None) -> int:
+        """text - простой текст, text_markup - разметка MAX к нему (JSON) или
+        None; HTML собирается при отправке (utils/message_text.py, #92)."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                INSERT INTO scheduled_posts 
-                (post_id, channel_ids, scheduled_at, text, image_url, video_url, signature, is_ad, folder_id, media_list)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO scheduled_posts
+                (post_id, channel_ids, scheduled_at, text, image_url, video_url, signature, is_ad, folder_id,
+                 media_list, text_markup)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (post_id, json.dumps(channel_ids), scheduled_at, text, image_url, video_url, signature, is_ad, folder_id,
-                  media_list))
+                  media_list, text_markup))
             scheduled_id = cursor.lastrowid
             conn.commit()
         return scheduled_id
@@ -2113,14 +2131,18 @@ class Database:
             conn.execute("DELETE FROM scheduled_posts WHERE folder_id=? AND status='pending'", (folder_id,))
             conn.commit()
 
-    def update_scheduled_text(self, scheduled_id: int, text: str) -> None:
+    def update_scheduled_text(self, scheduled_id: int, text: str, text_markup: str = None) -> None:
+        """Новый текст слота. Разметка пишется всегда вместе с текстом: старая
+        к новому тексту не относится (#92)."""
         with self.connect() as conn:
-            conn.execute("UPDATE scheduled_posts SET text = ? WHERE id = ?", (text, scheduled_id))
+            conn.execute("UPDATE scheduled_posts SET text = ?, text_markup = ? WHERE id = ?",
+                         (text, text_markup, scheduled_id))
             conn.commit()
 
-    def update_post_text(self, post_id: int, text: str) -> None:
+    def update_post_text(self, post_id: int, text: str, text_markup: str = None) -> None:
+        """Новый текст поста с его разметкой (или без, тогда старая стирается)."""
         with self.connect() as conn:
-            conn.execute("UPDATE posts SET text = ? WHERE id = ?", (text, post_id))
+            conn.execute("UPDATE posts SET text = ?, text_markup = ? WHERE id = ?", (text, text_markup, post_id))
             conn.commit()
 
     def get_publish_channel(self, channel_db_id: int) -> Optional[Dict]:

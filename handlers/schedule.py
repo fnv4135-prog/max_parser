@@ -20,6 +20,7 @@ from state import (
 )
 from utils import clock
 from utils.delete_utils import delete_message_later
+from utils.message_text import render
 
 log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
@@ -206,17 +207,17 @@ def register(dp: MaxDispatcher) -> None:
         user_editing_scheduled_id[user_id] = sched_id
 
         sched_msk = clock.to_msk(_parse_dt(sch['scheduled_at']))
-        text_prev = (sch.get('text') or "Без текста")[:200]
-        suffix    = "..." if len(sch.get('text') or '') > 200 else ""
 
         if msg_mid:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"📋 Отложенный пост\n\n"
-                    f"📅 Время (МСК): {sched_msk.strftime('%Y-%m-%d %H:%M')}\n"
-                    f"📢 Каналов: {len(sch['channel_ids'])}\n\n"
-                    f"📝 Текст:\n{text_prev}{suffix}",
+                    render(sch.get('text') or "Без текста", sch.get('text_markup') if sch.get('text') else None,
+                           before=f"📋 Отложенный пост\n\n"
+                                  f"📅 Время (МСК): {sched_msk.strftime('%Y-%m-%d %H:%M')}\n"
+                                  f"📢 Каналов: {len(sch['channel_ids'])}\n\n"
+                                  f"📝 Текст:\n",
+                           max_visible=200),
                     attachments=[inline_keyboard(_sched_post_kb(sched_id))],
                 )
             except Exception: pass

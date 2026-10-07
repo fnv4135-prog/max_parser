@@ -19,7 +19,8 @@
 удаляется при возврате, отмене и завершении.
 
 Данные между шагами - user_ad_data[user_id]:
-    text       str                                    текст рекламы (HTML)
+    text       str                                    текст рекламы (простой)
+    markup     [dict] | None                          форматирование админа (разметка MAX, #92)
     media      [{"type": "image"|"video", "token"}]   токены загруженных файлов
     cities     [folder_id, ...]                       выбранные города
     channels   [channel_id, ...]                      выбранные каналы (str), только из выбранных городов
@@ -28,8 +29,9 @@
     hour, minute int                                  выбранное время (МСК)
     preview_mids [mid, ...]                           сообщения предпросмотра
 
-Отложенная реклама сохраняется в scheduled_posts по записи на канал; подпись,
-если выбрана, вшивается в текст сразу (signature=None в записи), публикует её
+Отложенная реклама сохраняется в scheduled_posts по записи на канал: простой
+текст, его разметка (text_markup) и подпись канала, если выбрана (signature);
+HTML собирается при отправке (utils/message_text.py), публикует её
 scheduler/jobs.py -> _send_scheduled_ad. Формат медиа в записи и сборку
 вложений из токенов ведёт utils/ad_media.py (один владелец для записи и чтения).
 """
@@ -46,10 +48,10 @@ from max_api import (
 )
 from state import AdStates, clear_state, in_state, set_state, user_ad_data, user_ad_msg_id
 from utils import ad_media, clock
+from utils.message_text import admin_text, dump_markup, render
 
 log = logging.getLogger(__name__)
 MAX_MEDIA = 10        # максимум файлов в рекламном посте
-TEXT_LIMIT = 4000     # лимит текста сообщения MAX
 HOURS = range(8, 24)                 # часы публикации 08-23 (решено 30.09)
 MINUTES = (0, 15, 30, 45)
 CALENDAR_MONTHS_AHEAD = 12
@@ -60,9 +62,8 @@ WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
 TEXT_PROMPT = (
     "Отправьте текст рекламного сообщения.\n\n"
-    "Поддерживается HTML-форматирование:\n"
-    "<b>жирный</b>, <i>курсив</i>, "
-    '<a href="https://example.com">ссылки</a>'
+    "Форматирование - выделите текст в редакторе MAX: "
+    "<b>жирный</b>, <i>курсив</i>, <u>подчёркнутый</u>, ссылка на слове."
 )
 STALE = "Данные рекламы потеряны (бот перезапускался). Начните заново: /ad"
 CITIES_PROMPT = "Отметьте города для рекламы и нажмите «Далее»."
@@ -86,11 +87,10 @@ def _hours_left(day: date, now: datetime) -> list:
 # Текст и медиа
 # ---------------------------------------------------------------------------
 
-def compose_text(text: str, signature: str | None) -> str:
-    """Текст рекламы + подпись канала. Обрезается текст, а не подпись,
-    чтобы подпись всегда дошла целиком."""
-    sig_part = f"\n\n{signature}" if signature else ""
-    return text[: TEXT_LIMIT - len(sig_part)] + sig_part
+def compose_text(text: str, markup, signature: str | None) -> str:
+    """Текст рекламы с форматированием админа + подпись канала, в лимите MAX.
+    Обрезается текст, а не подпись, чтобы подпись всегда дошла целиком."""
+    return render(text, markup, after=f"\n\n{signature}" if signature else "")
 
 
 def _channel_signature(data: dict, channel_id: str) -> str | None:
@@ -387,7 +387,7 @@ async def _show_preview(bot, chat_id: int, user_id: int) -> None:
     await _delete_preview(bot, data)
 
     first = data["channels"][0]
-    post_text = compose_text(data["text"], _channel_signature(data, first))
+    post_text = compose_text(data["text"], data.get("markup"), _channel_signature(data, first))
     attachments = ad_media.to_attachments(data["media"])
     resp = await bot.send_message(chat_id=chat_id, text=post_text,
                                   attachments=attachments or None, format="html")
@@ -440,7 +440,7 @@ async def _publish_now(bot, data: dict) -> tuple:
         try:
             await bot.send_message(
                 chat_id=int(channel_id),
-                text=compose_text(data["text"], _channel_signature(data, channel_id)),
+                text=compose_text(data["text"], data.get("markup"), _channel_signature(data, channel_id)),
                 attachments=attachments or None,
                 format="html",
             )
@@ -458,9 +458,10 @@ def _schedule(data: dict, moment_msk: datetime) -> int:
             post_id=-1,                       # -1 = реклама, записи в posts нет
             channel_ids=[channel_id],
             scheduled_at=clock.msk_to_utc(moment_msk),
-            text=compose_text(data["text"], _channel_signature(data, channel_id)),
+            text=data["text"],
+            text_markup=dump_markup(data.get("markup")),
             image_url=None,
-            signature=None,                   # подпись, если выбрана, уже в тексте
+            signature=_channel_signature(data, channel_id),   # HTML подписи, собирается при отправке
             is_ad=1,
             folder_id=_channel_folder(channel_id),  # город самого канала: запись на канал
             media_list=media_json,
@@ -513,12 +514,13 @@ def register(dp: MaxDispatcher) -> None:
         user_id = bot.extract_user_id(update)
         if not user_id or not is_admin(user_id) or not in_state(user_id, AdStates.waiting_text):
             return
-        text = bot.extract_text(update).strip()
+        text, markup = admin_text(update)
         chat_id = bot.extract_chat_id(update) or user_id
         if not text:
             await _show(bot, chat_id, user_id, "Текст не может быть пустым.\n\n" + TEXT_PROMPT, [[_btn_cancel()]])
             return True
         _ad_data(user_id)["text"] = text
+        _ad_data(user_id)["markup"] = markup
         set_state(user_id, AdStates.waiting_media)
         await _ask_media(bot, chat_id, user_id)
         return True

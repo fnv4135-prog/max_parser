@@ -179,6 +179,7 @@ async def build_autopilot_plan(folder_id: int):
                 channel_ids=channel_ids,
                 scheduled_at=slot_time,
                 text=post.get('text'),
+                text_markup=post.get('text_markup'),     # форматирование админа - вместе с текстом (#92)
                 image_url=post.get('image_url'),
                 signature=signature,
                 folder_id=folder_id,
