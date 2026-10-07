@@ -27,7 +27,8 @@ from telethon.tl.types import Channel, ChatPhotoEmpty  # noqa: E402
 from database import db  # noqa: E402
 from parsers import tg_parser  # noqa: E402
 
-START = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
+# A day ago, not a fixed date: posts older than POST_MEMORY_DAYS are not taken (#88)
+START = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(days=1)
 
 
 class Msg:

@@ -225,7 +225,8 @@ async def parse_vk_and_save():
                     cb.record_success("vk")
                 loop = asyncio.get_running_loop()
                 for post in posts:
-                    if intake.seen(post.post_id) or not intake.admit_text(post.post_id, post.text):
+                    if (intake.too_old(post.published_at) or intake.seen(post.post_id)
+                            or not intake.admit_text(post.post_id, post.text)):
                         continue
                     # Видео качаем только теперь, у нового поста с прошедшим
                     # проверки текстом (#24); не прикрепилось - пост не берём,

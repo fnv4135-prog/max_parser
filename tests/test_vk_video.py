@@ -95,6 +95,43 @@ def test_file_over_the_limit_is_removed(tmp_path, monkeypatch):
     assert os.listdir(tmp_path) == []
 
 
+def test_file_yt_dlp_skipped_as_too_big_is_too_big(tmp_path):
+    """yt-dlp skips a file over --max-filesize without an error and without a
+    file; only its stdout says why (#88: then the post is rejected for good)."""
+    skip = fake_command("print('[download] File is larger than max-filesize (60000000 bytes > 52428800 bytes). Aborting.')")
+    assert run(vk_video.download(ref(), "vk_-1_6", str(tmp_path), command=skip)) == (None, "too_big")
+
+
+def test_no_file_for_an_unknown_reason_is_no_file(tmp_path):
+    nothing = fake_command("print('[vk] something else')")
+    assert run(vk_video.download(ref(), "vk_-1_7", str(tmp_path), command=nothing)) == (None, "no_file")
+
+
+def test_real_yt_dlp_reports_the_size_skip(tmp_path):
+    """The pinned yt-dlp, a real file over the limit on a local server: the
+    line we look for is printed (it is not with --quiet)."""
+    import threading
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "clip.mp4").write_bytes(b"\0" * 3 * 1024 * 1024)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(site)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/clip.mp4"
+
+    def command(_, output):
+        cmd = vk_video.ytdlp_command(url, output)
+        cmd[cmd.index("-f") + 1] = "best"                       # a plain file has no height
+        cmd[cmd.index("--max-filesize") + 1] = "1M"
+        return cmd
+    try:
+        result = run(vk_video.download(ref(), "vk_-1_8", str(tmp_path / "out"), command=command))
+    finally:
+        server.shutdown()
+    assert result == (None, "too_big")
+
+
 def test_command_passes_limits_and_link():
     cmd = vk_video.ytdlp_command("URL", "OUT")
     assert cmd[1:3] == ["-m", "yt_dlp"]

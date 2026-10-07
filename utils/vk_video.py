@@ -41,6 +41,10 @@ log = logging.getLogger(__name__)
 MAX_MB = video_rule.VK_MAX_MB   # лимит файла (480p)
 TIMEOUT_SECONDS = 60      # на одно видео
 FORMAT = "url480/url360/best[height<=480]"   # 480p: 53 с ~ 7 МБ, с запасом до 50 МБ
+# yt-dlp, встретив файл больше --max-filesize, пишет эту строку в stdout и
+# завершается без ошибки и без файла (yt_dlp/downloader/http.py; тест следит,
+# что закреплённая версия пишет её так же).
+SIZE_SKIPPED = "File is larger than max-filesize"
 
 
 def video_ref(video: dict) -> dict | None:
@@ -83,7 +87,9 @@ def _remove(dest_dir: str, stem: str) -> None:
 
 
 def ytdlp_command(url: str, output: str) -> list:
-    return [sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-progress",
+    # Без --quiet: только так yt-dlp пишет в stdout, что файл больше
+    # --max-filesize (иначе пропускает его молча, см. SIZE_SKIPPED).
+    return [sys.executable, "-m", "yt_dlp", "--no-warnings", "--no-progress",
             "--no-playlist", "-f", FORMAT, "--max-filesize", f"{MAX_MB}M", "-o", output, url]
 
 
@@ -102,10 +108,10 @@ async def download(ref: dict, post_id: str, dest_dir: str,
     output = os.path.join(dest_dir, stem + ".%(ext)s")
     proc = await asyncio.create_subprocess_exec(
         *command(page_url(ref), output),
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
@@ -119,7 +125,11 @@ async def download(ref: dict, post_id: str, dest_dir: str,
 
     files = _finished_files(dest_dir, stem)
     if not files:
-        return None, "no_file"          # yt-dlp пропускает файл больше --max-filesize без ошибки
+        # Больше лимита - отказ навсегда; иначе причина неизвестна - одна
+        # повторная попытка через сутки (utils/video_rule.py, #88).
+        if SIZE_SKIPPED in (stdout or b"").decode(errors="replace"):
+            return None, "too_big"
+        return None, "no_file"
     path = files[0]
     if os.path.getsize(path) > MAX_MB * 1024 * 1024:
         _remove(dest_dir, stem)
