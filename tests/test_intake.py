@@ -18,7 +18,7 @@ import logging
 import sqlite3
 import sys
 import types
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -353,3 +353,42 @@ def test_tg_cycle_checks_repeats_in_the_source_folder_and_sums_up(monkeypatch, c
     assert _sql("SELECT source_key, folder_id, reason FROM rejected_posts") == [("tg_chan_1", 4, "duplicate")]
     assert db.get_post_by_source_id("tg_chan_2")["folder_id"] == 4
     assert "Telegram готово. добавлено=1 повторы=1" in caplog.text
+
+
+# --- old posts (#88 follow-up) ---------------------------------------------------------------
+
+def test_a_post_older_than_the_memory_is_too_old():
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    intake = Intake("VK")
+    assert intake.too_old(now - timedelta(days=POST_MEMORY_DAYS + 1))
+    assert not intake.too_old(now - timedelta(days=POST_MEMORY_DAYS - 1))
+    assert not intake.too_old(None)                       # no date: the other checks decide
+    assert intake.counts["too_old"] == 1
+
+
+def test_tg_old_post_is_not_taken_nor_counted_in_the_limit():
+    """A slow channel: the newest messages are months old."""
+    old = Msg(1)
+    old.date = datetime.now(timezone.utc) - timedelta(days=POST_MEMORY_DAYS + 5)
+    parser, max_bot = parser_with([old, Msg(2), Msg(3)])
+    assert [p.post_id for p in collect(parser, limit=2)] == ["tg_chan_3", "tg_chan_2"]
+    parser, max_bot = parser_with([old])
+    assert collect(parser) == [] and max_bot.uploads == 0
+    assert _rejected() == {} and parser.intake.counts["too_old"] == 1   # the date decides, nothing stored
+
+
+def test_vk_pinned_old_post_is_not_taken(vk_job, monkeypatch, caplog):
+    cycle, _ = vk_job
+    Wall.items = [("vk_-1_1", "Закреплённый пост группы с правилами", False)]
+    year_ago = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=365)
+    original = Wall.get_wall_posts
+
+    async def pinned(self, value, count=20):
+        posts, err = await original(self, value, count)
+        posts[0].published_at = year_ago
+        return posts, err
+    monkeypatch.setattr(Wall, "get_wall_posts", pinned)
+    with caplog.at_level(logging.INFO):
+        cycle()
+    assert db.get_post_by_source_id("vk_-1_1") is None
+    assert "VK готово. добавлено=0 старые=1" in caplog.text

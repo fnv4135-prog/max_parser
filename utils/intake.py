@@ -8,9 +8,12 @@ uploaded to MAX and its videos downloaded before the text was even looked at.
 A post deleted by the cleanup (over the 150 limit) came back as new.
 
 The order now (owner, 07.10):
+0. age    - a post published more than POST_MEMORY_DAYS ago is not taken:
+            the memory below forgets it after that time, so without this an
+            old post (a pinned VK post, a slow channel) came back every month;
+            free, no database;
 1. seen   - a post in the database, deleted within POST_MEMORY_DAYS or
-            rejected before in this folder is skipped first: no checks, no
-            media;
+            rejected before in this folder is skipped: no checks, no media;
 2. text   - advertising, stop words, a repeat of a post in the folder, length;
             a rejected post is remembered (rejected_posts; removing a stop
             word forgets the posts rejected for it);
@@ -25,8 +28,10 @@ source. line() is the cycle summary: each post counted once, by its outcome;
 """
 import logging
 from collections import Counter
+from datetime import datetime, timedelta
 
-from database import db
+from database import POST_MEMORY_DAYS, db
+from utils import clock
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +43,7 @@ LABELS = {
     "stored": "уже_есть",
     "deleted": "удалены_раньше",
     "rejected": "отвергнуты_раньше",
+    "too_old": "старые",
     "ad": "реклама",
     "stop_word": "стоп-слова",
     "duplicate": "повторы",
@@ -58,6 +64,14 @@ class Intake:
 
     def note(self, outcome: str) -> None:
         self.counts[outcome] += 1
+
+    def too_old(self, published_at: datetime | None) -> bool:
+        """Published more than POST_MEMORY_DAYS ago (UTC): not taken, not
+        remembered - the date alone decides it every time."""
+        if published_at is None or published_at >= clock.utc_now() - timedelta(days=POST_MEMORY_DAYS):
+            return False
+        self.note("too_old")
+        return True
 
     def seen(self, key: str) -> str | None:
         """How the post was seen before - 'stored', 'deleted', 'rejected' -

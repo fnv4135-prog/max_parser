@@ -616,6 +616,8 @@ class TelegramParser:
         for msgs in units:
             if taken >= limit:
                 break
+            if self.intake.too_old(clock.to_utc(msgs[0].date) if msgs[0].date else None):
+                continue                        # старше памяти: не берём и в лимит не считаем
             seen = self.intake.seen(f"tg_{channel_username}_{msgs[0].id}")
             if seen:
                 self.stats.known += 1
