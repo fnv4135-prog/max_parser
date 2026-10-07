@@ -10,3 +10,6 @@ readability-lxml==0.8.4.1  # parsers/rss_parser.py, full article text
 telethon==1.43.2
 cryptg==0.6.0  # not imported: Telethon picks it up itself to speed up encryption
 yt-dlp==2026.8.19  # VK video (#24); VK breaks extractors, update deliberately
+# Shared core with news_parser (text cleaner; later the AI filter). Private repo,
+# read by a deploy key: docs/bots_core.md. Updating = new tag here, own PR.
+bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.2.0

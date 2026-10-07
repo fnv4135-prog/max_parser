@@ -40,6 +40,17 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+      # bots-core is private: read it with its own read-only deploy key
+      # (docs/bots_core.md). GitHub's host key is pinned, not fetched.
+      - name: Read access to bots-core
+        env:
+          BOTS_CORE_DEPLOY_KEY: ${{ secrets.BOTS_CORE_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$BOTS_CORE_DEPLOY_KEY" > ~/.ssh/bots_core
+          chmod 600 ~/.ssh/bots_core
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" >> ~/.ssh/known_hosts
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/bots_core -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
       # The bot's own dependencies, so the tests import the real modules.
       - run: pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m pytest -q tests
