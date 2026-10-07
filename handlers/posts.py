@@ -615,7 +615,15 @@ def register(dp: MaxDispatcher) -> None:
                 return await bot.send_message(chat_id=chat_id, text=preview_text,
                                               attachments=atts, format='html')
 
-            resp, _ = await send_with_media(bot, media_urls, send, extra=[kb_att], uploaded=uploaded)
+            # Список уже удалён: если MAX не принял медиа ("Failed to upload
+            # image" - фото ссылкой, которое MAX не смог скачать), пост
+            # показывается без медиа, как в плане и срочных. Иначе на экране не
+            # оставалось ничего (06.10 15:36, #89).
+            try:
+                resp, _ = await send_with_media(bot, media_urls, send, extra=[kb_att], uploaded=uploaded)
+            except Exception as e:
+                log.warning(f"[POST_PREVIEW] post={post['id']} показываю без медиа: {type(e).__name__}: {e}")
+                resp = await send([kb_att])
             mid = extract_mid(resp)
             user_preview_msg_ids[user_id] = [mid] if mid else []
 
