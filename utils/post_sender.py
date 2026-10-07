@@ -2,7 +2,8 @@
 utils/post_sender.py — единая логика публикации постов в MAX-каналы.
 
 Особенности MAX API:
-  - Текст и подпись к фото — одно поле text, лимит 4000 символов.
+  - Текст и подпись к фото — одно поле text, лимит 4000 единиц UTF-16 вместе
+    с тегами (utils/message_text.py собирает и укладывает текст в лимит).
   - Нет media_group: несколько фото — несколько attachments в одном сообщении.
   - Медиа загружается через двухшаговый upload (payload) или по URL (если публичный).
   - Для изображений payload — JSON-объект от MAX после загрузки.
@@ -22,10 +23,9 @@ from typing import List, Union
 
 from max_api import MaxBot, attachment_image, attachment_video
 from utils import media_items
+from utils.message_text import render, size
 
 log = logging.getLogger(__name__)
-
-TEXT_LIMIT = 4000
 
 
 # ---------------------------------------------------------------------------
@@ -213,18 +213,16 @@ async def send_post(
     """Публикует пост в MAX-канал. Возвращает True при успехе."""
     media_urls = get_media_urls(post)
     text = post.get('text') or ''
-    sig_part = f"\n\n{signature}" if signature else ""
-    # Обрезаем текст с учётом подписи чтобы full_text не превысил TEXT_LIMIT
-    max_text = TEXT_LIMIT - len(sig_part)
-    if len(text) > max_text:
-        text = text[:max_text]
-    full_text = text + sig_part
+    # Текст экранирован, форматирование админа применено, подпись целиком;
+    # обрезается только сам текст, по границе, а не посреди тега (#91, #92).
+    try:
+        full_text = render(text, post.get('text_markup'), after=f"\n\n{signature}" if signature else "")
+    except ValueError as e:              # the signature alone does not fit: nothing sensible to send
+        log.error(f"[SEND] post_id={post.get('id')}, channel={channel_id}: {e}")
+        return False
 
     log.info(f"[SEND] post_id={post.get('id')}, channel={channel_id}, "
-             f"text_len={len(text)}, full_len={len(full_text)}, media={len(media_urls)}")
-
-    if len(full_text) > TEXT_LIMIT:
-        full_text = full_text[:TEXT_LIMIT]
+             f"text_len={len(text)}, full_len={size(full_text)}, media={len(media_urls)}")
 
     try:
         if not media_urls:

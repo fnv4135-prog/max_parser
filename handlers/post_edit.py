@@ -45,6 +45,7 @@ from state import (
 )
 from utils import clock
 from utils.delete_utils import delete_message_later
+from utils.message_text import admin_text, dump_markup, render, signature_too_long
 
 log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
@@ -63,10 +64,10 @@ def _validate_post_id(callback_data: str, current_post: dict) -> bool:
     return current_post is not None and current_post.get('id') == btn_post_id
 
 
-def _text_preview(text: str, limit: int = 500) -> str:
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "..."
+def _post_screen(post: dict, before: str, after: str = "", limit: int = 500) -> str:
+    """Экран с текстом поста: экранирован, с форматированием админа, первые
+    limit символов (#91, #92)."""
+    return render(post.get('text'), post.get('text_markup'), before=before, after=after, max_visible=limit)
 
 
 # ---------------------------------------------------------------------------
@@ -99,8 +100,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"✍️ Введите новый текст поста.\n\n"
-                    f"Текущий текст:\n{_text_preview(post.get('text') or '', 2000)}",
+                    _post_screen(post, "✍️ Введите новый текст поста.\n\nТекущий текст:\n", limit=2000),
                     attachments=[inline_keyboard(
                         [[btn_callback("❌ Отмена", f"cancel_edit_text|{post['id']}")]]
                     )],
@@ -123,7 +123,7 @@ def register(dp: MaxDispatcher) -> None:
         if post:
             await edit_or_send(
                 bot, msg_mid, chat_id,
-                f"📝 <b>Предпросмотр поста</b>\n\n{_text_preview(post.get('text') or '')}\n\nВыберите действие:",
+                _post_screen(post, "📝 <b>Предпросмотр поста</b>\n\n", "\n\nВыберите действие:"),
                 attachments=[inline_keyboard(post_preview_kb(post['id']))],
                 format="html",
             )
@@ -139,7 +139,7 @@ def register(dp: MaxDispatcher) -> None:
         if not in_state(user_id, PostEditStates.waiting_text):
             return
 
-        text    = bot.extract_text(update).strip()
+        text, markup = admin_text(update)
         chat_id = bot.extract_chat_id(update) or user_id
 
         if not text:
@@ -154,12 +154,13 @@ def register(dp: MaxDispatcher) -> None:
 
         clear_state(user_id)
         post['text'] = text
+        post['text_markup'] = dump_markup(markup)     # публикация и превью берут его вместе с текстом
         user_current_post[user_id] = post
         user_edited_text[user_id]  = text
 
         resp = await bot.send_message(
             chat_id=chat_id,
-            text=f"📝 <b>Текст обновлён!</b>\n\n{_text_preview(text)}\n\nВыберите действие:",
+            text=_post_screen(post, "📝 <b>Текст обновлён!</b>\n\n", "\n\nВыберите действие:"),
             attachments=[inline_keyboard(post_preview_kb(post['id']))],
             format="html",
         )
@@ -194,6 +195,7 @@ def register(dp: MaxDispatcher) -> None:
             'post_id':     post['id'],
             'channel_ids': list(user_selected_channels[user_id]),
             'edited_text': post.get('text'),
+            'edited_markup': post.get('text_markup'),
             'image_url':   post.get('image_url'),
             'media_urls':  post.get('media_urls'),
             'folder_id':   user_selected_folder_for_publish.get(user_id),
@@ -278,6 +280,7 @@ def register(dp: MaxDispatcher) -> None:
                 channel_ids=[channel_id],
                 scheduled_at=scheduled_utc,
                 text=pending.get('edited_text'),
+                text_markup=pending.get('edited_markup'),
                 image_url=pending.get('image_url'),
                 signature=signature,
                 folder_id=pending.get('folder_id'),
@@ -369,7 +372,7 @@ def register(dp: MaxDispatcher) -> None:
         if post:
             await edit_or_send(
                 bot, msg_mid, chat_id,
-                f"📝 <b>Предпросмотр поста</b>\n\n{_text_preview(post.get('text') or '')}\n\nВыберите действие:",
+                _post_screen(post, "📝 <b>Предпросмотр поста</b>\n\n", "\n\nВыберите действие:"),
                 attachments=[inline_keyboard(post_preview_kb(post['id']))],
                 format="html",
             )
@@ -431,7 +434,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"📝 <b>Медиа обновлено!</b> ({info})\n\n{_text_preview(post.get('text') or '')}\n\nВыберите действие:",
+                    _post_screen(post, f"📝 <b>Медиа обновлено!</b> ({info})\n\n", "\n\nВыберите действие:"),
                     attachments=[inline_keyboard(post_preview_kb(post['id']))],
                     format="html",
                 )
@@ -584,12 +587,16 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         # Ссылки и выделения админа сохраняются, как у подписи канала (#28).
-        signature = bot.extract_text_with_markup(update).strip()
+        signature = bot.extract_text_with_markup(update)
         plain     = bot.extract_text(update).strip()
         chat_id   = bot.extract_chat_id(update) or user_id
 
         if not plain:
             await bot.send_message(chat_id=chat_id, text="❌ Подпись не может быть пустой. Введите текст или нажмите «Стандартная подпись»:")
+            return True
+        problem = signature_too_long(signature)
+        if problem:
+            await bot.send_message(chat_id=chat_id, text=problem)
             return True
 
         clear_state(user_id)

@@ -42,6 +42,7 @@ from state import (
     user_preview_msg_ids, user_list_msg_id,
 )
 from utils.post_sender import get_media_urls
+from utils.message_text import render
 
 log = logging.getLogger(__name__)
 _SOURCE_ICON = {'vk': '📺', 'telegram': '📱', 'rss': '🌐'}
@@ -565,26 +566,12 @@ def register(dp: MaxDispatcher) -> None:
             media_hint = f' · 🖼 {len(media_urls)} фото'
         elif len(media_urls) == 1:
             media_hint = ' · 🖼 фото'
-        def _u16(s: str) -> int:
-            """Длина в UTF-16 code units — так измеряет лимит MAX API, не в
-            питоновских кодпоинтах. Эмодзи вне BMP (📝📺📱🌐🖼 и т.п.) — 2 unit вместо 1."""
-            return len(s.encode('utf-16-le')) // 2
-
-        def _cut_to_u16(s: str, budget: int):
-            total = 0
-            for i, ch in enumerate(s):
-                total += 2 if ord(ch) > 0xFFFF else 1
-                if total > budget:
-                    return s[:i], True
-            return s, False
-
-        _header = f'📝 <b>Предпросмотр поста</b> [{src_icon}{media_hint}]\n\n'
-        _footer = '\n\nВыберите действие:'
-        _max_preview = 4000 - _u16(_header) - _u16(_footer) - len('...')
-        _body, _was_cut = _cut_to_u16(text, _max_preview)
-        preview = _body + ('...' if _was_cut else '')
-
-        preview_text = _header + preview + _footer
+        # Текст экранирован, форматирование админа видно, всё в лимите MAX (#91, #92).
+        preview_text = render(
+            text, post.get('text_markup'),
+            before=f'📝 <b>Предпросмотр поста</b> [{src_icon}{media_hint}]\n\n',
+            after='\n\nВыберите действие:',
+        )
 
         prev_id, next_id = _get_neighbors(user_id, post['id'])
 

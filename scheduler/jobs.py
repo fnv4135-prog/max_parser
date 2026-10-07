@@ -438,18 +438,22 @@ async def parse_rss_and_save():
 # Отложенные посты
 # ---------------------------------------------------------------------------
 
-async def _send_scheduled_ad(bot, channel_id: int, text: str, media_list_json: str) -> None:
+async def _send_scheduled_ad(bot, channel_id: int, sch: dict) -> None:
     """
     Отправка рекламного поста в MAX.
 
     Реклама хранит готовые токены MAX, поэтому вложения собираются из них
     напрямую, как при "Опубликовать сейчас". Общий загрузчик новостей не
     подходит: он ищет файл на диске, и видео из рекламы у него пропадало (#35).
+    Текст - простой текст, разметка и подпись канала по отдельности; HTML
+    собирается здесь, как для новостей (utils/message_text.py, #92).
     """
-    attachments = ad_media.to_attachments(ad_media.load(media_list_json))
+    from utils.message_text import render
+    attachments = ad_media.to_attachments(ad_media.load(sch.get('media_list')))
+    signature = sch.get('signature')
     await bot.send_message(
         chat_id=channel_id,
-        text=(text or '')[:4000],
+        text=render(sch.get('text'), sch.get('text_markup'), after=f"\n\n{signature}" if signature else ""),
         attachments=attachments or None,
         format="html",
     )
@@ -483,12 +487,7 @@ async def check_scheduled_posts() -> None:
         if sch.get('is_ad'):
             for channel_id in channel_ids:
                 try:
-                    await _send_scheduled_ad(
-                        bot,
-                        int(channel_id),
-                        sch.get('text', ''),
-                        sch.get('media_list'),
-                    )
+                    await _send_scheduled_ad(bot, int(channel_id), sch)
                     db.add_to_history(sch.get('post_id'), channel_id)
                     sent_ok += 1
                 except Exception as e:
@@ -496,13 +495,19 @@ async def check_scheduled_posts() -> None:
         else:
             post = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
 
-            text = sch.get('text') or (post['text'] if post else '')
+            # Текст слота (его правил админ) вместе со своей разметкой, иначе
+            # текст поста со своей: разметка относится только к своему тексту.
+            if sch.get('text'):
+                text, markup = sch['text'], sch.get('text_markup')
+            else:
+                text, markup = (post['text'], post.get('text_markup')) if post else ('', None)
             signature = sch.get('signature')
             media_urls = sch.get('media_list') or (post.get('media_urls') if post else None)
 
             fake_post = {
                 'id':         post['id'] if post else None,
                 'text':       text,
+                'text_markup': markup,
                 'title':      (post.get('title') if post else None)
                               or (text.split('\n')[0][:100] if text else 'Новость'),
                 'author':     post.get('author', '') if post else '',
