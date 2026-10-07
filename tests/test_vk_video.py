@@ -164,17 +164,14 @@ def test_failed_download_drops_the_post(monkeypatch, caplog):
     assert "vk_-1_9 https://vk.com/video-80040324_456324085: timeout, post dropped" in caplog.text
 
 
-@pytest.mark.parametrize("duration,result,downloads", [(53, (None, "timeout"), 1), (181, None, 0)])
-def test_dropped_post_is_not_logged_again_in_the_next_cycle(monkeypatch, caplog, duration, result, downloads):
+@pytest.mark.parametrize("duration,result,final", [(53, (None, "timeout"), 0), (181, None, 1)])
+def test_dropped_post_is_remembered_in_the_database(monkeypatch, duration, result, final):
+    """#88: a too long video - for good; a failed download - one more try a day later."""
     monkeypatch.setenv("VIDEO_FOLDERS", "*")
-    dl = Downloader(result)
-    run(vk_video.attach(post(ref(duration=duration)), 1, "/m", video_rule.VideoStats(), downloader=dl))
-    caplog.clear()
-    stats = video_rule.VideoStats()
-    with caplog.at_level("INFO"):
-        assert run(vk_video.attach(post(ref(duration=duration)), 1, "/m", stats, downloader=dl)) is False
-    assert dl.calls == downloads and caplog.text == ""
-    assert stats.dropped == 0 and stats.reasons["failed_before"] == 1
+    run(vk_video.attach(post(ref(duration=duration)), 1, "/m", video_rule.VideoStats(), downloader=Downloader(result)))
+    assert _sql("SELECT folder_id, final, attempts FROM rejected_posts WHERE source_key = 'vk_-1_9'") == [(1, final, 1)]
+    from database import db
+    assert db.post_seen("vk_-1_9", 1) == "rejected"
 
 
 # --- the parser makes no video API calls -------------------------------------------
@@ -287,13 +284,35 @@ def test_text_post_with_a_long_video_is_not_saved(parse_job, monkeypatch):
     assert jobs.db.get_post_by_source_id("vk_-1_10") is None
 
 
-def test_failed_video_is_tried_again_after_a_day(monkeypatch):
-    monkeypatch.setenv("VIDEO_FOLDERS", "*")
-    dl = Downloader((None, "timeout"))
-    run(vk_video.attach(post(ref()), 1, "/m", video_rule.VideoStats(), downloader=dl))
-    video_rule._failed_at["vk_-1_9"] -= video_rule.RETRY_AFTER_SECONDS + 1
-    run(vk_video.attach(post(ref()), 1, "/m", video_rule.VideoStats(), downloader=dl))
+def test_failed_video_is_tried_once_more_a_day_later_and_then_never(parse_job, monkeypatch):
+    """Owner, 07.10: "не скачалось - ... больше не пробуем" after the one retry."""
+    jobs, dl = parse_job
+    dl.result = (None, "timeout")
+    monkeypatch.setenv("VIDEO_FOLDERS", "1")
+    _vk_source(1)
+    run(jobs.parse_vk_and_save())
     assert dl.calls == 2
+    _a_day_passed()
+    run(jobs.parse_vk_and_save())
+    assert dl.calls == 4                 # the one retry
+    assert _sql("SELECT DISTINCT final, attempts FROM rejected_posts") == [(1, 2)]
+    _a_day_passed()
+    run(jobs.parse_vk_and_save())
+    assert dl.calls == 4                 # never again
+
+
+def _a_day_passed():
+    _sql("UPDATE rejected_posts SET rejected_at = datetime(rejected_at, '-25 hours')")
+
+
+def _sql(query):
+    import sqlite3
+    from database import Database
+    conn = sqlite3.connect(Database().db_path)
+    rows = conn.execute(query).fetchall()
+    conn.commit()
+    conn.close()
+    return rows
 
 
 def test_repeats_are_counted_not_logged_one_by_one(parse_job, monkeypatch, caplog):
@@ -309,4 +328,4 @@ def test_repeats_are_counted_not_logged_one_by_one(parse_job, monkeypatch, caplo
     lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
     assert not [line for line in lines if "[DEDUP]" in line]
     [summary] = [line for line in lines if line.startswith("VK готово.")]
-    assert summary.endswith("пропущено: 2, из них повторов: 1")   # the video-only post is skipped too
+    assert summary == "VK готово. добавлено=0 повторы=1 пустые=1"   # the video-only post: nothing to show

@@ -6,8 +6,9 @@ The rule (decision 03.10 for VK, extended to Telegram 07.10):
 - a post that has a video which could not be attached (too long, too big,
   failed to download) is not taken at all, even with text and photos: the text
   often refers to the video, and the admin would have to catch it by eye;
-- such a post is not looked at again for RETRY_AFTER_SECONDS (it is not in the
-  database, so every cycle it looks new);
+- such a post is remembered in the database (rejected_posts, #88): a video
+  that is too long or too big - for good; one that failed to download - one
+  more try a day later, then for good (owner, 07.10);
 - VIDEO_FOLDERS in .env switches videos per folder ("1,3", "*", empty). In a
   folder where videos are off, a post is taken without its video.
 
@@ -20,7 +21,6 @@ had 202 videos of 91-180 s, 31 of 51-100 MB, 1 over 100 MB, 40 over 180 s.
 """
 import logging
 import os
-import time
 from collections import Counter
 
 import config
@@ -30,15 +30,12 @@ log = logging.getLogger(__name__)
 MAX_SECONDS = 180               # longer: the post is not taken
 VK_MAX_MB = 50                  # 480p
 TG_MAX_MB = 100                 # original quality; MAX takes up to 250 MB
-RETRY_AFTER_SECONDS = 24 * 3600
 
 SWITCH = "VIDEO_FOLDERS"
 OLD_SWITCH = "VK_VIDEO_FOLDERS"     # before #96, VK only; read when VIDEO_FOLDERS is not set
 
-# post_id -> when the post was dropped because of its video. Lives in memory;
-# a restart forgets it (the post is then tried once more).
-_failed_at: dict = {}
 _old_switch_warned = False
+FINAL_REASONS = ("long", "too_big")      # the video itself does not fit: retrying is pointless
 
 
 def enabled_for(folder_id: int) -> bool:
@@ -52,26 +49,20 @@ def enabled_for(folder_id: int) -> bool:
     return config.folder_enabled(SWITCH, folder_id)
 
 
-def failed_recently(post_id: str, now: float | None = None) -> bool:
-    now = time.time() if now is None else now
-    for key in [k for k, t in _failed_at.items() if now - t > RETRY_AFTER_SECONDS]:
-        del _failed_at[key]
-    return post_id in _failed_at
-
-
-def remember_failed(post_id: str, now: float | None = None) -> None:
-    _failed_at[post_id] = time.time() if now is None else now
+def remember_failed(post_id: str, folder_id, reason: str) -> None:
+    """A post dropped because of its video (database, survives restarts)."""
+    from database import db
+    db.reject_post(post_id, folder_id, f"video:{reason}", final=reason.startswith(FINAL_REASONS))
 
 
 class VideoStats:
     """One cycle of one source in one line: [VK_VIDEO] / [TG_VIDEO]
     dropped=.. failed=.. avg=.. ok=.. long=.. ...
 
-    dropped - posts not taken in this cycle for the first time (each has its
-    own log line); posts dropped earlier and still remembered are counted in
-    failed_before only."""
+    dropped - posts not taken in this cycle (each has its own log line). A
+    post dropped earlier is not looked at again (utils/intake.py, #88)."""
 
-    NOT_FAILURES = ("ok", "cached", "disabled", "long", "failed_before")
+    NOT_FAILURES = ("ok", "cached", "disabled", "long")
 
     def __init__(self, tag: str = "VK_VIDEO"):
         self.tag = tag

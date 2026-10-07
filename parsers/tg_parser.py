@@ -22,6 +22,7 @@ from telethon.tl.types import Channel, Message, DocumentAttributeVideo, InputPee
 
 from database import db
 from utils import clock, video_rule
+from utils.intake import Intake
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ ALBUM_MEDIA_LIMIT = 10        # вложений в одном сообщени�
 class TgCycleStats:
     """Счётчики одного цикла Telegram (#23) для строки [TG_CYCLE]."""
     messages: int = 0          # сообщений прочитано из каналов
-    known: int = 0             # постов уже в базе: медиа не трогали
+    known: int = 0             # постов, виденных раньше (в базе, удалены, отвергнуты): медиа не трогали
     photos: int = 0            # фото скачано из Telegram и загружено в MAX
     photo_seconds: float = 0.0
     videos: int = 0            # видео скачано (без взятых из кеша на диске)
@@ -144,6 +145,9 @@ class TelegramParser:
         # цикла строкой [TG_VIDEO].
         self.videos_on = True
         self.video_stats = video_rule.VideoStats("TG_VIDEO")
+        # Какие посты берутся (#88): виденные раньше пропускаются, текст
+        # проверяется до медиа. Папку текущего источника ставит задача.
+        self.intake = Intake("Telegram")
         # исход последнего get_channel_posts: ok | waiting | flood | dead |
         # not_member | network | other (#23)
         self.outcome: Optional[str] = None
@@ -300,10 +304,6 @@ class TelegramParser:
         if not self.videos_on:
             self.video_stats.add("disabled")
             return []
-        now = time.time()
-        if video_rule.failed_recently(post_id, now):
-            self.video_stats.add("failed_before")
-            return None
         attached = []
         for idx, message in enumerate(messages):
             if not self._is_video(message):
@@ -311,7 +311,8 @@ class TelegramParser:
             path, reason = await self._download_message_video(message, post_id, idx)
             self.video_stats.add(reason.split(" ")[0])
             if not path:
-                video_rule.remember_failed(post_id, now)
+                video_rule.remember_failed(post_id, self.intake.folder_id, reason)
+                self.intake.note("video")
                 self.video_stats.dropped += 1
                 level = logging.INFO if reason.startswith("long") else logging.WARNING
                 logger.log(level, f"[TG_VIDEO] {post_id}: {reason}, post dropped")
@@ -319,20 +320,29 @@ class TelegramParser:
             attached.append({'type': 'video', 'path': path})
         return attached
 
+    def _admitted_text(self, post_id: str, text: str) -> Optional[str]:
+        """Cleaned text of a post that passed every text check, or None (#88).
+        Runs before any media: a post dropped here costs no download."""
+        from utils.text_cleaner import clean_text, is_ad_post
+        if is_ad_post(text):
+            self.intake.reject(post_id, "ad")
+            return None
+        text = clean_text(text)
+        return text if self.intake.admit_text(post_id, text) else None
+
     async def _message_to_post(self, message: Message, channel_name: str, channel_username: str) -> Optional[TGPost]:
         try:
             if not message.text and not message.media and not message.photo:
                 return None
 
             text = message.text or message.message or ""
-            from utils.text_cleaner import clean_text, is_ad_post
-            if is_ad_post(text):
-                return None
+            post_id = f"tg_{channel_username}_{message.id}"
             text_raw = text
-            text = clean_text(text)
+            text = self._admitted_text(post_id, text)
+            if text is None:
+                return None
             title = text.split("\n")[0][:100] if text else "Медиа"
             url = f"https://t.me/{channel_username}/{message.id}"
-            post_id = f"tg_{channel_username}_{message.id}"
 
             # Видео - первым: пост без своего видео не берётся, и тогда фото
             # не нужно ни скачивать, ни загружать в MAX (#96).
@@ -351,7 +361,11 @@ class TelegramParser:
                     logger.warning(f"Не удалось получить фото для поста {post_id}")
             media_urls += videos
             if not text and not media_urls:
-                return None                     # ни текста, ни медиа: показывать нечего
+                # Показывать нечего. Фото не загрузилось в MAX - попробуем в
+                # следующем цикле; иначе (было только видео, а оно выключено) - запоминаем.
+                if not message.photo:
+                    self.intake.reject(post_id, "empty")
+                return None
 
             image_url = None
             if media_urls:
@@ -384,14 +398,13 @@ class TelegramParser:
                 if m.text or m.message:
                     text = m.text or m.message
                     break
-            from utils.text_cleaner import clean_text, is_ad_post
-            if is_ad_post(text):
-                return None
+            post_id = f"tg_{channel_username}_{first.id}"
             text_raw = text
-            text = clean_text(text)
+            text = self._admitted_text(post_id, text)
+            if text is None:
+                return None
             title = text.split("\n")[0][:100] if text else "Альбом"
             url = f"https://t.me/{channel_username}/{first.id}"
-            post_id = f"tg_{channel_username}_{first.id}"
 
             # Все видео альбома - первыми: не прикрепилось хоть одно - пост не
             # берём, и фото тогда не трогаем (#96, решение 07.10).
@@ -409,6 +422,8 @@ class TelegramParser:
             media_urls += videos
 
             if not text and not media_urls:
+                if not any(m.photo for m in messages):     # фото было, но не загрузилось - ещё попробуем
+                    self.intake.reject(post_id, "empty")
                 return None
 
             image_url = None
@@ -572,9 +587,12 @@ class TelegramParser:
         обрабатывал медиа почти всех постов всех каналов, и цикл шёл дольше
         часа. Теперь пост, уже лежащий в базе, пропускается до медиа.
 
-        Какие посты берутся, не изменилось: как и раньше, это `limit` самых
-        свежих постов канала; известные из них считаются в этот лимит, но не
-        возвращаются (задача всё равно их не добавляла)."""
+        Берутся `limit` самых свежих постов канала; известные из них (в базе
+        или удалённые) считаются в этот лимит, но не возвращаются.
+        Отвергнутый пост (реклама, стоп-слово, повтор, длина, видео, пусто) в
+        лимит не считается - ни сейчас, ни потом, когда он уже запомнен (#88).
+        До #88 стоп-слово, повтор и длина проверялись в задаче, после этого
+        лимита, и место в нём занимали; реклама, пустые и видео - нет."""
         all_messages = []
         async for msg in self.client.iter_messages(entity, limit=limit * 3):
             all_messages.append(msg)
@@ -598,9 +616,11 @@ class TelegramParser:
         for msgs in units:
             if taken >= limit:
                 break
-            if db.post_exists(f"tg_{channel_username}_{msgs[0].id}"):
+            seen = self.intake.seen(f"tg_{channel_username}_{msgs[0].id}")
+            if seen:
                 self.stats.known += 1
-                taken += 1
+                if seen != "rejected":
+                    taken += 1
                 continue
             if msgs[0].grouped_id:
                 post = await self._album_to_post(msgs, channel_name, channel_username)

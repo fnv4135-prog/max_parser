@@ -28,6 +28,7 @@ from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
 from utils import ad_media, clock, media_preload, video_rule, vk_video
 from utils.circuit_breaker import CircuitBreaker
+from utils.intake import Intake
 
 log = logging.getLogger(__name__)
 
@@ -140,6 +141,26 @@ def _stop_words_line(source: str, hits: Counter) -> str:
     return f"[STOP_WORDS] {source}: " + "; ".join(f"{w}={n}" for w, n in hits.most_common())
 
 
+def _add_post(post, folder_id: int) -> bool:
+    """A VK or Telegram post into the pool. False - the database did not take
+    it (logged there, or a repeat that got in at the same moment): then it is
+    neither counted as added nor sent to the urgent check (#88)."""
+    return db.add_post(
+        post_id=post.post_id,
+        source=post.source,
+        source_name=post.author,
+        title=post.title,
+        text=post.text,
+        url=post.url,
+        author=post.author,
+        image_url=post.image_url,
+        media_urls=post.media_urls,
+        published_at=post.published_at,
+        folder_id=folder_id,
+        text_raw=post.text_raw,
+    )
+
+
 async def parse_vk_and_save():
     log.info("Запуск парсинга VK...")
     token = os.getenv("VK_TOKEN")
@@ -160,21 +181,22 @@ async def parse_vk_and_save():
         return
 
     video_stats = video_rule.VideoStats("VK_VIDEO")
+    # Парсер VK ничего не качает (фото - ссылки, видео - описание), поэтому
+    # все проверки входа здесь, в порядке utils/intake.py (#88). Реклама и
+    # пустые репосты отсеиваются в парсере и в строку итога не попадают.
+    intake = Intake("VK")
     async with VKParser(token, media_path=MEDIA_PATH_VK) as parser:
-        new_count = 0
-        skipped = 0
-        dups = 0              # [DEDUP] per post is DEBUG; the count goes to the summary line (#14)
-        stop_hits = Counter()
         for i, src in enumerate(vk_sources):
             await asyncio.sleep(4.0)
             try:
                 vk_value = _normalize_source_value(src['value'], 'vk')
+                intake.folder_id = src['folder_id']
                 posts, err_code = await parser.get_wall_posts(vk_value, count=MAX_POSTS_PER_SOURCE)
                 if err_code in (15, 100):
                     log.warning(f"VK [{err_code}] {src['value']} (folder={src['folder_id']}) — деактивируем")
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(None, db.deactivate_source, src['id'])
-                    skipped += 1
+                    intake.note("source_errors")
                     continue
                 if err_code == ERROR_DAILY_QUOTA:
                     # Квота на ключ: остальные источники вернут то же самое
@@ -184,7 +206,7 @@ async def parse_vk_and_save():
                         f"до {resume:%Y-%m-%d %H:%M}, не опрошено источников: {len(vk_sources) - i - 1}"
                     )
                     cb.pause_until("vk", resume, "суточная квота VK (29)")
-                    skipped += 1
+                    intake.note("source_errors")
                     break
                 if err_code in (9, ERROR_TOO_MANY_PER_SECOND):
                     tripped = cb.record_error("vk", err_code)
@@ -192,63 +214,40 @@ async def parse_vk_and_save():
                         log.critical(f"VK [{err_code}] ограничение частоты — circuit breaker сработал, "
                                      f"парсинг остановлен")
                         break
-                    skipped += 1
+                    intake.note("source_errors")
                     continue
                 if err_code == "network":
                     log.warning(f"VK [network] {src['value']} — сетевая ошибка, пропускаем")
                     cb.record_error("vk", err_code)
-                    skipped += 1
+                    intake.note("source_errors")
                     continue
                 if err_code is None:
                     cb.record_success("vk")
                 loop = asyncio.get_running_loop()
                 for post in posts:
-                    stop_word = db.post_has_stop_words(post.text)
-                    if stop_word:
-                        stop_hits[stop_word] += 1
-                        skipped += 1
+                    if intake.seen(post.post_id) or not intake.admit_text(post.post_id, post.text):
                         continue
-                    if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
-                        log.debug(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
-                        skipped += 1
-                        dups += 1
+                    # Видео качаем только теперь, у нового поста с прошедшим
+                    # проверки текстом (#24); не прикрепилось - пост не берём,
+                    # это уже записано в базе (utils/video_rule.py).
+                    if not await vk_video.attach(post, src['folder_id'], MEDIA_PATH_VK, video_stats):
+                        intake.note("video")
                         continue
-                    if len(post.text or '') > 4000:
-                        skipped += 1
+                    if not post.text and not post.media_urls:
+                        intake.reject(post.post_id, "empty")   # было только видео, а в папке оно выключено
                         continue
-                    exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
-                    if not exists:
-                        # Видео качаем только здесь: пост новый и прошёл проверки (#24).
-                        # Видео было, но не прикрепилось - пост не берём (строка в логе).
-                        if not await vk_video.attach(post, src['folder_id'], MEDIA_PATH_VK, video_stats):
-                            skipped += 1
-                            continue
-                        if not post.text and not post.media_urls:
-                            skipped += 1          # нечего показать: был только видео, а в папке оно выключено
-                            continue
-                        await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
-                            post_id=p.post_id,
-                            source=p.source,
-                            source_name=p.author,
-                            title=p.title,
-                            text=p.text,
-                            url=p.url,
-                            author=p.author,
-                            image_url=p.image_url,
-                            media_urls=p.media_urls,
-                            published_at=p.published_at,
-                            folder_id=fid,
-                            text_raw=p.text_raw,
-                        ))
-                        new_count += 1
+                    if await loop.run_in_executor(None, _add_post, post, src['folder_id']):
+                        intake.note("added")
                         queue_urgent(post.post_id, post.text)
+                    else:
+                        intake.note("add_failed")
                     await asyncio.sleep(0)
             except Exception as e:
                 log.error(f"VK парсинг источника {src['value']}: {e}")
 
-    log.info(f"VK готово. Добавлено: {new_count}, пропущено: {skipped}, из них повторов: {dups}")
-    if stop_hits:
-        log.info(_stop_words_line("VK", stop_hits))
+    log.info(intake.line())
+    if intake.stop_hits:
+        log.info(_stop_words_line("VK", intake.stop_hits))
     if video_stats.line():
         log.info(video_stats.line())
 
@@ -286,10 +285,6 @@ async def parse_telegram_and_save():
         video_path=MEDIA_PATH_TG,
         bot=bot
     ) as parser:
-        new_count = 0
-        skipped = 0
-        dups = 0              # [DEDUP] per post is DEBUG; the count goes to the summary line (#14)
-        stop_hits = Counter()
         flood_streak = 0
         source_ids = {}
         cycle_started = time.monotonic()
@@ -303,6 +298,7 @@ async def parse_telegram_and_save():
                 source_ids[tg_value] = src['id']
                 parser.outcome = None
                 parser.videos_on = video_rule.enabled_for(src['folder_id'])   # одно правило с VK (#96)
+                parser.intake.folder_id = src['folder_id']
                 read_started = time.monotonic()
                 try:
                     posts, flood_occurred = await parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE)
@@ -329,37 +325,12 @@ async def parse_telegram_and_save():
                     cb_tg.record_success("tg")
                 loop = asyncio.get_running_loop()
                 for post in posts:
-                    stop_word = db.post_has_stop_words(post.text)
-                    if stop_word:
-                        stop_hits[stop_word] += 1
-                        skipped += 1
-                        continue
-                    if db.post_is_duplicate(src['folder_id'], post.text, exclude_post_id=post.post_id):
-                        log.debug(f"[DEDUP] пропущен повтор, folder={src['folder_id']} источник={src['value']} post_id={post.post_id} текст={(post.text or '')[:80]!r}")
-                        skipped += 1
-                        dups += 1
-                        continue
-                    if len(post.text or '') > 4000:
-                        skipped += 1
-                        continue
-                    exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
-                    if not exists:
-                        await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
-                            post_id=p.post_id,
-                            source=p.source,
-                            source_name=p.author,
-                            title=p.title,
-                            text=p.text,
-                            url=p.url,
-                            author=p.author,
-                            image_url=p.image_url,
-                            media_urls=p.media_urls,
-                            published_at=p.published_at,
-                            folder_id=fid,
-                            text_raw=p.text_raw,
-                        ))
-                        new_count += 1
+                    # Виденные раньше, текст, видео, пустые - уже в парсере (#88)
+                    if await loop.run_in_executor(None, _add_post, post, src['folder_id']):
+                        parser.intake.note("added")
                         queue_urgent(post.post_id, post.text)
+                    else:
+                        parser.intake.note("add_failed")
                     # Было 0.5 с (с первого коммита, причина не записана): в этом
                     # цикле нет запросов к Telegram, а уведомления о срочных
                     # теперь шлёт urgent_worker по одному (#23). Как в VK.
@@ -367,15 +338,15 @@ async def parse_telegram_and_save():
             except Exception as e:
                 log.error(f"TG парсинг источника {src['value']}: {e}")
 
-    log.info(f"Telegram готово. Добавлено: {new_count}, пропущено: {skipped}, из них повторов: {dups}")
+    log.info(parser.intake.line())
     log.info(_tg_cycle_line(time.monotonic() - cycle_started, outcomes, parser.stats, new_posts,
                             source_seconds))
     if parser.video_stats.line():
         log.info(parser.video_stats.line())
     if parser.invite_outcomes:
         log.info(_invite_line(parser.invite_outcomes, source_ids))
-    if stop_hits:
-        log.info(_stop_words_line("Telegram", stop_hits))
+    if parser.intake.stop_hits:
+        log.info(_stop_words_line("Telegram", parser.intake.stop_hits))
 
 
 async def parse_rss_and_save():

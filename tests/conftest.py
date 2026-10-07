@@ -39,13 +39,13 @@ def clean_state_and_db():
     for name, value in vars(state).items():
         if name.startswith("user_") and isinstance(value, dict):
             value.clear()
-    from utils import media_preload, post_sender, video_rule
-    video_rule._failed_at.clear()
+    from utils import media_preload, post_sender
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
-                  "circuit_breaker_state", "folders", "stop_words", "post_deletions", "tg_invite_peers", "urgent_city_rounds"):
+                  "circuit_breaker_state", "folders", "stop_words", "post_deletions", "tg_invite_peers", "urgent_city_rounds",
+                  "rejected_posts", "post_fingerprints"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
     conn.executemany(

@@ -19,7 +19,8 @@
     поменяет и он зависнет, процесс убивается, а бот работает дальше;
   - правило одно для VK и Telegram (utils/video_rule.py, #96): переключатель
     VIDEO_FOLDERS, видео до 180 с; пост, видео которого не прикрепилось, не
-    берётся совсем (решение 03.10.2026); выкинутый пост не пересматривается
+    берётся совсем (решение 03.10.2026) и запоминается в базе (#88): видео
+    длинное или большое - навсегда, не скачалось - ещё одна попытка через
     сутки. Каждый такой пост - строка в логе с причиной.
 
 Итог каждого цикла пишется одной строкой [VK_VIDEO] (см. VideoStats).
@@ -126,8 +127,8 @@ async def download(ref: dict, post_id: str, dest_dir: str,
     return os.path.abspath(path), "ok"
 
 
-def _drop(post, ref, reason: str, now: float, stats: VideoStats, level=logging.WARNING) -> bool:
-    video_rule.remember_failed(post.post_id, now)
+def _drop(post, folder_id, ref, reason: str, stats: VideoStats, level=logging.WARNING) -> bool:
+    video_rule.remember_failed(post.post_id, folder_id, reason)
     stats.dropped += 1
     log.log(level, f"[VK_VIDEO] {post.post_id} {page_url(ref).split('?')[0]}: {reason}, post dropped")
     return False
@@ -144,18 +145,14 @@ async def attach(post, folder_id: int, dest_dir: str, stats: VideoStats, downloa
     if not enabled_for(folder_id):
         stats.add("disabled")
         return True
-    now = time.time()
-    if video_rule.failed_recently(post.post_id, now):
-        stats.add("failed_before")
-        return False
     if ref["duration"] > video_rule.MAX_SECONDS:
         stats.add("long")
-        return _drop(post, ref, f"long {ref['duration']}s", now, stats, logging.INFO)
+        return _drop(post, folder_id, ref, f"long {ref['duration']}s", stats, logging.INFO)
     started = time.monotonic()
     path, reason = await (downloader or download)(ref, post.post_id, dest_dir)
     stats.add(reason, time.monotonic() - started if reason == "ok" else None)
     if not path:
-        return _drop(post, ref, reason, now, stats)
+        return _drop(post, folder_id, ref, reason, stats)
     post.media_urls.append({"type": "video", "path": path})
     if not post.image_url:
         post.image_url = path

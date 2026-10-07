@@ -5,7 +5,7 @@ import logging
 from contextlib import contextmanager
 
 log = logging.getLogger(__name__)
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import List, Optional, Dict
 from pathlib import Path
 
@@ -22,8 +22,19 @@ sqlite3.register_adapter(date, date.isoformat)
 # триггером, в post_deletions; наш код в той же операции ставит причину.
 # Строка без причины - удаление путём, о котором код не знает: часовая очистка
 # сообщает о ней в лог (take_unknown_deletions). Хранится POST_DELETIONS_DAYS.
-POST_DELETIONS_DAYS = 14
+#
+# Память о постах (#88): удалённый пост (журнал удалений) и отвергнутый на входе
+# (rejected_posts) из источника обратно не берутся, отпечатки повторов (DEDUP)
+# помнятся столько же. 14 дней -> 30 по решению владельца 07.10.
+POST_MEMORY_DAYS = 30
+POST_DELETIONS_DAYS = POST_MEMORY_DAYS
+VIDEO_RETRY_HOURS = 24      # видео не скачалось: ещё одна попытка через сутки, потом всё (#88)
 _CHUNK = 500    # номеров в одном IN (...) - с большим запасом до лимита SQLite
+
+
+def _as_dt(value) -> datetime:
+    """Время из базы (строка 'YYYY-MM-DD HH:MM:SS' или datetime) -> datetime UTC."""
+    return value if isinstance(value, datetime) else datetime.fromisoformat(str(value)[:19])
 
 
 def _chunks(items: list):
@@ -212,6 +223,7 @@ class Database:
             self._migrate_text_markup(cursor)
             self._migrate_dedup(cursor)
             self._migrate_post_deletions(cursor)   # до склейки дублей: она удаляет посты
+            self._migrate_rejected_posts(cursor)
             self._migrate_posts_fingerprint(cursor)
             self._migrate_channel_cleanup(cursor)
             self._migrate_circuit_breaker(cursor)
@@ -618,7 +630,7 @@ class Database:
                     AND id NOT IN (
                         SELECT id FROM posts
                         WHERE folder_id = ? AND source = ? AND is_posted = 0
-                        ORDER BY parsed_at DESC
+                        ORDER BY COALESCE(published_at, parsed_at) DESC
                         LIMIT 150
                     )
                     AND id NOT IN (
@@ -630,12 +642,18 @@ class Database:
                 deleted_lines += _mark_deleted(cursor, rows, f"cleanup:over_limit_{source}")
                 deleted_over_limit += len(rows)
 
-            # Отпечатки для дедупликации - своя ретеншен-политика (14 дней),
+            # Отпечатки для дедупликации - своя ретеншен-политика (POST_MEMORY_DAYS),
             # не зависит от параметра days (тот регулирует хранение самих постов)
             cursor.execute(
-                "DELETE FROM post_fingerprints WHERE posted_at < datetime('now', '-14 days')"
+                "DELETE FROM post_fingerprints WHERE posted_at < datetime('now', ?)",
+                (f'-{POST_MEMORY_DAYS} days',),
             )
             deleted_fingerprints = cursor.rowcount
+            # Отвергнутые на входе (#88) - столько же: память о посте одна
+            cursor.execute(
+                "DELETE FROM rejected_posts WHERE rejected_at < datetime('now', ?)",
+                (f'-{POST_MEMORY_DAYS} days',),
+            )
 
             # Журнал удалений (#52) - своя ретеншен-политика, как у отпечатков
             cursor.execute(
@@ -783,6 +801,58 @@ class Database:
             END
         """)
 
+    def _migrate_rejected_posts(self, cursor):
+        """Посты, отвергнутые на входе (#88): стоп-слово, повтор, длина,
+        реклама, видео не прикрепилось, пусто. Ключ - post_id источника и
+        папка: повтор, видео (VIDEO_FOLDERS) и "пусто" решаются в папке, а один
+        канал может стоять в нескольких папках. final=0 - только видео, которое
+        не скачалось: одна попытка через сутки."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS rejected_posts (
+                source_key TEXT NOT NULL,
+                folder_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                final INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 1,
+                rejected_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (source_key, folder_id)
+            )
+        """)
+
+    def post_seen(self, source_key: str, folder_id: int) -> Optional[str]:
+        """Видел ли бот этот пост источника (#88). Первая и самая дешёвая проверка
+        входа: такой пост не проверяется заново, его медиа не трогаются.
+
+        'stored' - лежит в базе; 'deleted' - удалён (журнал удалений,
+        POST_MEMORY_DAYS); 'rejected' - отвергнут на входе (у видео, которое не
+        скачалось впервые, - ещё сутки; в этой папке); None - новый."""
+        with self.connect() as conn:
+            if conn.execute("SELECT 1 FROM posts WHERE post_id = ?", (source_key,)).fetchone():
+                return 'stored'
+            if conn.execute("SELECT 1 FROM post_deletions WHERE source_key = ? LIMIT 1", (source_key,)).fetchone():
+                return 'deleted'
+            row = conn.execute("SELECT final, rejected_at FROM rejected_posts WHERE source_key = ? AND folder_id = ?",
+                               (source_key, folder_id)).fetchone()
+        if row is None:
+            return None
+        final, rejected_at = row
+        if final or _as_dt(rejected_at) > clock.utc_now() - timedelta(hours=VIDEO_RETRY_HOURS):
+            return 'rejected'
+        return None                      # видео не скачалось сутки назад: последняя попытка
+
+    def reject_post(self, source_key: str, folder_id: int, reason: str, final: bool = True) -> None:
+        """Пост не берётся в этой папке (#88). final=False - видео не
+        скачалось: при второй неудаче отказ становится окончательным. Одним
+        запросом: "Спарсить сейчас" может идти одновременно с циклом."""
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO rejected_posts (source_key, folder_id, reason, final, attempts, rejected_at) "
+                "VALUES (?, ?, ?, ?, 1, ?) "
+                "ON CONFLICT (source_key, folder_id) DO UPDATE SET "
+                "reason = excluded.reason, final = 1, attempts = attempts + 1, rejected_at = excluded.rejected_at",
+                (source_key, folder_id, reason, int(final), clock.utc_now()))
+            conn.commit()
+
     def take_unknown_deletions(self) -> List[Dict]:
         """Удаления без причины - путь, которого код не знает (#52). Помечает их
         reason='unknown' и возвращает, чтобы о каждом сообщить в лог один раз."""
@@ -877,7 +947,7 @@ class Database:
 
     def post_is_duplicate(self, folder_id: int, text: str, exclude_post_id: str = None) -> bool:
         """True если пост с таким же (нормализованным) текстом уже был
-        опубликован в этой папке за последние 14 дней (post_fingerprints),
+        опубликован в этой папке за последние POST_MEMORY_DAYS (post_fingerprints),
         ИЛИ уже лежит в пуле прямо сейчас независимо от статуса решения -
         04.09, вторая проверка закрывает дыру на входе, до того как UNIQUE
         INDEX на posts успеет сработать сам по себе; экономит скачивание
@@ -1231,8 +1301,10 @@ class Database:
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM stop_words WHERE word = ?", (word.lower().strip(),))
-            conn.commit()
             deleted = cursor.rowcount > 0
+            # Посты, отвергнутые только из-за этого слова, снова могут прийти (#88)
+            cursor.execute("DELETE FROM rejected_posts WHERE reason = ?", (f"stop_word:{word.lower().strip()}",))
+            conn.commit()
         return deleted
 
     def post_has_stop_words(self, text: str) -> Optional[str]:
