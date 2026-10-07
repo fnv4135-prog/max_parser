@@ -26,7 +26,7 @@ logrotate, копия настройки - `deploy/logrotate.conf`: каждый
 
 | Логгер | Было строк за 16 ч | Почему тише |
 |---|---|---|
-| `[DEDUP]` на каждый повтор (`scheduler.jobs`) | 14 205 | DEBUG; число - в строке `VK/Telegram готово ... из них повторов: N` |
+| `[DEDUP]` на каждый повтор (`scheduler.jobs`) | 14 205 | DEBUG; число - `повторы=N` в строке `VK/Telegram готово` (#88: каждый пост посчитан один раз, по исходу - см. `utils/intake.py`) |
 | `apscheduler.executors` | 5 127 | «Running job» на каждый запуск задачи |
 | `telethon` | ~1 700 | подключения и паузы; FloodWait считается в `[TG_CYCLE] flood=` |
 | `aiohttp.access` | 1 069 | каждый запрос MAX к вебхуку |

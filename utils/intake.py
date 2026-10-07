@@ -1,0 +1,94 @@
+"""
+utils/intake.py - which posts of a source are taken, and in what order (#88).
+
+Measured 07.10: every cycle re-read the freshest posts of every source; a post
+dropped for a stop word, as a repeat or for its length was not remembered, so
+next hour it was checked again - and in Telegram its photos were downloaded and
+uploaded to MAX and its videos downloaded before the text was even looked at.
+A post deleted by the cleanup (over the 150 limit) came back as new.
+
+The order now (owner, 07.10):
+1. seen   - a post in the database, deleted within POST_MEMORY_DAYS or
+            rejected before in this folder is skipped first: no checks, no
+            media;
+2. text   - advertising, stop words, a repeat of a post in the folder, length;
+            a rejected post is remembered (rejected_posts; removing a stop
+            word forgets the posts rejected for it);
+3. media  - only now: videos (a video that does not attach drops the post,
+            utils/video_rule.py), then photos;
+4. empty  - nothing to show: rejected. Not when a photo failed to upload -
+            that is MAX's trouble, the post is tried again next cycle.
+
+One Intake per cycle of one source type; the job sets folder_id before each
+source. line() is the cycle summary: each post counted once, by its outcome;
+"повторы" are real repeats of another post's text, not posts seen before.
+"""
+import logging
+from collections import Counter
+
+from database import db
+
+log = logging.getLogger(__name__)
+
+TEXT_LIMIT = 4000         # MAX: a post longer than this cannot be sent whole
+
+# outcome -> word in the summary line, in the line's order
+LABELS = {
+    "added": "добавлено",
+    "stored": "уже_есть",
+    "deleted": "удалены_раньше",
+    "rejected": "отвергнуты_раньше",
+    "ad": "реклама",
+    "stop_word": "стоп-слова",
+    "duplicate": "повторы",
+    "too_long": "длинные",
+    "video": "видео",
+    "empty": "пустые",
+    "add_failed": "не_записаны",
+    "source_errors": "ошибки_источников",
+}
+
+
+class Intake:
+    def __init__(self, label: str):
+        self.label = label
+        self.folder_id = 0      # the job sets the folder of each source; 0 - a channel read outside a cycle
+        self.counts = Counter()
+        self.stop_hits = Counter()
+
+    def note(self, outcome: str) -> None:
+        self.counts[outcome] += 1
+
+    def seen(self, key: str) -> str | None:
+        """How the post was seen before - 'stored', 'deleted', 'rejected' -
+        or None for a new one. A seen post is skipped."""
+        state = db.post_seen(key, self.folder_id)
+        if state:
+            self.note(state)
+        return state
+
+    def reject(self, key: str, reason: str, detail: str = "") -> None:
+        """A post not taken for good; remembered so it is never checked again."""
+        db.reject_post(key, self.folder_id, f"{reason}:{detail}" if detail else reason, final=True)
+        self.note(reason)
+
+    def admit_text(self, key: str, text: str) -> bool:
+        """Stop words, repeat, length - all before any media is touched."""
+        word = db.post_has_stop_words(text)
+        if word:
+            self.stop_hits[word] += 1
+            self.reject(key, "stop_word", word)
+            return False
+        if db.post_is_duplicate(self.folder_id, text, exclude_post_id=key):
+            log.debug(f"[DEDUP] повтор, folder={self.folder_id} post_id={key} текст={(text or '')[:80]!r}")
+            self.reject(key, "duplicate")
+            return False
+        if len(text or "") > TEXT_LIMIT:
+            self.reject(key, "too_long", str(len(text)))
+            return False
+        return True
+
+    def line(self) -> str:
+        parts = [f"{word}={self.counts[key]}" for key, word in LABELS.items()
+                 if self.counts[key] or key == "added"]
+        return f"{self.label} готово. " + " ".join(parts)

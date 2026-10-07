@@ -135,12 +135,14 @@ def test_known_deletions_raise_no_warning(caplog):
     assert "UNKNOWN" not in caplog.text
 
 
-def test_journal_keeps_two_weeks():
-    db.delete_post(_post("vk_-1_10"), reason="replace")
-    db.delete_post(_post("vk_-1_11"), reason="replace")
-    _sql("UPDATE post_deletions SET deleted_at = datetime('now', '-15 days') WHERE source_key = 'vk_-1_10'")
+def test_journal_keeps_a_month():
+    """The journal is also the post memory (#88): 30 days, not 14."""
+    for key in ("vk_-1_10", "vk_-1_11", "vk_-1_12"):
+        db.delete_post(_post(key), reason="replace")
+    _sql("UPDATE post_deletions SET deleted_at = datetime('now', '-31 days') WHERE source_key = 'vk_-1_10'")
+    _sql("UPDATE post_deletions SET deleted_at = datetime('now', '-29 days') WHERE source_key = 'vk_-1_11'")
     db.cleanup_old_posts(days=3)
-    assert [r[0] for r in _sql("SELECT source_key FROM post_deletions")] == ["vk_-1_11"]
+    assert [r[0] for r in _sql("SELECT source_key FROM post_deletions ORDER BY source_key")] == ["vk_-1_11", "vk_-1_12"]
 
 
 # --- scripts/where_is_post.py ---------------------------------------------------------

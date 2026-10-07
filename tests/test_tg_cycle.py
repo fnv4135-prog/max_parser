@@ -393,4 +393,4 @@ def test_repeats_are_counted_not_logged_one_by_one(identity, monkeypatch, caplog
     lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
     assert not [line for line in lines if "[DEDUP]" in line]
     [summary] = [line for line in lines if line.startswith("Telegram готово.")]
-    assert summary.endswith("пропущено: 3, из них повторов: 2")
+    assert summary == "Telegram готово. добавлено=0 повторы=2 длинные=1"     # a long post is not a repeat

@@ -117,15 +117,35 @@ def test_100_mb_video_is_attached(tmp_path):
     assert len(videos_of(post)) == 1
 
 
-def test_dropped_post_is_not_downloaded_again_for_a_day(tmp_path):
-    """tg_rstv01_32065: a broken download every hour on 07.10."""
+def test_dropped_post_is_downloaded_once_more_a_day_later_and_then_never(tmp_path):
+    """tg_rstv01_32065: a broken download every hour on 07.10. Now: one more
+    try a day later, then never (owner, 07.10; remembered in the database, #88)."""
     parser = parser_with([VideoMsg(1, written=1000)], tmp_path=tmp_path)
     assert collect(parser) == [] and len(parser.client.downloads) == 1
     assert collect(parser) == [] and len(parser.client.downloads) == 1     # next cycle: not again
-    assert parser.video_stats.reasons["failed_before"] == 1
-    video_rule._failed_at["tg_chan_1"] -= video_rule.RETRY_AFTER_SECONDS + 1
+    assert parser.intake.counts["rejected"] == 1 and parser.stats.known == 1
+    _a_day_passed()
     collect(parser)
     assert len(parser.client.downloads) == 2                              # a day later: tried again
+    _a_day_passed()
+    collect(parser)
+    assert len(parser.client.downloads) == 2                              # and never after that
+
+
+def test_too_long_video_is_never_downloaded_again(tmp_path):
+    parser = parser_with([VideoMsg(1, seconds=600)], tmp_path=tmp_path)
+    collect(parser)
+    _a_day_passed()
+    assert collect(parser) == [] and parser.intake.counts["rejected"] == 1
+
+
+def _a_day_passed():
+    import sqlite3
+    from database import Database
+    conn = sqlite3.connect(Database().db_path)
+    conn.execute("UPDATE rejected_posts SET rejected_at = datetime(rejected_at, '-25 hours')")
+    conn.commit()
+    conn.close()
 
 
 def test_album_with_one_failed_video_is_not_taken(tmp_path):

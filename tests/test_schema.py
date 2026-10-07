@@ -44,6 +44,7 @@ def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
     conn.execute("ALTER TABLE posts DROP COLUMN text_raw")                # the production base before #53
     conn.execute("ALTER TABLE posts DROP COLUMN text_markup")             # the production base before #92
     conn.execute("ALTER TABLE scheduled_posts DROP COLUMN text_markup")
+    conn.execute("DROP TABLE rejected_posts")                             # the production base before #88
     conn.execute("INSERT INTO posts (post_id, source, title, text) VALUES ('vk_-1_1', 'vk', 't', 'Новость')")
     conn.commit()
     conn.close()
