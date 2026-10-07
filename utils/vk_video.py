@@ -17,13 +17,10 @@
     каждый цикл;
   - yt-dlp запускается отдельным процессом с таймаутом: если VK что-то
     поменяет и он зависнет, процесс убивается, а бот работает дальше;
-  - включается переключателем VK_VIDEO_FOLDERS в .env: "1,3" - только эти
-    папки, "*" - все, пусто - ни одной. В выключенной папке пост берётся без
-    видео, как до #24;
-  - во включённой папке пост, видео которого не прикрепилось (не скачалось
-    или длиннее MAX_SECONDS), не берётся совсем, даже с текстом и фото:
-    текст без видео часто теряет смысл, а проверять это пришлось бы админу
-    (решение 03.10.2026). Каждый такой пост - строка в логе с причиной.
+  - правило одно для VK и Telegram (utils/video_rule.py, #96): переключатель
+    VIDEO_FOLDERS, видео до 180 с; пост, видео которого не прикрепилось, не
+    берётся совсем (решение 03.10.2026); выкинутый пост не пересматривается
+    сутки. Каждый такой пост - строка в логе с причиной.
 
 Итог каждого цикла пишется одной строкой [VK_VIDEO] (см. VideoStats).
 """
@@ -34,28 +31,15 @@ import logging
 import os
 import sys
 import time
-from collections import Counter
 
-import config
+from utils import video_rule
+from utils.video_rule import VideoStats, enabled_for  # noqa: F401  (used by scheduler.jobs)
 
 log = logging.getLogger(__name__)
 
-MAX_SECONDS = 180         # длиннее - пост не берём; 3 мин в 480p ~ 24 МБ (было 90 с до 03.10)
-MAX_MB = 50               # лимит файла
+MAX_MB = video_rule.VK_MAX_MB   # лимит файла (480p)
 TIMEOUT_SECONDS = 60      # на одно видео
 FORMAT = "url480/url360/best[height<=480]"   # 480p: 53 с ~ 7 МБ, с запасом до 50 МБ
-RETRY_AFTER_SECONDS = 24 * 3600   # выкинутый пост не пересматриваем сутки
-
-# post_id -> время, когда пост выкинут из-за видео. Такой пост в базу не попадает
-# и каждый цикл снова выглядит новым; без этой памяти yt-dlp гонялся бы по нему
-# каждый час, а лог повторял бы ту же строку. Через сутки пост проверяется
-# заново (видео могли открыть). Живёт в памяти процесса, перезапуск её сбрасывает.
-_failed_at: dict = {}
-
-
-def enabled_for(folder_id: int) -> bool:
-    """Включено ли видео для папки. VK_VIDEO_FOLDERS: "1,3", "*" или пусто."""
-    return config.folder_enabled("VK_VIDEO_FOLDERS", folder_id)
 
 
 def video_ref(video: dict) -> dict | None:
@@ -142,42 +126,8 @@ async def download(ref: dict, post_id: str, dest_dir: str,
     return os.path.abspath(path), "ok"
 
 
-class VideoStats:
-    """Итог цикла одной строкой: [VK_VIDEO] dropped=.. failed=.. avg=.. ok=.. ...
-
-    dropped - сколько постов выкинуто в этом цикле впервые (у каждого есть своя
-    строка в логе); посты, выкинутые раньше и ещё лежащие в памяти, считаются
-    в failed_before и в dropped не входят."""
-
-    def __init__(self):
-        self.reasons = Counter()
-        self.seconds = []
-        self.dropped = 0
-
-    def add(self, reason: str, seconds: float | None = None) -> None:
-        key = "error" if reason.startswith("error") else reason
-        self.reasons[key] += 1
-        if seconds is not None:
-            self.seconds.append(seconds)
-
-    def line(self) -> str | None:
-        if not self.reasons:
-            return None
-        failed = sum(n for r, n in self.reasons.items()
-                     if r not in ("ok", "cached", "disabled", "long", "failed_before"))
-        avg = f"{sum(self.seconds) / len(self.seconds):.1f}s" if self.seconds else "-"
-        details = " ".join(f"{r}={n}" for r, n in sorted(self.reasons.items()))
-        return f"[VK_VIDEO] dropped={self.dropped} failed={failed} avg={avg} {details}"
-
-
-def _failed_recently(post_id: str, now: float) -> bool:
-    for key in [k for k, t in _failed_at.items() if now - t > RETRY_AFTER_SECONDS]:
-        del _failed_at[key]
-    return post_id in _failed_at
-
-
 def _drop(post, ref, reason: str, now: float, stats: VideoStats, level=logging.WARNING) -> bool:
-    _failed_at[post.post_id] = now
+    video_rule.remember_failed(post.post_id, now)
     stats.dropped += 1
     log.log(level, f"[VK_VIDEO] {post.post_id} {page_url(ref).split('?')[0]}: {reason}, post dropped")
     return False
@@ -195,10 +145,10 @@ async def attach(post, folder_id: int, dest_dir: str, stats: VideoStats, downloa
         stats.add("disabled")
         return True
     now = time.time()
-    if _failed_recently(post.post_id, now):
+    if video_rule.failed_recently(post.post_id, now):
         stats.add("failed_before")
         return False
-    if ref["duration"] > MAX_SECONDS:
+    if ref["duration"] > video_rule.MAX_SECONDS:
         stats.add("long")
         return _drop(post, ref, f"long {ref['duration']}s", now, stats, logging.INFO)
     started = time.monotonic()

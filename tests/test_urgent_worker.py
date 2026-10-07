@@ -141,7 +141,7 @@ def test_vk_cycle_queues_without_waiting_for_the_model(request, monkeypatch):
     async def no_model(*args, **kwargs):
         raise AssertionError("the cycle must not wait for the model")
 
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "")
+    monkeypatch.setenv("VIDEO_FOLDERS", "")
     monkeypatch.setattr(af, "classify_post", no_model)
     db.add_urgent_word("пожар")
     _vk_source(CHEL)

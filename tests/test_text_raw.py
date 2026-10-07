@@ -36,7 +36,7 @@ def test_vk_cycle_saves_the_raw_text(request, monkeypatch):
 
     monkeypatch.setattr(test_vk_video.FakeParser, "get_wall_posts", wall)
     parse_job_module, _ = request.getfixturevalue("parse_job")
-    monkeypatch.setenv("VK_VIDEO_FOLDERS", "")
+    monkeypatch.setenv("VIDEO_FOLDERS", "")
     _vk_source(1)
     asyncio.run(parse_job_module.parse_vk_and_save())
     [post] = [p for p in db.get_posts(folder_id=1) if p["text"] == CLEAN]

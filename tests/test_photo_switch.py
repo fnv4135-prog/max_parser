@@ -1,6 +1,6 @@
 """Photos uploaded to MAX in advance are switched per folder (#60).
 
-PHOTO_PRELOAD_FOLDERS in .env, the same format as VK_VIDEO_FOLDERS: "1,3",
+PHOTO_PRELOAD_FOLDERS in .env, the same format as VIDEO_FOLDERS: "1,3",
 "*" or empty. The background pass makes photo tokens only for posts of those
 folders. Empty is the emergency stop: no photo token is used at all, even one
 already stored, and photos go to MAX as links (as after the hotfix #59).

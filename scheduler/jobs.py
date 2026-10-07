@@ -26,7 +26,7 @@ from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
-from utils import ad_media, clock, media_preload, vk_video
+from utils import ad_media, clock, media_preload, video_rule, vk_video
 from utils.circuit_breaker import CircuitBreaker
 
 log = logging.getLogger(__name__)
@@ -159,7 +159,7 @@ async def parse_vk_and_save():
         log.info("Нет VK источников")
         return
 
-    video_stats = vk_video.VideoStats()
+    video_stats = video_rule.VideoStats("VK_VIDEO")
     async with VKParser(token, media_path=MEDIA_PATH_VK) as parser:
         new_count = 0
         skipped = 0
@@ -302,6 +302,7 @@ async def parse_telegram_and_save():
                 tg_value = _normalize_source_value(src['value'], 'telegram')
                 source_ids[tg_value] = src['id']
                 parser.outcome = None
+                parser.videos_on = video_rule.enabled_for(src['folder_id'])   # одно правило с VK (#96)
                 read_started = time.monotonic()
                 try:
                     posts, flood_occurred = await parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE)
@@ -369,6 +370,8 @@ async def parse_telegram_and_save():
     log.info(f"Telegram готово. Добавлено: {new_count}, пропущено: {skipped}, из них повторов: {dups}")
     log.info(_tg_cycle_line(time.monotonic() - cycle_started, outcomes, parser.stats, new_posts,
                             source_seconds))
+    if parser.video_stats.line():
+        log.info(parser.video_stats.line())
     if parser.invite_outcomes:
         log.info(_invite_line(parser.invite_outcomes, source_ids))
     if stop_hits:
@@ -560,7 +563,11 @@ def cleanup_old_posts() -> None:
             f"history={result.get('history', 0)}"
         )
 
-    deleted_files = 0
+    # Файл старше 3 дней удаляется, только если на него не ссылается ни один
+    # пост и ни один слот плана: 07.10 видео поста из плана удалилось раньше
+    # публикации, и пост ушёл без него (#96).
+    in_use = db.referenced_media_files()
+    deleted_files = kept_in_use = 0
     for media_dir in [MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG]:
         if not os.path.isdir(media_dir):
             continue
@@ -569,6 +576,9 @@ def cleanup_old_posts() -> None:
                 age_days = (time.time() - os.path.getmtime(filepath)) / 86400
             except OSError:
                 continue
+            if age_days > 3 and os.path.basename(filepath) in in_use:
+                kept_in_use += 1
+                continue
             if age_days > 3:
                 try:
                     os.remove(filepath)
@@ -576,8 +586,8 @@ def cleanup_old_posts() -> None:
                 except OSError:
                     pass
 
-    if deleted_files:
-        log.info(f"Очистка медиа: удалено {deleted_files} файлов")
+    if deleted_files or kept_in_use:
+        log.info(f"Очистка медиа: удалено {deleted_files} файлов, оставлено нужных постам {kept_in_use}")
 
 
 # 11.09: боевой режим включён - проверено на тестовом канале (Великий
