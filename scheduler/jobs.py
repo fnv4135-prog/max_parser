@@ -20,6 +20,7 @@ from datetime import UTC, datetime as _dt, time as _time, timedelta as _td
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
+from max_api import message_id_of
 from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
 from database import db
 from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
@@ -606,12 +607,7 @@ async def _cleanup_one_channel(bot, channel: dict, cutoff_ms: int, dry_run: bool
 
     while processed < MAX_PER_CHANNEL_PER_RUN:
         try:
-            resp = await bot._request("GET", "/messages", params={
-                "chat_id": chat_id,
-                "from": window_from,
-                "to": 0,
-                "count": PAGE_SIZE,
-            })
+            resp = await bot.get_messages(chat_id, from_ms=window_from, to_ms=0, count=PAGE_SIZE)
         except Exception as e:
             log.error(f"[CLEANUP_CHANNEL] канал={chat_id}: ошибка запроса списка сообщений: {e}")
             break
@@ -755,13 +751,6 @@ def vacuum_database() -> None:
 # Инициализация планировщика
 # ---------------------------------------------------------------------------
 
-def _extract_mid(api_response: dict):
-    """Извлекает строковый mid из ответа POST /messages (дубль handlers/_kb.extract_mid,
-    без кросс-пакетного импорта во избежание циклической зависимости)."""
-    mid = api_response.get('message', {}).get('body', {}).get('mid')
-    return str(mid) if mid is not None else None
-
-
 async def _send_or_edit_urgent_notice(admin_id: int, text: str, bot) -> None:
     """Редактирует существующее уведомление о срочных (mid хранится в bot_messages),
     либо создаёт новое, если редактирование не удалось."""
@@ -778,7 +767,7 @@ async def _send_or_edit_urgent_notice(admin_id: int, text: str, bot) -> None:
     if not edited:
         try:
             resp = await bot.send_message_to_user(admin_id, text, notify=False)
-            new_mid = _extract_mid(resp)
+            new_mid = message_id_of(resp)
             if new_mid:
                 db.save_bot_message(key, admin_id, new_mid)
         except Exception as e:

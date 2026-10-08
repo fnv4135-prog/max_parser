@@ -11,8 +11,8 @@
 import logging
 from datetime import datetime
 
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_back, btn_close, edit_or_send, city_button, city_kb
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from handlers._kb import is_admin, build_list_kb, btn_back, btn_close, edit_or_send, city_button, city_kb
 from database import db
 from state import (
     ScheduleEditStates, set_state, clear_state, in_state,
@@ -108,7 +108,7 @@ async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
         target_chat = chat_id or user_id
         if target_chat:
             resp = await bot.send_message(chat_id=target_chat, text=text, attachments=atts or None)
-            final_mid = extract_mid(resp)
+            final_mid = message_id_of(resp)
 
     if final_mid:
         user_main_msg_id[user_id] = final_mid
@@ -119,12 +119,12 @@ async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
 # Регистрация
 # ---------------------------------------------------------------------------
 
-async def _show_scheduled_for_user(bot, update: dict, user_id: int) -> None:
+async def _show_scheduled_for_user(bot, update: Update, user_id: int) -> None:
     """Общая логика показа отложенных — вызывается из cmd_scheduled и menu_scheduled."""
     from state import clear_state, user_main_msg_id
     from handlers._kb import open_menu, btn_callback
     clear_state(user_id)
-    chat_id = bot.extract_chat_id(update) or user_id
+    chat_id = update.chat_id or user_id
     folder_counts = db.get_scheduled_count_by_folder()
     total = sum(folder_counts.values())
     if total == 0:
@@ -134,7 +134,7 @@ async def _show_scheduled_for_user(bot, update: dict, user_id: int) -> None:
         return
     if len(folder_counts) == 1:
         folder_id = list(folder_counts.keys())[0]
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         old_mid = user_main_msg_id.get(user_id)
         target_mid = msg_mid or old_mid
         await _show_list(bot, target_mid, folder_id, user_id, chat_id=chat_id)
@@ -146,11 +146,11 @@ async def _show_scheduled_for_user(bot, update: dict, user_id: int) -> None:
 def register(dp: MaxDispatcher) -> None:
 
     @dp.on_message("/scheduled")
-    async def cmd_scheduled(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_scheduled(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         clear_state(user_id)
 
 
@@ -161,7 +161,7 @@ def register(dp: MaxDispatcher) -> None:
             resp = await bot.send_message(
                 chat_id=chat_id, text="📭 Нет запланированных постов."
             )
-            mid = extract_mid(resp)
+            mid = message_id_of(resp)
             if mid:
                 delete_message_later(bot, mid, delay=30)
             return
@@ -178,30 +178,30 @@ def register(dp: MaxDispatcher) -> None:
         )
 
     @dp.on_callback("sched_city|")
-    async def cb_sched_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_sched_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         folder_id = payload.split("|")[1]
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         await _show_list(bot, msg_mid, folder_id, user_id)
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("view_scheduled|")
-    async def cb_view_scheduled(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_view_scheduled(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         sched_id = int(payload.split("|")[1])
-        msg_mid  = bot.extract_message_id(update)
+        msg_mid  = update.message_id
 
         sch = db.get_scheduled_by_id(sched_id)
         if not sch:
-            await bot.answer_callback(cb_id, "Пост не найден", notification=True)
+            await bot.answer_callback(cb_id, "Пост не найден")
             return
 
         user_editing_scheduled_id[user_id] = sched_id
@@ -224,14 +224,14 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("edit_sched_time|")
-    async def cb_edit_sched_time(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_edit_sched_time(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         sched_id = int(payload.split("|")[1])
-        msg_mid  = bot.extract_message_id(update)
+        msg_mid  = update.message_id
 
         user_editing_scheduled_id[user_id] = sched_id
         set_state(user_id, ScheduleEditStates.waiting_new_time)
@@ -253,15 +253,15 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("cancel_edit_sched_time")
-    async def cb_cancel_edit_sched_time(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_edit_sched_time(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         clear_state(user_id)
         user_editing_scheduled_id.pop(user_id, None)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         final_mid = await edit_or_send(bot, msg_mid, chat_id, "❌ Редактирование отменено.")
         if final_mid:
@@ -269,14 +269,14 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("confirm_delete_sched|")
-    async def cb_confirm_delete(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_confirm_delete(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         sched_id = int(payload.split("|")[1])
-        msg_mid  = bot.extract_message_id(update)
+        msg_mid  = update.message_id
 
         if msg_mid:
             try:
@@ -292,14 +292,14 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("delete_scheduled|")
-    async def cb_delete_scheduled(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_delete_scheduled(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         sched_id = int(payload.split("|")[1])
-        msg_mid  = bot.extract_message_id(update)
+        msg_mid  = update.message_id
 
         db.cancel_scheduled(sched_id)
         user_editing_scheduled_id.pop(user_id, None)
@@ -311,12 +311,12 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("back_to_sched_list")
-    async def cb_back_to_sched_list(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_back_to_sched_list(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         sched_id = user_editing_scheduled_id.get(user_id)
         folder_id = "all"
         if sched_id:
@@ -327,12 +327,12 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("sched_back_to_cities")
-    async def cb_sched_back_to_cities(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_sched_back_to_cities(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         folder_counts = db.get_scheduled_count_by_folder()
         total = sum(folder_counts.values())
@@ -356,12 +356,12 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("close_scheduled_list")
-    async def cb_close_sched(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_close_sched(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         if msg_mid:
             try: await bot.delete_message(msg_mid)
             except Exception: pass
@@ -373,16 +373,16 @@ def register(dp: MaxDispatcher) -> None:
     # FSM: приём нового времени
     # ------------------------------------------------------------------
     @dp.on_message(None)
-    async def fsm_new_sched_time(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def fsm_new_sched_time(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
 
         if not in_state(user_id, ScheduleEditStates.waiting_new_time):
             return   # не наше — не возвращаем True, передаём следующему
 
-        text    = bot.extract_text(update).strip()
-        chat_id = bot.extract_chat_id(update) or user_id
+        text    = update.text.strip()
+        chat_id = update.chat_id or user_id
 
         try:
             new_time_msk = datetime.strptime(text, "%Y-%m-%d %H:%M")
@@ -412,7 +412,7 @@ def register(dp: MaxDispatcher) -> None:
             msg = "❌ Ошибка: пост не найден в памяти"
 
         resp = await bot.send_message(chat_id=chat_id, text=msg)
-        done_mid = extract_mid(resp)
+        done_mid = message_id_of(resp)
         if done_mid:
             delete_message_later(bot, done_mid, delay=10)
 

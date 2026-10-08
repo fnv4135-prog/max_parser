@@ -12,14 +12,14 @@ import types
 
 import pytest
 
-import max_api
+from max_api import transport
 from max_api import MaxAPIError, MaxBot
 
 
 def bot_refusing(times, code="attachment.not.ready"):
     """A MaxBot whose /messages refuses `times` times with `code`, then accepts."""
     bot = MaxBot("token")
-    bot.calls = []
+    bot.calls = bot._http.calls = []
 
     async def request(self, method, path, params=None, json_body=None, **kwargs):
         self.calls.append((method, path, params, json_body))
@@ -27,7 +27,7 @@ def bot_refusing(times, code="attachment.not.ready"):
             raise MaxAPIError(code, "Key: errors.process.attachment.video.not.processed", 400)
         return {"message": {"body": {"mid": "m1"}}}
 
-    bot._request = types.MethodType(request, bot)
+    bot._http.request = types.MethodType(request, bot._http)
     return bot
 
 
@@ -38,7 +38,7 @@ def pauses(monkeypatch):
     async def sleep(seconds):
         slept.append(seconds)
 
-    monkeypatch.setattr(max_api.asyncio, "sleep", sleep)
+    monkeypatch.setattr(transport.asyncio, "sleep", sleep)
     return slept
 
 

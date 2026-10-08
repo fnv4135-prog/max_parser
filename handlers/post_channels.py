@@ -25,7 +25,7 @@ Flow:
 """
 import logging
 
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard
 from handlers._kb import is_admin, build_list_kb, post_publish_kb, post_restart_kb, city_button, city_kb
 from handlers.posts import sort_newest_first
 from database import db
@@ -99,17 +99,17 @@ def register(dp: MaxDispatcher) -> None:
     # Шаг 1: выбор города для публикации
     # ------------------------------------------------------------------
     @dp.on_callback("choose_publish_city|")
-    async def cb_choose_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_choose_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         folders = db.get_folders()
@@ -137,13 +137,13 @@ def register(dp: MaxDispatcher) -> None:
     # Шаг 2: список каналов выбранного города
     # ------------------------------------------------------------------
     @dp.on_callback("pub_city|")
-    async def cb_pub_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_pub_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         # payload: "pub_city|{folder_id}|{post_id}"
         parts     = payload.split("|")
@@ -151,12 +151,12 @@ def register(dp: MaxDispatcher) -> None:
         post      = user_current_post.get(user_id)
 
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         channels = db.get_publish_channels_by_folder(folder_id)
         if not channels:
-            await bot.answer_callback(cb_id, "📭 В этом городе нет каналов. Добавьте через /add_channel.", notification=True)
+            await bot.answer_callback(cb_id, "📭 В этом городе нет каналов. Добавьте через /add_channel.")
             return
 
         user_selected_folder_for_publish[user_id] = folder_id
@@ -178,13 +178,13 @@ def register(dp: MaxDispatcher) -> None:
     # Шаг 3: toggle канала
     # ------------------------------------------------------------------
     @dp.on_callback("pub_ch|")
-    async def cb_pub_ch_toggle(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_pub_ch_toggle(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         # payload: "pub_ch|{channel_id}|{post_id}"
         parts      = payload.split("|")
@@ -192,7 +192,7 @@ def register(dp: MaxDispatcher) -> None:
         post       = user_current_post.get(user_id)
 
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         selected = user_selected_channels.setdefault(user_id, set())
@@ -222,21 +222,21 @@ def register(dp: MaxDispatcher) -> None:
     # Шаг 4: каналы выбраны → меню действий
     # ------------------------------------------------------------------
     @dp.on_callback("pub_ch_done|")
-    async def cb_pub_ch_done(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_pub_ch_done(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         if not user_selected_channels.get(user_id):
-            await bot.answer_callback(cb_id, "⚠️ Выберите хотя бы один канал.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Выберите хотя бы один канал.")
             return
 
         if msg_mid:
@@ -253,23 +253,23 @@ def register(dp: MaxDispatcher) -> None:
     # Публикация сейчас
     # ------------------------------------------------------------------
     @dp.on_callback("publish_now|")
-    async def cb_publish_now(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_publish_now(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         selected = user_selected_channels.get(user_id, set())
         if not selected:
-            await bot.answer_callback(cb_id, "⚠️ Каналы не выбраны.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Каналы не выбраны.")
             return
 
         # Сразу отвечаем на callback — иначе MAX покажет «loading» на кнопке
@@ -338,12 +338,12 @@ def register(dp: MaxDispatcher) -> None:
     # Вернуться к постам после публикации
     # ------------------------------------------------------------------
     @dp.on_callback("back_to_posts_after_publish")
-    async def cb_back_after_publish(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_back_after_publish(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         folder_id = user_selected_folder_for_publish.get(user_id)
         posts     = []
@@ -371,7 +371,7 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         # Импортируем здесь чтобы избежать circular import на уровне модуля
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         await _cleanup_post_messages(bot, chat_id, user_id, except_mid=msg_mid)
         from handlers.posts import render_posts_page
         text, kb = render_posts_page(user_id, user_pages.get(user_id, 0))
@@ -387,13 +387,13 @@ def register(dp: MaxDispatcher) -> None:
     # Отмена публикации
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_publish|")
-    async def cb_cancel_publish(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_publish(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
 
         clear_state(user_id)
 
@@ -443,16 +443,16 @@ def register(dp: MaxDispatcher) -> None:
     }
 
     @dp.on_callback(None)
-    async def catch_stale_buttons(update: dict, bot):
+    async def catch_stale_buttons(update: Update, bot):
         """
         Fallback callback: если payload точно совпадает с одним из устаревших имён
         (без post_id суффикса) — сообщаем что кнопка устарела.
         """
-        user_id = bot.extract_user_id(update)
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        payload = bot.extract_callback_data(update) or ""
+        payload = update.callback_data or ""
         if payload in _STALE:
-            cb_id = bot.extract_callback_id(update)
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела. Нажмите /posts заново.", notification=True)
+            cb_id = update.callback_id
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела. Нажмите /posts заново.")
             return True

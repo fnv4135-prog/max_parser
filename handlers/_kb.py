@@ -3,10 +3,9 @@
 Вспомогательные функции для хэндлеров:
   - Билдеры inline-клавиатур (чтобы не дублировать код)
   - Guard: проверка ADMIN_ID
-  - Извлечение mid из ответа MAX API
 """
 from typing import List, Optional
-from max_api import btn_callback
+from max_api import Update, btn_callback, message_id_of
 from config import ADMIN_IDS
 
 
@@ -16,16 +15,6 @@ from config import ADMIN_IDS
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
-
-
-# ---------------------------------------------------------------------------
-# Извлечение mid из ответа bot.send_message / bot.edit_message
-# ---------------------------------------------------------------------------
-
-def extract_mid(api_response: dict) -> Optional[str]:
-    """Извлекает строковый mid из ответа POST /messages."""
-    mid = api_response.get('message', {}).get('body', {}).get('mid')
-    return str(mid) if mid is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -194,13 +183,13 @@ async def edit_or_send(bot, mid, chat_id, text, attachments=None, format=None):
             __logger2.warning(f"edit_or_send: edit_message не удался (mid={mid}): {e}")
     try:
         resp = await bot.send_message(chat_id=chat_id, text=text, **kwargs)
-        return extract_mid(resp)
+        return message_id_of(resp)
     except Exception as e:
         __logger2.error(f"edit_or_send: send_message fallback не удался: {e}")
         return None
 
 
-async def show_main(bot, update: dict, user_id: int) -> None:
+async def show_main(bot, update: Update, user_id: int) -> None:
     """Редактирует текущее сообщение (callback) или old_mid (команда) в главное меню."""
     import logging as __log
     __logger = __log.getLogger(__name__)
@@ -209,13 +198,13 @@ async def show_main(bot, update: dict, user_id: int) -> None:
 
     cb_id = None
     try:
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
     except Exception:
         pass
 
     msg_mid = None
     try:
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
     except Exception:
         pass
 
@@ -235,7 +224,7 @@ async def show_main(bot, update: dict, user_id: int) -> None:
     # Новое меню внизу чата. Если это была кнопка и правка не удалась, убираем
     # сообщение бота с этой кнопкой. Команду админа не трогаем: в диалоге MAX
     # даёт боту удалять только свои сообщения (#36).
-    chat_id = bot.extract_chat_id(update) or user_id
+    chat_id = update.chat_id or user_id
     if cb_id and msg_mid:
         try: await bot.delete_message(msg_mid)
         except Exception: pass
@@ -249,10 +238,10 @@ async def show_main(bot, update: dict, user_id: int) -> None:
         user_main_msg_id.pop(user_id, None)
 
     resp = await bot.send_message(chat_id=chat_id, text=MAIN_MENU_TEXT, format="html", attachments=[__ik(main_menu_kb())])
-    user_main_msg_id[user_id] = extract_mid(resp)
+    user_main_msg_id[user_id] = message_id_of(resp)
 
 
-async def open_menu(bot, update: dict, user_id: int,
+async def open_menu(bot, update: Update, user_id: int,
                     text: str, kb: list, fmt: str = None) -> str:
     """
     Переиспользует сообщения по стратегии:
@@ -264,7 +253,7 @@ async def open_menu(bot, update: dict, user_id: int,
     from state import user_main_msg_id
     from max_api import inline_keyboard as _ik
 
-    chat_id = bot.extract_chat_id(update) or user_id
+    chat_id = update.chat_id or user_id
     kwargs = dict(attachments=[_ik(kb)])
     if fmt:
         kwargs["format"] = fmt
@@ -273,7 +262,7 @@ async def open_menu(bot, update: dict, user_id: int,
     is_cb = False
     cb_id = None
     try:
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         if cb_id:
             is_cb = True
     except Exception:
@@ -281,7 +270,7 @@ async def open_menu(bot, update: dict, user_id: int,
 
     msg_mid = None
     try:
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
     except Exception:
         pass
 
@@ -310,13 +299,13 @@ async def open_menu(bot, update: dict, user_id: int,
 
         # Нет старого — шлём новое
         resp = await bot.send_message(chat_id=chat_id, text=text, **kwargs)
-        mid = extract_mid(resp)
+        mid = message_id_of(resp)
         user_main_msg_id[user_id] = mid
         return mid
 
     # callback fallback — шлём новое если edit не вышел
     resp = await bot.send_message(chat_id=chat_id, text=text, **kwargs)
-    mid = extract_mid(resp)
+    mid = message_id_of(resp)
     user_main_msg_id[user_id] = mid
     return mid
 

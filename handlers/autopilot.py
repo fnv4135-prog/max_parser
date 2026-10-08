@@ -3,8 +3,8 @@ import logging
 import time
 from datetime import datetime, timedelta
 
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, show_main, city_button, city_kb
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from handlers._kb import is_admin, show_main, city_button, city_kb
 from database import db
 from utils import clock
 from utils.message_text import admin_text, dump_markup, render
@@ -223,8 +223,7 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
     _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, False,
                        time.monotonic() - started)
     from state import user_main_msg_id
-    from handlers._kb import extract_mid
-    new_mid = extract_mid(resp)
+    new_mid = message_id_of(resp)
     if new_mid:
         user_main_msg_id[chat_id] = new_mid
 
@@ -314,15 +313,15 @@ def _today_cities_kb():
     return city_kb(items, [btn_callback("Закрыть", "ap_close")])
 
 
-async def cmd_today_cb(update: dict, bot) -> None:
+async def cmd_today_cb(update: Update, bot) -> None:
     """Вызывается из главного меню — редактирует текущее сообщение."""
-    user_id = bot.extract_user_id(update)
+    user_id = update.user_id
     if not user_id or not is_admin(user_id): return
-    cb_id   = bot.extract_callback_id(update)
-    msg_mid = bot.extract_message_id(update)
+    cb_id   = update.callback_id
+    msg_mid = update.message_id
     kb = _today_cities_kb()
     if kb is None:
-        await bot.answer_callback(cb_id, "Нет городов с включённым автопилотом", notification=True)
+        await bot.answer_callback(cb_id, "Нет городов с включённым автопилотом")
         return
     if msg_mid:
         try:
@@ -349,10 +348,10 @@ def _no_replacement_kb(folder_id: int, scheduled_id: int, index: int, date_str: 
 def register(dp: MaxDispatcher) -> None:
 
     @dp.on_message("/autopilot")
-    async def cmd_autopilot(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_autopilot(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         clear_state(user_id)
         folders = db.get_folders()
         if not folders:
@@ -366,13 +365,13 @@ def register(dp: MaxDispatcher) -> None:
         )
 
     @dp.on_callback("ap_city|")
-    async def cb_ap_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         user_autopilot_folder[user_id] = folder_id
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
@@ -388,16 +387,16 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("ap_enable|")
-    async def cb_ap_enable(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_enable(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         s = db.get_autopilot_settings(folder_id)
         if not s or not s.get('slots'):
-            await bot.answer_callback(cb_id, "Сначала задайте слоты", notification=True)
+            await bot.answer_callback(cb_id, "Сначала задайте слоты")
             return
         db.save_autopilot_settings(folder_id, is_enabled=1)
         folder = db.get_folder_by_id(folder_id)
@@ -412,13 +411,13 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id, "Автопилот включён")
 
     @dp.on_callback("ap_disable|")
-    async def cb_ap_disable(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_disable(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         db.save_autopilot_settings(folder_id, is_enabled=0)
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
@@ -432,13 +431,13 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id, "Автопилот выключен")
 
     @dp.on_callback("ap_set_slots|")
-    async def cb_ap_set_slots(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_set_slots(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         user_autopilot_folder[user_id] = folder_id
         s = db.get_autopilot_settings(folder_id)
         selected = s['slots'] if s and s.get('slots') else []
@@ -453,15 +452,15 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("ap_slot_toggle|")
-    async def cb_ap_slot_toggle(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_slot_toggle(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         parts   = payload.split("|")
         folder_id = int(parts[1])
         time_str  = parts[2]
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         s = db.get_autopilot_settings(folder_id)
         selected = list(s['slots']) if s and s.get('slots') else []
         if time_str in selected:
@@ -481,13 +480,13 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("ap_slots_save|")
-    async def cb_ap_slots_save(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_slots_save(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
         if msg_mid:
@@ -500,13 +499,13 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id, "Слоты сохранены")
 
     @dp.on_callback("ap_set_ppd|")
-    async def cb_ap_set_ppd(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_set_ppd(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -518,15 +517,15 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("ap_ppd_set|")
-    async def cb_ap_ppd_set(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_ppd_set(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         parts   = payload.split("|")
         folder_id = int(parts[1])
         ppd       = int(parts[2])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         db.save_autopilot_settings(folder_id, posts_per_day=ppd)
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
@@ -540,13 +539,13 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id, "Сохранено")
 
     @dp.on_callback("ap_set_plan_time|")
-    async def cb_ap_set_plan_time(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_set_plan_time(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -558,15 +557,15 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("ap_plantime_set|")
-    async def cb_ap_plantime_set(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_plantime_set(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         parts   = payload.split("|")
         folder_id = int(parts[1])
         time_str  = parts[2]
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         db.save_autopilot_settings(folder_id, plan_time=time_str)
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
@@ -580,13 +579,13 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id, "Сохранено")
 
     @dp.on_callback("ap_set_report_time|")
-    async def cb_ap_set_report_time(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_set_report_time(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -598,15 +597,15 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("ap_reporttime_set|")
-    async def cb_ap_reporttime_set(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_reporttime_set(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         parts   = payload.split("|")
         folder_id = int(parts[1])
         time_str  = parts[2]
-        msg_mid   = bot.extract_message_id(update)
+        msg_mid   = update.message_id
         db.save_autopilot_settings(folder_id, report_time=time_str)
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
@@ -620,17 +619,17 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id, "Сохранено")
 
     @dp.on_callback("ap_rebuild|")
-    async def cb_ap_rebuild(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_rebuild(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        await bot.answer_callback(cb_id, "Пересформирую план...", notification=True)
+        await bot.answer_callback(cb_id, "Пересформирую план...")
         db.delete_pending_scheduled(folder_id)
         from scheduler.autopilot_jobs import build_autopilot_plan
         result = await build_autopilot_plan(folder_id)
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         folder  = db.get_folder_by_id(folder_id)
         fname   = folder['name'] if folder else f"Город #{folder_id}"
         if msg_mid:
@@ -641,32 +640,32 @@ def register(dp: MaxDispatcher) -> None:
                 )
             except Exception: pass
         note = f"План пересформирован: {len(result)} постов" if result else "Не удалось сформировать план"
-        await bot.answer_callback(cb_id, note, notification=True)
+        await bot.answer_callback(cb_id, note)
 
     @dp.on_callback("ap_run_now|")
-    async def cb_ap_run_now(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_run_now(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id     = bot.extract_callback_id(update)
-        payload   = bot.extract_callback_data(update) or ""
+        cb_id     = update.callback_id
+        payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        await bot.answer_callback(cb_id, "Строю план...", notification=True)
+        await bot.answer_callback(cb_id, "Строю план...")
         from scheduler.autopilot_jobs import build_autopilot_plan
         result = await build_autopilot_plan(folder_id)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         text = f"Запланировано {len(result)} постов" if result else "Не удалось построить план"
         await bot.send_message(chat_id=chat_id, text=text)
 
     @dp.on_callback("ap_plan|")
     @dp.on_callback("today_plan|")
-    async def cb_plan(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_plan(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         cb_prefix = _cb_prefix(payload)
         folder_id = int(payload.split("|")[1])
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
 
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
@@ -697,27 +696,27 @@ def register(dp: MaxDispatcher) -> None:
 
     @dp.on_callback("ap_review|")
     @dp.on_callback("today_review|")
-    async def cb_review(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_review(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         cb_prefix = _cb_prefix(payload)
         parts   = payload.split("|")
         folder_id = int(parts[1])
         date_str  = parts[2]
         index     = int(parts[3]) if len(parts) > 3 else 0
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         await bot.answer_callback(cb_id)
         await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
 
     @dp.on_callback("ap_replace|")
     @dp.on_callback("today_replace|")
-    async def cb_replace(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_replace(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         cb_prefix = _cb_prefix(payload)
         parts   = payload.split("|")
         folder_id    = int(parts[1])
@@ -748,7 +747,7 @@ def register(dp: MaxDispatcher) -> None:
         else:
             replacement = next((c for c in candidates if c.get('text')), None)
         if not replacement:
-            msg_mid = bot.extract_message_id(update)
+            msg_mid = update.message_id
             if msg_mid:
                 try:
                     await bot.edit_message(
@@ -777,22 +776,22 @@ def register(dp: MaxDispatcher) -> None:
                 db.delete_post(old_post_id, reason="replace")
             except Exception as e:
                 log.warning(f"cb_replace: не удалось удалить старый пост {old_post_id}: {e}")
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         await bot.answer_callback(cb_id, "Пост заменён")
         await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
 
     @dp.on_callback("confirm_del_slot|")
-    async def cb_confirm_del_slot(update: dict, bot) -> None:
+    async def cb_confirm_del_slot(update: Update, bot) -> None:
         """Единственный оставшийся путь к удалению слота без замены -
         доступен только из ветки cb_replace 'нет кандидата', после явного
         подтверждения. 01.09: удаляет и сам пост через delete_post (тот же
         отпечаток на будущее, что и при обычной 'Заменить'), не только
         освобождает слот - раньше mark_scheduled_done ничего не удалял из
         posts, и текст мог тихо прийти повторно от другого источника."""
-        user_id = bot.extract_user_id(update)
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         parts   = payload.split("|")
         scheduled_id = int(parts[1])
         folder_id    = int(parts[2])
@@ -806,29 +805,29 @@ def register(dp: MaxDispatcher) -> None:
             except Exception as e:
                 log.warning(f"cb_confirm_del_slot: не удалось удалить старый пост {old_post_id}: {e}")
         db.mark_scheduled_done(scheduled_id)
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         await bot.answer_callback(cb_id, "Удалён")
         await _show_review(bot, folder_id, max(0, index - 1), msg_mid, date_str, "ap")
 
     @dp.on_callback("ap_edit|")
     @dp.on_callback("today_edit|")
-    async def cb_edit(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_edit(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         cb_prefix = _cb_prefix(payload)
         parts   = payload.split("|")
         scheduled_id = int(parts[1])
         folder_id    = int(parts[2]) if len(parts) > 2 else None
         index        = int(parts[3]) if len(parts) > 3 else 0
         date_str     = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
-        msg_mid      = bot.extract_message_id(update)
-        chat_id      = bot.extract_chat_id(update) or user_id
+        msg_mid      = update.message_id
+        chat_id      = update.chat_id or user_id
 
         current = db.get_scheduled_by_id(scheduled_id)
         if not current:
-            await bot.answer_callback(cb_id, "Пост не найден", notification=True)
+            await bot.answer_callback(cb_id, "Пост не найден")
             return
 
         set_state(user_id, AutopilotStates.waiting_edit_text)
@@ -858,7 +857,7 @@ def register(dp: MaxDispatcher) -> None:
                     text=prompt_text,
                     attachments=[inline_keyboard(prompt_kb)],
                 )
-                final_prompt_mid = extract_mid(resp)
+                final_prompt_mid = message_id_of(resp)
             except Exception as e:
                 log.error(f"cb_edit: send_message fallback не удался: {e}")
 
@@ -874,11 +873,11 @@ def register(dp: MaxDispatcher) -> None:
 
     @dp.on_callback("ap_edit_cancel|")
     @dp.on_callback("today_edit_cancel|")
-    async def cb_edit_cancel(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_edit_cancel(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         cb_prefix = _cb_prefix(payload)
         parts   = payload.split("|")
         folder_id = int(parts[2]) if len(parts) > 2 and parts[2] != "None" else None
@@ -886,17 +885,17 @@ def register(dp: MaxDispatcher) -> None:
         date_str  = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
         clear_state(user_id)
         user_editing_scheduled_id.pop(user_id, None)
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         await bot.answer_callback(cb_id, "Отменено")
         if folder_id is not None:
             await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
 
     @dp.on_callback("ap_back_to_cities")
-    async def cb_ap_back(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_back(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         clear_state(user_id)
         folders = db.get_folders()
         if msg_mid:
@@ -911,10 +910,10 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("ap_close")
-    async def cb_ap_close(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ap_close(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         clear_state(user_id)
         await show_main(bot, update, user_id)
         await bot.answer_callback(cb_id)
@@ -924,10 +923,10 @@ def register(dp: MaxDispatcher) -> None:
     # ------------------------------------------------------------------
 
     @dp.on_message("/today")
-    async def cmd_today(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_today(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         kb = _today_cities_kb()
         if kb is None:
             await bot.send_message(chat_id=chat_id, text="Нет городов с включённым автопилотом.")
@@ -943,14 +942,14 @@ def register(dp: MaxDispatcher) -> None:
     # ------------------------------------------------------------------
 
     @dp.on_message(None)
-    async def fsm_autopilot_edit(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def fsm_autopilot_edit(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         if not in_state(user_id, AutopilotStates.waiting_edit_text):
             return
 
         text, markup = admin_text(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         data         = user_editing_scheduled_id.pop(user_id, {})
         scheduled_id = data.get('scheduled_id')
@@ -977,7 +976,7 @@ def register(dp: MaxDispatcher) -> None:
                 pass
 
         if folder_id is not None:
-            chat_id = bot.extract_chat_id(update) or user_id
+            chat_id = update.chat_id or user_id
             date_str = data.get('date') or clock.msk_now().strftime("%Y-%m-%d")
             try:
                 await _show_review_new(bot, chat_id, folder_id, index, date_str, cb_prefix)

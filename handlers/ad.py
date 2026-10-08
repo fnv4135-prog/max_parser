@@ -40,8 +40,10 @@ import logging
 from datetime import date, datetime, timedelta
 
 from database import db
-from handlers._kb import CITY_COLUMNS, extract_mid, grid, is_admin, open_menu, short_city_name, show_main
+from handlers._kb import CITY_COLUMNS, grid, is_admin, open_menu, short_city_name, show_main
 from max_api import (
+    Update,
+    message_id_of,
     MaxDispatcher,
     btn_callback,
     inline_keyboard,
@@ -261,7 +263,7 @@ async def _show(bot, chat_id: int, user_id: int, text: str, kb: list) -> None:
         except Exception as e:
             log.warning(f"[AD] edit_message {mid} failed, sending a new message: {e}")
     resp = await bot.send_message(chat_id=chat_id, text=text, attachments=attachments or None)
-    user_ad_msg_id[user_id] = extract_mid(resp)
+    user_ad_msg_id[user_id] = message_id_of(resp)
 
 
 async def _delete_preview(bot, data: dict) -> None:
@@ -275,7 +277,7 @@ async def _delete_preview(bot, data: dict) -> None:
 
 async def _answer(bot, cb_id, text: str | None = None) -> None:
     try:
-        await bot.answer_callback(cb_id, text, notification=bool(text))
+        await bot.answer_callback(cb_id, text)
     except Exception as e:
         log.warning(f"[AD] answer_callback failed: {e}")
 
@@ -319,7 +321,7 @@ def _chosen_moment(data: dict) -> datetime:
 # Вход в сценарий (команда /ad и кнопка "Реклама" в главном меню)
 # ---------------------------------------------------------------------------
 
-async def start_ad_flow(bot, update: dict, user_id: int) -> None:
+async def start_ad_flow(bot, update: Update, user_id: int) -> None:
     old = user_ad_data.pop(user_id, None)
     if old:
         await _delete_preview(bot, old)
@@ -391,7 +393,7 @@ async def _show_preview(bot, chat_id: int, user_id: int) -> None:
     attachments = ad_media.to_attachments(data["media"])
     resp = await bot.send_message(chat_id=chat_id, text=post_text,
                                   attachments=attachments or None, format="html")
-    preview_mid = extract_mid(resp)
+    preview_mid = message_id_of(resp)
     if preview_mid:
         data["preview_mids"].append(preview_mid)
 
@@ -485,20 +487,20 @@ def _result_text(published: list, failed: list) -> str:
 def register(dp: MaxDispatcher) -> None:
 
     @dp.on_message("/ad")
-    async def cmd_ad(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_ad(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         log.info(f"/ad from user_id={user_id}")
         await start_ad_flow(bot, update, user_id)
 
     @dp.on_callback("ad_noop")
-    async def cb_ad_noop(update: dict, bot) -> None:
-        await _answer(bot, bot.extract_callback_id(update))
+    async def cb_ad_noop(update: Update, bot) -> None:
+        await _answer(bot, update.callback_id)
 
     @dp.on_callback("ad_cancel")
-    async def cb_ad_cancel(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_cancel(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         data = user_ad_data.pop(user_id, None)
@@ -510,12 +512,12 @@ def register(dp: MaxDispatcher) -> None:
 
     # --- 1. Текст -----------------------------------------------------------
     @dp.on_message(None)
-    async def fsm_ad_text(update: dict, bot):
-        user_id = bot.extract_user_id(update)
+    async def fsm_ad_text(update: Update, bot):
+        user_id = update.user_id
         if not user_id or not is_admin(user_id) or not in_state(user_id, AdStates.waiting_text):
             return
         text, markup = admin_text(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         if not text:
             await _show(bot, chat_id, user_id, "Текст не может быть пустым.\n\n" + TEXT_PROMPT, [[_btn_cancel()]])
             return True
@@ -527,19 +529,19 @@ def register(dp: MaxDispatcher) -> None:
 
     # --- 2. Медиа -----------------------------------------------------------
     @dp.on_message(None)
-    async def fsm_ad_media(update: dict, bot):
-        user_id = bot.extract_user_id(update)
+    async def fsm_ad_media(update: Update, bot):
+        user_id = update.user_id
         if not user_id or not is_admin(user_id) or not in_state(user_id, AdStates.waiting_media):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
-        text = bot.extract_text(update).strip()
+        chat_id = update.chat_id or user_id
+        text = update.text.strip()
 
         # Старые команды продолжают работать наравне с кнопками.
         if text in ("/done", "/skip"):
             await _ask_city(bot, chat_id, user_id)
             return True
 
-        media_atts = [a for a in bot.extract_attachments(update) if a.get("type") in ("image", "video")]
+        media_atts = [a for a in update.attachments if a.get("type") in ("image", "video")]
         if not media_atts:
             await _ask_media(bot, chat_id, user_id, note="Нужно фото или видео.")
             return True
@@ -557,36 +559,36 @@ def register(dp: MaxDispatcher) -> None:
         return True
 
     @dp.on_callback("ad_media_done")
-    async def cb_ad_media_done(update: dict, bot) -> None:
+    async def cb_ad_media_done(update: Update, bot) -> None:
         await _media_finished(update, bot)
 
     @dp.on_callback("ad_media_skip")
-    async def cb_ad_media_skip(update: dict, bot) -> None:
+    async def cb_ad_media_skip(update: Update, bot) -> None:
         await _media_finished(update, bot)
 
-    async def _media_finished(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def _media_finished(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         if not _ad_data(user_id).get("text"):
             await _answer(bot, cb_id, STALE)
             return
         await _answer(bot, cb_id)
-        await _ask_city(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_city(bot, update.chat_id or user_id, user_id)
 
     # --- 3. Города -----------------------------------------------------------
     @dp.on_callback("ad_city|")
-    async def cb_ad_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         data = _ad_data(user_id)
         if not data.get("text"):
             await _answer(bot, cb_id, STALE)
             return
-        raw = (bot.extract_callback_data(update) or "").split("|")[1]
+        raw = (update.callback_data or "").split("|")[1]
         all_ids = [f["id"] for f in _cities_with_channels()]
         key = raw if raw == "all" else int(raw)
         data["cities"] = [c for c in _toggle(data["cities"], key, all_ids) if c in all_ids]
@@ -594,14 +596,14 @@ def register(dp: MaxDispatcher) -> None:
         allowed = {ch["channel_id"] for ch in _channels_of(data["cities"])}
         data["channels"] = [ch for ch in data["channels"] if ch in allowed]
         await _answer(bot, cb_id)
-        await _ask_city(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_city(bot, update.chat_id or user_id, user_id)
 
     @dp.on_callback("ad_cities_done")
-    async def cb_ad_cities_done(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_cities_done(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         data = _ad_data(user_id)
         if not data.get("text"):
             await _answer(bot, cb_id, STALE)
@@ -610,31 +612,31 @@ def register(dp: MaxDispatcher) -> None:
             await _answer(bot, cb_id, "Отметьте хотя бы один город.")
             return
         await _answer(bot, cb_id)
-        await _ask_channels(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_channels(bot, update.chat_id or user_id, user_id)
 
     # --- 4. Каналы ----------------------------------------------------------
     @dp.on_callback("ad_toggle|")
-    async def cb_ad_toggle(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_toggle(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         data = _ad_data(user_id)
         if not data.get("text") or not data["cities"]:
             await _answer(bot, cb_id, STALE)
             return
-        key = (bot.extract_callback_data(update) or "").split("|")[1]
+        key = (update.callback_data or "").split("|")[1]
         all_ids = [ch["channel_id"] for ch in _channels_of(data["cities"])]
         data["channels"] = [ch for ch in _toggle(data["channels"], key, all_ids) if ch in all_ids]
         await _answer(bot, cb_id)
-        await _ask_channels(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_channels(bot, update.chat_id or user_id, user_id)
 
     @dp.on_callback("ad_channels_done")
-    async def cb_ad_channels_done(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_channels_done(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         data = _ad_data(user_id)
         if not data.get("text"):
             await _answer(bot, cb_id, STALE)
@@ -643,45 +645,45 @@ def register(dp: MaxDispatcher) -> None:
             await _answer(bot, cb_id, "Выберите хотя бы один канал.")
             return
         await _answer(bot, cb_id)
-        await _ask_signature(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_signature(bot, update.chat_id or user_id, user_id)
 
     # --- 5. Подпись ---------------------------------------------------------
     @dp.on_callback("ad_sig|")
-    async def cb_ad_sig(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_sig(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         data = _ad_data(user_id)
         if not _is_complete(data):
             await _answer(bot, cb_id, STALE)
             return
-        data["signature"] = (bot.extract_callback_data(update) or "").split("|")[1] == "1"
+        data["signature"] = (update.callback_data or "").split("|")[1] == "1"
         await _answer(bot, cb_id)
-        await _ask_signature(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_signature(bot, update.chat_id or user_id, user_id)
 
     # --- 6. Предпросмотр ----------------------------------------------------
     @dp.on_callback("ad_preview")
-    async def cb_ad_preview(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_preview(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         if not _is_complete(_ad_data(user_id)):
             await _answer(bot, cb_id, STALE)
             return
         await _answer(bot, cb_id)
-        await _show_preview(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _show_preview(bot, update.chat_id or user_id, user_id)
 
     @dp.on_callback("ad_back|")
-    async def cb_ad_back(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_back(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id = update.callback_id
+        chat_id = update.chat_id or user_id
         data = _ad_data(user_id)
-        target = (bot.extract_callback_data(update) or "").split("|")[1]
+        target = (update.callback_data or "").split("|")[1]
         # С экрана каналов назад к городам можно, даже если ни один канал не отмечен.
         ready = data.get("text") if target == "cities" else _is_complete(data)
         if not ready:
@@ -699,12 +701,12 @@ def register(dp: MaxDispatcher) -> None:
             await _show_preview(bot, chat_id, user_id)
 
     @dp.on_callback("ad_publish_now")
-    async def cb_ad_publish_now(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_publish_now(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id = update.callback_id
+        chat_id = update.chat_id or user_id
         data = user_ad_data.get(user_id) or {}
         if not _is_complete(data):
             await _answer(bot, cb_id, STALE)
@@ -721,57 +723,57 @@ def register(dp: MaxDispatcher) -> None:
 
     # --- 7. Время -----------------------------------------------------------
     @dp.on_callback("ad_schedule")
-    async def cb_ad_schedule(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_schedule(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         if not _is_complete(_ad_data(user_id)):
             await _answer(bot, cb_id, STALE)
             return
         await _answer(bot, cb_id)
-        await _ask_date(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_date(bot, update.chat_id or user_id, user_id)
 
     @dp.on_callback("ad_cal|")
-    async def cb_ad_cal(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_cal(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         if not _is_complete(_ad_data(user_id)):
             await _answer(bot, cb_id, STALE)
             return
-        year, month = (int(x) for x in (bot.extract_callback_data(update) or "").split("|")[1].split("-"))
+        year, month = (int(x) for x in (update.callback_data or "").split("|")[1].split("-"))
         await _answer(bot, cb_id)
-        await _show(bot, bot.extract_chat_id(update) or user_id, user_id,
+        await _show(bot, update.chat_id or user_id, user_id,
                     "Выберите дату (МСК):", _calendar_kb(year, month, clock.msk_now()))
 
     @dp.on_callback("ad_date|")
-    async def cb_ad_date(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_date(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         data = _ad_data(user_id)
         if not _is_complete(data):
             await _answer(bot, cb_id, STALE)
             return
-        data["date"] = (bot.extract_callback_data(update) or "").split("|")[1]
+        data["date"] = (update.callback_data or "").split("|")[1]
         await _answer(bot, cb_id)
-        await _ask_hour(bot, bot.extract_chat_id(update) or user_id, user_id)
+        await _ask_hour(bot, update.chat_id or user_id, user_id)
 
     @dp.on_callback("ad_hour|")
-    async def cb_ad_hour(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_hour(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id = update.callback_id
+        chat_id = update.chat_id or user_id
         data = _ad_data(user_id)
         if not _is_complete(data) or not data.get("date"):
             await _answer(bot, cb_id, STALE)
             return
-        raw = (bot.extract_callback_data(update) or "").split("|")[1]
+        raw = (update.callback_data or "").split("|")[1]
         if raw != "back":             # "back" = "Назад" с подтверждения: час уже выбран
             data["hour"] = int(raw)
         elif data.get("hour") is None:
@@ -787,16 +789,16 @@ def register(dp: MaxDispatcher) -> None:
                     _minutes_kb(day, data["hour"], now))
 
     @dp.on_callback("ad_min|")
-    async def cb_ad_min(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_min(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         data = _ad_data(user_id)
         if not _is_complete(data) or not data.get("date") or data.get("hour") is None:
             await _answer(bot, cb_id, STALE)
             return
-        data["minute"] = int((bot.extract_callback_data(update) or "").split("|")[1])
+        data["minute"] = int((update.callback_data or "").split("|")[1])
         await _answer(bot, cb_id)
         moment = _chosen_moment(data)
         text = (
@@ -804,15 +806,15 @@ def register(dp: MaxDispatcher) -> None:
             f"Каналы ({len(data['channels'])}): {', '.join(_selected_names(data))}\n"
             f"Подпись: {_signature_label(data)}"
         )
-        await _show(bot, bot.extract_chat_id(update) or user_id, user_id, text, _confirm_kb())
+        await _show(bot, update.chat_id or user_id, user_id, text, _confirm_kb())
 
     @dp.on_callback("ad_confirm")
-    async def cb_ad_confirm(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ad_confirm(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id = update.callback_id
+        chat_id = update.chat_id or user_id
         data = user_ad_data.get(user_id) or {}
         if not _is_complete(data) or data.get("minute") is None:
             await _answer(bot, cb_id, STALE)

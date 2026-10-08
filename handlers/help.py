@@ -1,6 +1,6 @@
 # handlers/help.py
 import logging
-from max_api import MaxDispatcher
+from max_api import MaxDispatcher, Update
 from handlers._kb import is_admin
 
 log = logging.getLogger(__name__)
@@ -42,11 +42,11 @@ _HELP_TEXT = (
 def register(dp: MaxDispatcher) -> None:
 
     @dp.on_message("/help")
-    async def cmd_help(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_help(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         log.info(f"/help from user_id={user_id}")
 
 

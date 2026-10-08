@@ -26,10 +26,9 @@
 import logging
 from typing import Optional, Tuple, List
 
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import (
-    is_admin, extract_mid,
-    post_preview_kb, post_restart_kb,
+    is_admin, post_preview_kb, post_restart_kb,
     open_menu, show_main, city_button, city_kb,
 )
 from database import db
@@ -210,13 +209,13 @@ async def _cleanup_all(bot, chat_id: int, user_id: int,
 # Регистрация
 # ---------------------------------------------------------------------------
 
-async def _show_posts_for_user(bot, update: dict, user_id: int) -> None:
+async def _show_posts_for_user(bot, update: Update, user_id: int) -> None:
     """Общая логика показа постов — вызывается из cmd_posts и menu_posts."""
     from state import clear_state, user_main_msg_id
     clear_state(user_id)
     user_posts_cache.pop(user_id, None)
     user_pages.pop(user_id, None)
-    chat_id = bot.extract_chat_id(update) or user_id
+    chat_id = update.chat_id or user_id
     await _cleanup_all(bot, chat_id, user_id)
     folders = db.get_folders()
     if not folders:
@@ -234,7 +233,7 @@ async def _show_posts_for_user(bot, update: dict, user_id: int) -> None:
                 "📭 Нет постов. Запустите /parse_now.",
                 [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
             return
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         old_mid = user_main_msg_id.get(user_id)
         target = msg_mid or old_mid
         if target:
@@ -248,7 +247,7 @@ async def _show_posts_for_user(bot, update: dict, user_id: int) -> None:
                 pass
         resp = await bot.send_message(chat_id=chat_id, text=text,
                                       attachments=[inline_keyboard(kb)])
-        mid = extract_mid(resp)
+        mid = message_id_of(resp)
         user_list_msg_id[user_id] = mid
         user_main_msg_id[user_id] = mid
         return
@@ -268,12 +267,12 @@ def register(dp: MaxDispatcher) -> None:
     # /posts — выбор города
     # ------------------------------------------------------------------
     @dp.on_message("/posts")
-    async def cmd_posts(update: dict, bot) -> None:
+    async def cmd_posts(update: Update, bot) -> None:
         try:
-            user_id = bot.extract_user_id(update)
+            user_id = update.user_id
             if not user_id or not is_admin(user_id):
                 return
-            chat_id = bot.extract_chat_id(update) or user_id
+            chat_id = update.chat_id or user_id
             log.info(f"/posts from user_id={user_id}")
 
             clear_state(user_id)
@@ -300,7 +299,7 @@ def register(dp: MaxDispatcher) -> None:
                         text="📭 Нет новых постов. Запустите парсинг через /parse_now.",
                         attachments=[inline_keyboard(post_restart_kb())],
                     )
-                    user_list_msg_id[user_id] = extract_mid(resp)
+                    user_list_msg_id[user_id] = message_id_of(resp)
                     return
                 text, rows = _source_stats_kb(folder['id'])
                 resp = await bot.send_message(
@@ -308,7 +307,7 @@ def register(dp: MaxDispatcher) -> None:
                     text=text,
                     attachments=[inline_keyboard(rows)],
                 )
-                user_list_msg_id[user_id] = extract_mid(resp)
+                user_list_msg_id[user_id] = message_id_of(resp)
                 return
 
             # Несколько городов — выбор
@@ -318,7 +317,7 @@ def register(dp: MaxDispatcher) -> None:
                 text="🏙 Выберите город для просмотра постов:",
                 attachments=[inline_keyboard(rows)],
             )
-            user_list_msg_id[user_id] = extract_mid(resp)
+            user_list_msg_id[user_id] = message_id_of(resp)
 
         except Exception as e:
             log.exception(f"[POSTS] Ошибка в cmd_posts: {e}")
@@ -335,13 +334,13 @@ def register(dp: MaxDispatcher) -> None:
     # Выбор города → выбор фильтра
     # ------------------------------------------------------------------
     @dp.on_callback("posts_city|")
-    async def cb_posts_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_posts_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         folder_id = int(payload.split("|")[1])
         user_selected_folder_for_publish[user_id] = folder_id
@@ -370,21 +369,21 @@ def register(dp: MaxDispatcher) -> None:
     # Выбор фильтра → загрузка постов
     # ------------------------------------------------------------------
     @dp.on_callback("filter_source|")
-    async def cb_filter_source(update: dict, bot) -> None:
+    async def cb_filter_source(update: Update, bot) -> None:
         try:
-            user_id = bot.extract_user_id(update)
+            user_id = update.user_id
             if not user_id or not is_admin(user_id):
                 return
-            cb_id = bot.extract_callback_id(update)
-            payload = bot.extract_callback_data(update) or ""
-            msg_mid = bot.extract_message_id(update)
+            cb_id = update.callback_id
+            payload = update.callback_data or ""
+            msg_mid = update.message_id
 
             source_filter = payload.split("|")[1]
             folder_id = user_selected_folder_for_publish.get(user_id)
 
 
             if not folder_id:
-                await bot.answer_callback(cb_id, "Выберите город заново через /posts", notification=True)
+                await bot.answer_callback(cb_id, "Выберите город заново через /posts")
                 return
 
             user_source_filter[user_id] = source_filter
@@ -415,7 +414,7 @@ def register(dp: MaxDispatcher) -> None:
                 await bot.answer_callback(cb_id)
         except Exception:
             try:
-                await bot.answer_callback(bot.extract_callback_id(update), "❌ Ошибка", notification=True)
+                await bot.answer_callback(update.callback_id, "❌ Ошибка")
             except Exception:
                 pass
 
@@ -423,20 +422,20 @@ def register(dp: MaxDispatcher) -> None:
     # Пагинация
     # ------------------------------------------------------------------
     @dp.on_callback("posts_page|")
-    async def cb_posts_page(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_posts_page(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         page = int(payload.split("|")[1])
         user_pages[user_id] = page
 
         text, rows = render_posts_page(user_id, page)
         if rows is None:
-            await bot.answer_callback(cb_id, text, notification=True)
+            await bot.answer_callback(cb_id, text)
             return
 
         if msg_mid:
@@ -449,16 +448,16 @@ def register(dp: MaxDispatcher) -> None:
     # Обновить список
     # ------------------------------------------------------------------
     @dp.on_callback("refresh_posts")
-    async def cb_refresh(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_refresh(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         folder_id = user_selected_folder_for_publish.get(user_id)
         if not folder_id:
-            await bot.answer_callback(cb_id, "Выберите город заново через /posts", notification=True)
+            await bot.answer_callback(cb_id, "Выберите город заново через /posts")
             return
 
         posts = await _load_posts(user_id)
@@ -486,16 +485,16 @@ def register(dp: MaxDispatcher) -> None:
     # Сменить фильтр (вернуться к выбору источника)
     # ------------------------------------------------------------------
     @dp.on_callback("change_filter")
-    async def cb_change_filter(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_change_filter(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         folder_id = user_selected_folder_for_publish.get(user_id)
         if not folder_id:
-            await bot.answer_callback(cb_id, "Выберите город заново через /posts", notification=True)
+            await bot.answer_callback(cb_id, "Выберите город заново через /posts")
             return
 
         text, rows = _source_stats_kb(folder_id)
@@ -509,19 +508,19 @@ def register(dp: MaxDispatcher) -> None:
     # Открыть пост
     # ------------------------------------------------------------------
     @dp.on_callback("post|")
-    async def cb_select_post(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_select_post(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        chat_id = update.chat_id or user_id
 
         post_id = int(payload.split("|")[1])
         post    = db.get_post_by_id(post_id)
 
         if not post:
-            await bot.answer_callback(cb_id, "⚠️ Пост не найден — нажмите /posts заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Пост не найден — нажмите /posts заново.")
             return
 
         # Защита от переключения города через старые кнопки
@@ -530,7 +529,6 @@ def register(dp: MaxDispatcher) -> None:
             await bot.answer_callback(
                 cb_id,
                 "⚠️ Этот пост из другого города. Нажмите /posts и выберите заново.",
-                notification=True,
             )
             return
 
@@ -598,7 +596,7 @@ def register(dp: MaxDispatcher) -> None:
                 user_list_msg_id.pop(user_id, None)
                 resp = await bot.send_message(chat_id=chat_id, text=preview_text,
                                               attachments=attachments, format='html')
-                mid = extract_mid(resp)
+                mid = message_id_of(resp)
                 user_preview_msg_ids[user_id] = [mid] if mid else []
         else:
             if list_mid_cur:
@@ -624,20 +622,20 @@ def register(dp: MaxDispatcher) -> None:
             except Exception as e:
                 log.warning(f"[POST_PREVIEW] post={post['id']} показываю без медиа: {type(e).__name__}: {e}")
                 resp = await send([kb_att])
-            mid = extract_mid(resp)
+            mid = message_id_of(resp)
             user_preview_msg_ids[user_id] = [mid] if mid else []
 
     # ------------------------------------------------------------------
     # Вернуться к списку из просмотра поста
     # ------------------------------------------------------------------
     @dp.on_callback("back_to_posts_list")
-    async def cb_back_to_list(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_back_to_list(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
 
         # Удаляем медиа-превью и старый список (если он отдельный от текущего сообщения)
         old_list_mid = user_list_msg_id.get(user_id)
@@ -670,7 +668,7 @@ def register(dp: MaxDispatcher) -> None:
                     chat_id=chat_id, text=text,
                     attachments=[inline_keyboard(rows)],
                 )
-                user_list_msg_id[user_id] = extract_mid(resp)
+                user_list_msg_id[user_id] = message_id_of(resp)
                 if msg_mid:
                     try: await bot.delete_message(msg_mid)
                     except Exception: pass
@@ -687,13 +685,13 @@ def register(dp: MaxDispatcher) -> None:
     # Перезапуск /posts из тупика (кнопка «Открыть /posts»)
     # ------------------------------------------------------------------
     @dp.on_callback("restart_posts")
-    async def cb_restart_posts(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_restart_posts(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
 
         await _cleanup_all(bot, chat_id, user_id, except_mid=msg_mid)
 
@@ -719,12 +717,12 @@ def register(dp: MaxDispatcher) -> None:
     # Закрыть список постов
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_posts")
-    async def cb_cancel_posts(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_posts(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
-        msg_mid = bot.extract_message_id(update)
+        chat_id = update.chat_id or user_id
+        msg_mid = update.message_id
         # except_mid чтобы не удалять сообщение которое переиспользуем под меню
         await _cleanup_all(bot, chat_id, user_id, except_mid=msg_mid)
         user_posts_cache.pop(user_id, None)
@@ -739,8 +737,8 @@ def register(dp: MaxDispatcher) -> None:
     # Регистрируется ПОСЛЕДНИМ — не перехватывает FSM-состояния.
     # ------------------------------------------------------------------
     @dp.on_message(None)
-    async def fallback_message(update: dict, bot):
-        user_id = bot.extract_user_id(update)
+    async def fallback_message(update: Update, bot):
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
 
@@ -748,7 +746,7 @@ def register(dp: MaxDispatcher) -> None:
         if in_state(user_id, AutopilotStates.waiting_edit_text):
             return
         clear_state(user_id)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         await bot.send_message(
             chat_id=chat_id,

@@ -11,8 +11,8 @@
 import logging
 import aiohttp
 import ssl
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
 from database import db
 from state import (
     SourceStates, set_state, clear_state, in_state,
@@ -193,8 +193,8 @@ def register(dp: MaxDispatcher) -> None:
     # /sources
     # ------------------------------------------------------------------
     @dp.on_message("/sources")
-    async def cmd_sources(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_sources(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -218,19 +218,19 @@ def register(dp: MaxDispatcher) -> None:
     # Список источников города (вход по кнопке города)
     # ------------------------------------------------------------------
     @dp.on_callback("src_list_")
-    async def cb_show_sources(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_show_sources(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         folder_id = int(payload.split("_")[2])
 
         sources = db.get_sources_by_folder(folder_id)
         folder = db.get_folder_by_id(folder_id)
         text = _sources_text(folder, sources, 'all', 0)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -245,12 +245,12 @@ def register(dp: MaxDispatcher) -> None:
     # Пагинация
     # ------------------------------------------------------------------
     @dp.on_callback("src_page_")
-    async def cb_src_page(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_src_page(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         # src_page_{folder_id}_{page}_{type_filter}
         parts = payload.split("_")
         folder_id = int(parts[2])
@@ -261,7 +261,7 @@ def register(dp: MaxDispatcher) -> None:
         folder = db.get_folder_by_id(folder_id)
         text = _sources_text(folder, sources, type_filter, page)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -278,12 +278,12 @@ def register(dp: MaxDispatcher) -> None:
     # Фильтр по типу
     # ------------------------------------------------------------------
     @dp.on_callback("src_filter_")
-    async def cb_src_filter(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_src_filter(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         # src_filter_{folder_id}_{type}
         parts = payload.split("_")
         folder_id = int(parts[2])
@@ -293,7 +293,7 @@ def register(dp: MaxDispatcher) -> None:
         folder = db.get_folder_by_id(folder_id)
         text = _sources_text(folder, sources, type_filter, 0)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -310,13 +310,13 @@ def register(dp: MaxDispatcher) -> None:
     # Назад к выбору города
     # ------------------------------------------------------------------
     @dp.on_callback("back_to_cities_sources")
-    async def cb_back_sources(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_back_sources(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         folders = db.get_folders()
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
 
         if len(folders) == 1:
             # Единственный город — сразу показываем его источники
@@ -349,23 +349,23 @@ def register(dp: MaxDispatcher) -> None:
     # Меню действий с источником
     # ------------------------------------------------------------------
     @dp.on_callback("src_action_")
-    async def cb_source_action(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_source_action(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         source_id = int(payload.split("_")[2])
 
         src = next((s for s in db.get_all_active_sources() if s['id'] == source_id), None)
         if not src:
-            await bot.answer_callback(cb_id, "Источник не найден", notification=True)
+            await bot.answer_callback(cb_id, "Источник не найден")
             return
 
         folder = db.get_folder_by_id(src['folder_id'])
         icon = _TYPE_ICONS.get(src['type'], src['type'])
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -384,20 +384,20 @@ def register(dp: MaxDispatcher) -> None:
     # Удалить источник — подтверждение
     # ------------------------------------------------------------------
     @dp.on_callback("del_source_")
-    async def cb_del_source_confirm(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_del_source_confirm(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         source_id = int(payload.split("_")[2])
 
         src = next((s for s in db.get_all_active_sources() if s['id'] == source_id), None)
         if not src:
-            await bot.answer_callback(cb_id, "Источник не найден", notification=True)
+            await bot.answer_callback(cb_id, "Источник не найден")
             return
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -413,12 +413,12 @@ def register(dp: MaxDispatcher) -> None:
     # Удалить источник — подтверждено
     # ------------------------------------------------------------------
     @dp.on_callback("confirm_del_source_")
-    async def cb_del_source_confirmed(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_del_source_confirmed(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         source_id = int(payload.split("_")[3])
 
         src = db.get_source(source_id)
@@ -434,7 +434,7 @@ def register(dp: MaxDispatcher) -> None:
 
         # 05.10 (#77): правили только текст, а MAX без новой клавиатуры
         # оставлял старые кнопки "Да, удалить" / "Нет", ошибка глоталась.
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -449,8 +449,8 @@ def register(dp: MaxDispatcher) -> None:
     # Закрыть список источников
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_sources")
-    async def cb_cancel_sources(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_sources(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -461,8 +461,8 @@ def register(dp: MaxDispatcher) -> None:
     # /add_source — старт FSM
     # ------------------------------------------------------------------
     @dp.on_message("/add_source")
-    async def cmd_add_source(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_add_source(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -480,18 +480,18 @@ def register(dp: MaxDispatcher) -> None:
     # Выбор города → выбор типа источника
     # ------------------------------------------------------------------
     @dp.on_callback("addsrc_city_")
-    async def cb_addsrc_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_addsrc_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         folder_id = int(payload.split("_")[2])
 
         user_target_folder[user_id] = folder_id
         set_state(user_id, SourceStates.waiting_type)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -507,17 +507,17 @@ def register(dp: MaxDispatcher) -> None:
     # Выбор типа → запрос значения
     # ------------------------------------------------------------------
     @dp.on_callback("src_type_")
-    async def cb_src_type(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_src_type(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
 
         if not in_state(user_id, SourceStates.waiting_type):
-            await bot.answer_callback(cb_id, "⚠️ Начните заново через /add_source", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Начните заново через /add_source")
             return
 
-        payload = bot.extract_callback_data(update) or ""
+        payload = update.callback_data or ""
         source_type = payload.split("_")[2]
         user_source_type[user_id] = source_type
         set_state(user_id, SourceStates.waiting_value)
@@ -541,7 +541,7 @@ def register(dp: MaxDispatcher) -> None:
         }
         hint = hints.get(source_type, "Введите значение источника:")
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -557,8 +557,8 @@ def register(dp: MaxDispatcher) -> None:
     # Отмена добавления
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_add_source")
-    async def cb_cancel_add_source(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_add_source(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -570,15 +570,15 @@ def register(dp: MaxDispatcher) -> None:
     # FSM: приём значения источника
     # ------------------------------------------------------------------
     @dp.on_message(None)
-    async def fsm_source_value(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def fsm_source_value(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         if not in_state(user_id, SourceStates.waiting_value):
             return
 
-        value = bot.extract_text(update).strip()
-        chat_id = bot.extract_chat_id(update) or user_id
+        value = update.text.strip()
+        chat_id = update.chat_id or user_id
 
         if not value:
             await bot.send_message(
@@ -616,7 +616,7 @@ def register(dp: MaxDispatcher) -> None:
 
             # Валидация RSS
             wait_msg = await bot.send_message(chat_id=chat_id, text="⏳ Проверяю RSS ленту...")
-            wait_mid = extract_mid(wait_msg)
+            wait_mid = message_id_of(wait_msg)
             ok, err = await _validate_rss_url(value)
             if wait_mid:
                 try: await bot.delete_message(wait_mid)
@@ -643,7 +643,7 @@ def register(dp: MaxDispatcher) -> None:
             ),
             format="html",
         )
-        confirm_mid = extract_mid(resp)
+        confirm_mid = message_id_of(resp)
         if confirm_mid:
             delete_message_later(bot, confirm_mid, delay=15)
         return True
