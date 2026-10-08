@@ -3,6 +3,7 @@
 # Updating a package: change its line in a separate PR, CI must pass,
 # then on the server: venv/bin/pip install -r requirements.txt
 aiohttp==3.13.5
+markupsafe==3.0.3  # max_api/text.py: plain text or HTML is the type of the text (#21)
 python-dotenv==1.2.2
 apscheduler==3.11.2
 feedparser==6.0.12

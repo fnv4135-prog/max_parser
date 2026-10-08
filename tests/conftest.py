@@ -58,12 +58,17 @@ def clean_state_and_db():
 
 
 @pytest.fixture(autouse=True)
-def bot_touches_only_its_own_messages():
+def bot_touches_only_its_own_messages(caplog):
     """MAX refuses to edit or delete a user's message in a dialog. Handlers
-    catch that error, so it would pass unnoticed; this makes it a failure (#36)."""
+    catch that error, so it would pass unnoticed; this makes it a failure (#36).
+    The same for HTML built as a plain str (#21): sent, or escaped by render.
+    A test that provokes [MAX_TEXT] on purpose clears caplog after checking it."""
     from fakes import FakeBot
 
     FakeBot.instances.clear()
     yield
     denied = [d for bot in FakeBot.instances for d in bot.denied]
     assert not denied, f"bot tried to change messages it did not send: {denied}"
+    lost = [t for bot in FakeBot.instances for t in bot.plain_with_tags]
+    lost += [r.getMessage() for r in caplog.records if "[MAX_TEXT]" in r.getMessage()]
+    assert not lost, f"HTML sent as plain text (tags would show as is; build it as Markup): {lost}"

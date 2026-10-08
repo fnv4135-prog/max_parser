@@ -102,6 +102,33 @@ def test_too_long_signature_is_refused_and_can_be_sent_again(admin, start):
         assert user_custom_signature[ADMIN] == "Короткая"
 
 
+SIGNATURE = '<a href="https://max.ru/join/a"><u>ВН. Подписаться!</u></a>'
+
+
+def test_a_stored_signature_is_shown_formatted_on_its_screens(admin):
+    """Signatures are stored as HTML (#28). Their screens used to go out with
+    format="html" for any text; now HTML is a type (#21), and these screens
+    once built it as a plain f-string, which would show the tags as is."""
+    from markupsafe import Markup
+    from state import user_current_post, user_custom_signature
+    channel = db.add_publish_channel(1, "-100500", "Канал <1>")
+    db.update_publish_channel_signature(channel, SIGNATURE)
+    admin.press(f"ch_action_{channel}")
+    text, _ = admin.bot.last_screen()
+    assert isinstance(text, Markup) and SIGNATURE in text and "Канал &lt;1&gt;" in text
+
+    post = _post()
+    user_current_post[ADMIN] = post
+    user_custom_signature[ADMIN] = SIGNATURE
+    admin.press(f"edit_post_signature|{post['id']}")
+    text, _ = admin.bot.last_screen()
+    assert isinstance(text, Markup) and SIGNATURE in text
+
+    admin.press(f"cancel_edit_sig|{post['id']}")
+    text, _ = admin.bot.last_screen()
+    assert "📝 Подпись: ВН. Подписаться!" in text                 # a one-line menu shows its text
+
+
 # --- #92: the four places where an admin types a post's text -----------------------------
 
 def test_plan_edit_keeps_formatting_to_the_channel(admin, monkeypatch):

@@ -27,10 +27,10 @@ class SlowVideoBot(FakeBot):
 class NoMediaEditBot(SlowVideoBot):
     """MAX refusing an edit that carries media."""
 
-    async def edit_message(self, message_id, text, attachments=None, format="html"):
+    async def edit_message(self, message_id, text, attachments=None):
         if any(a.get("type") != "inline_keyboard" for a in attachments or []):
             raise RuntimeError("edit with media is not allowed")
-        return await super().edit_message(message_id, text, attachments, format)
+        return await super().edit_message(message_id, text, attachments)
 
 
 def test_upload_is_measured_per_media_type(tmp_path):

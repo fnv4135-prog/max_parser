@@ -1,17 +1,17 @@
 # handlers/stopwords.py
 import logging
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import is_admin, show_main
 from database import db
 from state import set_state, clear_state, in_state, StopWordStates
 from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
-def _sw_text(words: list) -> str:
+def _sw_text(words: list) -> Markup:
     if not words:
-        return "<b>Стоп-слова</b>\n\nСписок пуст."
+        return Markup("<b>Стоп-слова</b>\n\nСписок пуст.")
     words_text = "\n".join(f"• {w}" for w in words)
-    return f"<b>Стоп-слова</b> ({len(words)} шт.):\n\n{words_text}"
+    return Markup("<b>Стоп-слова</b> ({} шт.):\n\n{}").format(len(words), words_text)
 
 
 def _sw_kb(words: list) -> list:
@@ -42,7 +42,6 @@ def register(dp: MaxDispatcher) -> None:
             chat_id=chat_id,
             text=_sw_text(words),
             attachments=[inline_keyboard(_sw_kb(words))],
-            format="html",
         )
 
     @dp.on_callback("sw_add")
@@ -56,10 +55,9 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "Введите стоп-слово или фразу.\nМожно несколько через запятую:\n\n"
-                    "<code>реклама, скидка, купить</code>",
+                    Markup("Введите стоп-слово или фразу.\nМожно несколько через запятую:\n\n"
+                    "<code>реклама, скидка, купить</code>"),
                     attachments=[inline_keyboard([[btn_callback("Отмена", "sw_cancel_add")]])],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -77,7 +75,6 @@ def register(dp: MaxDispatcher) -> None:
                 await bot.edit_message(
                     msg_mid, _sw_text(words),
                     attachments=[inline_keyboard(_sw_kb(words))],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -101,7 +98,6 @@ def register(dp: MaxDispatcher) -> None:
                 await bot.edit_message(
                     msg_mid, _sw_text(words),
                     attachments=[inline_keyboard(_sw_kb(words))],
-                    format="html",
                 )
             except Exception: pass
 

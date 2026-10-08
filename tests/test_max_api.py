@@ -16,7 +16,8 @@ from aiohttp.test_utils import TestClient, TestServer
 sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import max_api  # noqa: E402
-from max_api import MaxAPIError, MaxBot, MaxDispatcher, MaxNetworkError, Update, message_id_of  # noqa: E402
+from max_api import (MAX_TEXT_LIMIT, Markup, MaxAPIError, MaxBot, MaxDispatcher, MaxNetworkError,  # noqa: E402
+                     Update, fit_text, message_id_of)
 from max_api import transport  # noqa: E402
 
 
@@ -232,6 +233,8 @@ class FakeMax:
             return web.Response(text="<retval>1</retval>")      # not JSON: a video's answer is ignored
         if request.path == "/messages" and request.method == "POST":
             return web.json_response({"message": {"body": {"mid": "m1"}}})
+        if request.path == "/messages" and request.method == "PUT":
+            return web.json_response({"success": True})
         if request.path == "/me":
             return web.json_response({"user_id": 1, "username": "bot"})
         if request.path == "/answers":
@@ -287,8 +290,50 @@ def test_send_message_body_and_reply():
     reply, (method, path, query, body, _) = run(_with_max(test))
     import json
     assert (method, path, query) == ("POST", "/messages", {"chat_id": "-501"})
-    assert json.loads(body) == {"text": "Пост", "format": "html", "attachments": [{"type": "image"}], "notify": False}
+    assert json.loads(body) == {"text": "Пост", "attachments": [{"type": "image"}], "notify": False}
     assert message_id_of(reply) == "m1"
+
+
+def test_plain_or_html_is_the_type_of_the_text(caplog):
+    """A str is plain text: "a < b & c" reaches the reader as typed. A Markup
+    is HTML. A str with tags still goes as plain, and the mistake is logged."""
+    async def test(bot, fake):
+        await bot.send_message(chat_id=1, text="a < b & c")
+        await bot.edit_message("m1", Markup("<b>{}</b>").format("a<b>c"))
+        await bot.send_message(chat_id=1, text="<b>Заголовок</b>")
+        return [json.loads(r[3]) for r in fake.requests]
+    import json
+    with caplog.at_level(logging.WARNING, logger="max_api"):
+        plain, html, mistake = run(_with_max(test))
+    assert plain == {"text": "a < b & c", "notify": True}
+    assert html == {"text": "<b>a&lt;b&gt;c</b>", "format": "html"}
+    assert mistake == {"text": "<b>Заголовок</b>", "notify": True}
+    warned = [r.getMessage() for r in caplog.records if "[MAX_TEXT]" in r.getMessage()]
+    assert len(warned) == 1 and "Заголовок" in warned[0]
+    caplog.clear()                                           # provoked on purpose (conftest)
+
+
+def test_an_over_long_html_text_is_cut_and_sent_as_plain_text():
+    """Cutting HTML could split a tag, so the text is cut: and sent as text,
+    or "a &lt; b" unescaped by the cut would reach MAX as broken HTML."""
+    long = Markup("<b>a &lt; b</b>\n\n") + "я" * 5000
+    assert fit_text(long) == ("a < b\n\n" + "я" * 5000)[:MAX_TEXT_LIMIT]
+
+    async def test(bot, fake):
+        await bot.send_message(chat_id=1, text=long)
+        return json.loads(fake.requests[0][3])
+    import json
+    body = run(_with_max(test))
+    assert "format" not in body and body["text"].startswith("a < b\n\nя")
+
+
+@pytest.mark.parametrize("html", [
+    Markup('<a href="https://max.ru/join/' + "a" * 40 + '">x</a>') * 60 + "😀" * 2500,   # tags gone, emoji move in
+    Markup("&amp;" * 900) + "😀" * 2000,                                                # entities shrink to "&"
+])
+def test_a_cut_html_text_fits_in_what_max_receives(html):
+    out = fit_text(html)
+    assert not isinstance(out, Markup) and len(out.encode("utf-16-le")) // 2 <= MAX_TEXT_LIMIT
 
 
 def test_button_answer_always_has_a_notification():
@@ -449,3 +494,15 @@ def test_image_upload_gives_the_payload(tmp_path):
         return await bot.upload_image_file(str(picture))
     assert run(_with_max(test)) == {"photos": {"x": {"token": "ptok"}}}
     assert "image/webp" in seen[0]
+
+
+def test_the_tests_fake_bot_takes_what_max_bot_takes():
+    """FakeBot (tests/fakes.py) stands for MaxBot in every handler test. With
+    **kwargs it took format= after MaxBot stopped taking it (#21), and the ad
+    flow's crash passed the tests."""
+    import inspect
+    from fakes import FakeBot
+    for name in ("send_message", "edit_message", "delete_message", "answer_callback"):
+        real = list(inspect.signature(getattr(MaxBot, name)).parameters)
+        fake = list(inspect.signature(getattr(FakeBot, name)).parameters)
+        assert fake == real, name

@@ -1,11 +1,11 @@
 # handlers/help.py
 import logging
-from max_api import MaxDispatcher, Update
+from max_api import Markup, MaxDispatcher, Update
 from handlers._kb import is_admin
 
 log = logging.getLogger(__name__)
 
-_HELP_TEXT = (
+_HELP_TEXT = Markup(
     "📖 <b>Инструкция по использованию бота</b>\n\n"
     "<b>Важно соблюдать этапность!</b> Если что-то не работает — проверьте предыдущие шаги.\n\n"
     "🔹 <b>1. Настройка городов</b>\n"
@@ -50,4 +50,4 @@ def register(dp: MaxDispatcher) -> None:
         log.info(f"/help from user_id={user_id}")
 
 
-        await bot.send_message(chat_id=chat_id, text=_HELP_TEXT, format="html")
+        await bot.send_message(chat_id=chat_id, text=_HELP_TEXT)

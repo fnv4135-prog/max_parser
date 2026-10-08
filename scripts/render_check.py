@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from utils.message_text import LIMIT, render, size  # noqa: E402
+from utils.message_text import LIMIT, render, signature_after, size  # noqa: E402
 
 OLD_LIMIT = 4000
 
@@ -51,13 +51,13 @@ def main() -> int:
     examples = []
     for kind, rid, text, markup in rows:
         try:
-            new = render(text, markup, after=f"\n\n{signature}" if signature else "")
+            new = render(text, markup, after=signature_after(signature))
         except Exception as e:                       # noqa: BLE001 - every failure is reported
             errors += 1
             examples.append(f"ERROR {kind} {rid}: {type(e).__name__}: {e}")
             continue
         old = old_way(text, signature)
-        whole = render(text, markup, after=f"\n\n{signature}" if signature else "", limit=10 ** 9)
+        whole = render(text, markup, after=signature_after(signature), limit=10 ** 9)
         biggest = max(biggest, size(new))
         over += size(new) > LIMIT
         old_over += size(old) > LIMIT

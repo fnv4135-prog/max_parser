@@ -42,6 +42,7 @@ from datetime import date, datetime, timedelta
 from database import db
 from handlers._kb import CITY_COLUMNS, grid, is_admin, open_menu, short_city_name, show_main
 from max_api import (
+    Markup,
     Update,
     message_id_of,
     MaxDispatcher,
@@ -50,7 +51,7 @@ from max_api import (
 )
 from state import AdStates, clear_state, in_state, set_state, user_ad_data, user_ad_msg_id
 from utils import ad_media, clock
-from utils.message_text import admin_text, dump_markup, render
+from utils.message_text import admin_text, dump_markup, render, signature_after
 
 log = logging.getLogger(__name__)
 MAX_MEDIA = 10        # максимум файлов в рекламном посте
@@ -62,7 +63,7 @@ MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май"
           "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
-TEXT_PROMPT = (
+TEXT_PROMPT = Markup(
     "Отправьте текст рекламного сообщения.\n\n"
     "Форматирование - выделите текст в редакторе MAX: "
     "<b>жирный</b>, <i>курсив</i>, <u>подчёркнутый</u>, ссылка на слове."
@@ -89,10 +90,10 @@ def _hours_left(day: date, now: datetime) -> list:
 # Текст и медиа
 # ---------------------------------------------------------------------------
 
-def compose_text(text: str, markup, signature: str | None) -> str:
+def compose_text(text: str, markup, signature: str | None) -> Markup:
     """Текст рекламы с форматированием админа + подпись канала, в лимите MAX.
     Обрезается текст, а не подпись, чтобы подпись всегда дошла целиком."""
-    return render(text, markup, after=f"\n\n{signature}" if signature else "")
+    return render(text, markup, after=signature_after(signature))
 
 
 def _channel_signature(data: dict, channel_id: str) -> str | None:
@@ -328,7 +329,7 @@ async def start_ad_flow(bot, update: Update, user_id: int) -> None:
     clear_state(user_id)
     user_ad_msg_id.pop(user_id, None)
     set_state(user_id, AdStates.waiting_text)
-    mid = await open_menu(bot, update, user_id, TEXT_PROMPT, [[_btn_cancel()]], fmt="html")
+    mid = await open_menu(bot, update, user_id, TEXT_PROMPT, [[_btn_cancel()]])
     if not mid:
         from state import user_main_msg_id
         mid = user_main_msg_id.get(user_id)
@@ -392,7 +393,7 @@ async def _show_preview(bot, chat_id: int, user_id: int) -> None:
     post_text = compose_text(data["text"], data.get("markup"), _channel_signature(data, first))
     attachments = ad_media.to_attachments(data["media"])
     resp = await bot.send_message(chat_id=chat_id, text=post_text,
-                                  attachments=attachments or None, format="html")
+                                  attachments=attachments or None)
     preview_mid = message_id_of(resp)
     if preview_mid:
         data["preview_mids"].append(preview_mid)
@@ -444,7 +445,6 @@ async def _publish_now(bot, data: dict) -> tuple:
                 chat_id=int(channel_id),
                 text=compose_text(data["text"], data.get("markup"), _channel_signature(data, channel_id)),
                 attachments=attachments or None,
-                format="html",
             )
             published.append(name)
         except Exception as e:

@@ -23,6 +23,8 @@ import bisect
 import html
 import logging
 
+from markupsafe import Markup
+
 log = logging.getLogger(__name__)
 
 # type -> (opening tag, closing tag). Order of this dict = nesting order for
@@ -71,7 +73,7 @@ def _tags_for(element: dict) -> tuple[str, str] | None:
     return _TAGS.get(kind)
 
 
-def markup_to_html(text: str, markup: list | None) -> str:
+def markup_to_html(text: str, markup: list | None) -> Markup:
     """HTML for MAX format="html" from MAX's plain text and markup list."""
     text = text or ""
     starts = _utf16_starts(text)
@@ -114,4 +116,4 @@ def markup_to_html(text: str, markup: list | None) -> str:
             out.append(s[3][0])
         if nxt is not None:
             out.append(html.escape(text[pos:nxt], quote=False))
-    return "".join(out)
+    return Markup("".join(out))      # every piece of text and every URL above is escaped

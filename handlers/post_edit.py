@@ -27,7 +27,7 @@ import json
 import logging
 from datetime import datetime
 
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers.posts import sort_newest_first
 from handlers._kb import (
     is_admin, edit_or_send,
@@ -45,7 +45,8 @@ from state import (
 )
 from utils import clock
 from utils.delete_utils import delete_message_later
-from utils.message_text import admin_html, admin_text, dump_markup, render, signature_too_long
+from utils.message_text import (admin_html, admin_text, dump_markup, render, signature_preview,
+                                signature_too_long)
 
 log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
@@ -64,7 +65,7 @@ def _validate_post_id(callback_data: str, current_post: dict) -> bool:
     return current_post is not None and current_post.get('id') == btn_post_id
 
 
-def _post_screen(post: dict, before: str, after: str = "", limit: int = 500) -> str:
+def _post_screen(post: dict, before: str | Markup, after: str | Markup = "", limit: int = 500) -> Markup:
     """Экран с текстом поста: экранирован, с форматированием админа, первые
     limit символов (#91, #92)."""
     return render(post.get('text'), post.get('text_markup'), before=before, after=after, max_visible=limit)
@@ -123,9 +124,8 @@ def register(dp: MaxDispatcher) -> None:
         if post:
             await edit_or_send(
                 bot, msg_mid, chat_id,
-                _post_screen(post, "📝 <b>Предпросмотр поста</b>\n\n", "\n\nВыберите действие:"),
+                _post_screen(post, Markup("📝 <b>Предпросмотр поста</b>\n\n"), "\n\nВыберите действие:"),
                 attachments=[inline_keyboard(post_preview_kb(post['id']))],
-                format="html",
             )
         else:
             await edit_or_send(bot, msg_mid, chat_id, "❌ Редактирование отменено.")
@@ -160,9 +160,8 @@ def register(dp: MaxDispatcher) -> None:
 
         resp = await bot.send_message(
             chat_id=chat_id,
-            text=_post_screen(post, "📝 <b>Текст обновлён!</b>\n\n", "\n\nВыберите действие:"),
+            text=_post_screen(post, Markup("📝 <b>Текст обновлён!</b>\n\n"), "\n\nВыберите действие:"),
             attachments=[inline_keyboard(post_preview_kb(post['id']))],
-            format="html",
         )
         new_mid = message_id_of(resp)
         if new_mid:
@@ -206,12 +205,11 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "⏰ Введите дату и время публикации:\n\n"
+                    Markup("⏰ Введите дату и время публикации:\n\n"
                     "Формат: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\n"
                     "Пример: <code>2026-05-01 15:30</code>\n\n"
-                    "Время московское (UTC+3).",
+                    "Время московское (UTC+3)."),
                     attachments=[inline_keyboard([[btn_callback("❌ Отмена", f"cancel_schedule|{post['id']}")]])],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -254,8 +252,7 @@ def register(dp: MaxDispatcher) -> None:
             scheduled_msk = datetime.strptime(text, "%Y-%m-%d %H:%M")
         except ValueError:
             await bot.send_message(chat_id=chat_id,
-                                   text="❌ Неверный формат. Используйте: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\nПример: <code>2026-05-01 15:30</code>",
-                                   format="html")
+                                   text=Markup("❌ Неверный формат. Используйте: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\nПример: <code>2026-05-01 15:30</code>"))
             return True
 
         if scheduled_msk <= clock.msk_now():
@@ -345,13 +342,12 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "📸 Отправьте фото и/или видео (можно несколько, до 10).\n\n"
-                    "Когда закончите — нажмите <b>Готово</b>.",
+                    Markup("📸 Отправьте фото и/или видео (можно несколько, до 10).\n\n"
+                    "Когда закончите — нажмите <b>Готово</b>."),
                     attachments=[inline_keyboard([
                         [btn_callback("✅ Готово",  f"done_replace_media|{post['id']}")],
                         [btn_callback("❌ Отмена", f"cancel_replace_photo|{post['id']}")],
                     ])],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -372,9 +368,8 @@ def register(dp: MaxDispatcher) -> None:
         if post:
             await edit_or_send(
                 bot, msg_mid, chat_id,
-                _post_screen(post, "📝 <b>Предпросмотр поста</b>\n\n", "\n\nВыберите действие:"),
+                _post_screen(post, Markup("📝 <b>Предпросмотр поста</b>\n\n"), "\n\nВыберите действие:"),
                 attachments=[inline_keyboard(post_preview_kb(post['id']))],
-                format="html",
             )
         else:
             await edit_or_send(bot, msg_mid, chat_id, "❌ Замена медиа отменена.")
@@ -434,9 +429,9 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    _post_screen(post, f"📝 <b>Медиа обновлено!</b> ({info})\n\n", "\n\nВыберите действие:"),
+                    _post_screen(post, Markup("📝 <b>Медиа обновлено!</b> ({})\n\n").format(info),
+                                 "\n\nВыберите действие:"),
                     attachments=[inline_keyboard(post_preview_kb(post['id']))],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -509,7 +504,8 @@ def register(dp: MaxDispatcher) -> None:
         current_sig = user_custom_signature.get(user_id, "")
 
         if current_sig:
-            prompt = f"📝 Текущая подпись:\n{current_sig}\n\n✍️ Введите новую подпись:"
+            prompt = (Markup("📝 Текущая подпись:\n") + Markup(current_sig)   # stored as HTML (#28)
+                      + Markup("\n\n✍️ Введите новую подпись:"))
         else:
             prompt = ("✍️ Введите подпись для этого поста.\n\n"
                       "💡 Форматирование и ссылки - выделите текст в редакторе MAX.\n\n"
@@ -564,7 +560,7 @@ def register(dp: MaxDispatcher) -> None:
         clear_state(user_id)
         post    = user_current_post.get(user_id)
         cur_sig = user_custom_signature.get(user_id)
-        sig_line = (f"\n\n📝 Подпись: {cur_sig[:50]}{'...' if len(cur_sig) > 50 else ''}"
+        sig_line = (f"\n\n📝 Подпись: {signature_preview(cur_sig)}"
                     if cur_sig else "\n\n📝 Подпись: стандартная")
         chat_id = update.chat_id or user_id
 
@@ -603,7 +599,7 @@ def register(dp: MaxDispatcher) -> None:
         user_custom_signature[user_id] = signature
         post = user_current_post.get(user_id)
 
-        sig_preview = plain[:50] + ("..." if len(plain) > 50 else "")
+        sig_preview = signature_preview(signature)
         resp = await bot.send_message(
             chat_id=chat_id,
             text=f"✅ Подпись установлена!\n\n📝 {sig_preview}\n\nВыберите действие:",

@@ -20,7 +20,7 @@ from datetime import UTC, datetime as _dt, time as _time, timedelta as _td
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
-from max_api import message_id_of
+from max_api import Markup, message_id_of
 from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
 from database import db
 from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
@@ -424,14 +424,13 @@ async def _send_scheduled_ad(bot, channel_id: int, sch: dict) -> None:
     Текст - простой текст, разметка и подпись канала по отдельности; HTML
     собирается здесь, как для новостей (utils/message_text.py, #92).
     """
-    from utils.message_text import render
+    from utils.message_text import render, signature_after
     attachments = ad_media.to_attachments(ad_media.load(sch.get('media_list')))
     signature = sch.get('signature')
     await bot.send_message(
         chat_id=channel_id,
-        text=render(sch.get('text'), sch.get('text_markup'), after=f"\n\n{signature}" if signature else ""),
+        text=render(sch.get('text'), sch.get('text_markup'), after=signature_after(signature)),
         attachments=attachments or None,
-        format="html",
     )
 
 
@@ -890,7 +889,7 @@ async def _notify_urgent_admins() -> None:
     """Обновляет у каждого админа уведомление со счётчиком срочных."""
     count = db.get_urgent_count()
     bot = get_bot()
-    text = f"Срочных новостей: <b>{count}</b>\n\nНажмите кнопку Срочные в меню"
+    text = Markup("Срочных новостей: <b>{}</b>\n\nНажмите кнопку Срочные в меню").format(count)
     for admin_id in ADMIN_IDS:
         await _send_or_edit_urgent_notice(admin_id, text, bot)
 
@@ -941,7 +940,7 @@ async def check_urgent_notify() -> None:
         count = db.get_urgent_count()
         bot = get_bot()
         if count > 0:
-            text = f"Срочных новостей: <b>{count}</b>\n\nНажмите кнопку Срочные в меню"
+            text = Markup("Срочных новостей: <b>{}</b>\n\nНажмите кнопку Срочные в меню").format(count)
             for admin_id in ADMIN_IDS:
                 await _send_or_edit_urgent_notice(admin_id, text, bot)
         else:

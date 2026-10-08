@@ -3,7 +3,7 @@ import logging
 import time
 from datetime import datetime, timedelta
 
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import is_admin, show_main, city_button, city_kb
 from database import db
 from utils import clock
@@ -27,7 +27,7 @@ def _cities_kb(folders: list) -> list:
     return city_kb(items, [btn_callback("Закрыть", "ap_close")])
 
 
-def _city_text(folder_id: int, fname: str) -> str:
+def _city_text(folder_id: int, fname: str) -> "str | Markup":
     s = db.get_autopilot_settings(folder_id)
     if not s:
         return f"Автопилот — {fname}\n\nНе настроен."
@@ -36,14 +36,15 @@ def _city_text(folder_id: int, fname: str) -> str:
     ppd        = s.get('posts_per_day', 5)
     plan_time  = s.get('plan_time', '08:00')
     report_time = s.get('report_time', '09:00')
-    return (
-        f"<b>Автопилот — {fname}</b>\n\n"
-        f"Статус: {status}\n"
-        f"Постов в день: {ppd}\n"
-        f"Слоты: {slots_str}\n"
-        f"Формирование плана: {plan_time} МСК\n"
-        f"Утренняя сводка: {report_time} МСК"
-    )
+    return Markup(
+        "<b>Автопилот — {fname}</b>\n\n"
+        "Статус: {status}\n"
+        "Постов в день: {ppd}\n"
+        "Слоты: {slots}\n"
+        "Формирование плана: {plan_time} МСК\n"
+        "Утренняя сводка: {report_time} МСК"
+    ).format(fname=fname, status=status, ppd=ppd, slots=slots_str, plan_time=plan_time,
+             report_time=report_time)
 
 
 def _city_kb(folder_id: int) -> list:
@@ -216,7 +217,7 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
     uploaded = await upload_all_timed(bot, media_urls)
 
     async def send(attachments):
-        return await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments, format="html")
+        return await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments)
 
     shown = time.monotonic()
     resp, timing = await send_with_media(bot, media_urls, send, extra=[kb_att], uploaded=uploaded)
@@ -228,11 +229,11 @@ async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_s
         user_main_msg_id[chat_id] = new_mid
 
 
-def _review_text(sch: dict, fname: str, index: int, total: int, time_str: str) -> str:
+def _review_text(sch: dict, fname: str, index: int, total: int, time_str: str) -> Markup:
     """Экран слота плана: текст слота с форматированием админа, первые 800
     символов, экранирован (#91, #92)."""
     return render(sch.get('text'), sch.get('text_markup'),
-                  before=f"<b>{fname}</b> — пост {index + 1}/{total}\nСлот: {time_str}\n\n",
+                  before=Markup("<b>{}</b> — пост {}/{}\nСлот: {}\n\n").format(fname, index + 1, total, time_str),
                   max_visible=REVIEW_PREVIEW_CHARS)
 
 
@@ -249,7 +250,6 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
                     msg_mid,
                     f"{fname} — нет запланированных постов на эту дату.",
                     attachments=[inline_keyboard(_empty_kb(folder_id, cb_prefix))],
-                    format="html",
                 )
             except Exception: pass
         return
@@ -279,7 +279,7 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
     timing = uploaded[1]
 
     async def edit(attachments):
-        return await bot.edit_message(msg_mid, nav_text, attachments=attachments, format="html")
+        return await bot.edit_message(msg_mid, nav_text, attachments=attachments)
 
     shown, fallback = time.monotonic(), False
     if msg_mid:
@@ -291,7 +291,7 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
             fallback = True
             log.warning(f"[REVIEW] правка с медиа не прошла, показываю без них: {e}")
             try:
-                await bot.edit_message(msg_mid, nav_text, attachments=[kb_att], format="html")
+                await bot.edit_message(msg_mid, nav_text, attachments=[kb_att])
             except Exception: pass
     _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, fallback,
                        time.monotonic() - started)
@@ -359,9 +359,8 @@ def register(dp: MaxDispatcher) -> None:
             return
         await bot.send_message(
             chat_id=chat_id,
-            text="<b>Автопилот</b>\n\nВыберите город:",
+            text=Markup("<b>Автопилот</b>\n\nВыберите город:"),
             attachments=[inline_keyboard(_cities_kb(folders))],
-            format="html",
         )
 
     @dp.on_callback("ap_city|")
@@ -381,7 +380,6 @@ def register(dp: MaxDispatcher) -> None:
                     msg_mid,
                     _city_text(folder_id, fname),
                     attachments=[inline_keyboard(_city_kb(folder_id))],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -405,8 +403,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
-                )
+                    attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
         await bot.answer_callback(cb_id, "Автопилот включён")
 
@@ -425,8 +422,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
-                )
+                    attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
         await bot.answer_callback(cb_id, "Автопилот выключен")
 
@@ -493,8 +489,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
-                )
+                    attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
         await bot.answer_callback(cb_id, "Слоты сохранены")
 
@@ -533,8 +528,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
-                )
+                    attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
         await bot.answer_callback(cb_id, "Сохранено")
 
@@ -573,8 +567,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
-                )
+                    attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
         await bot.answer_callback(cb_id, "Сохранено")
 
@@ -613,8 +606,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
-                )
+                    attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
         await bot.answer_callback(cb_id, "Сохранено")
 
@@ -636,8 +628,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], format="html",
-                )
+                    attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
         note = f"План пересформирован: {len(result)} постов" if result else "Не удалось сформировать план"
         await bot.answer_callback(cb_id, note)
@@ -687,9 +678,8 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"<b>{fname}</b> — выберите день:",
+                    Markup("<b>{}</b> — выберите день:").format(fname),
                     attachments=[inline_keyboard(kb)],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -902,9 +892,8 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "<b>Автопилот</b>\n\nВыберите город:",
+                    Markup("<b>Автопилот</b>\n\nВыберите город:"),
                     attachments=[inline_keyboard(_cities_kb(folders))],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)

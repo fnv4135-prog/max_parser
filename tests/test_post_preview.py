@@ -21,11 +21,11 @@ from max_api import MaxAPIError  # noqa: E402
 class MaxRefusingImages(FakeBot):
     """MAX that cannot download the photo of this post."""
 
-    async def send_message(self, chat_id, text, attachments=None, format="html", **kwargs):
+    async def send_message(self, chat_id, text, attachments=None, **kwargs):
         if any(a.get("type") == "image" for a in attachments or []):
             self.calls.append(("refused", chat_id, text, attachments))
             raise MaxAPIError("proto.payload", "Failed to upload image.", 400)
-        return await super().send_message(chat_id, text, attachments, format, **kwargs)
+        return await super().send_message(chat_id, text, attachments, **kwargs)
 
 
 def _post_with_photo():

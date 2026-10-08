@@ -26,7 +26,7 @@
 import logging
 from typing import Optional, Tuple, List
 
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import (
     is_admin, post_preview_kb, post_restart_kb,
     open_menu, show_main, city_button, city_kb,
@@ -567,7 +567,7 @@ def register(dp: MaxDispatcher) -> None:
         # Текст экранирован, форматирование админа видно, всё в лимите MAX (#91, #92).
         preview_text = render(
             text, post.get('text_markup'),
-            before=f'📝 <b>Предпросмотр поста</b> [{src_icon}{media_hint}]\n\n',
+            before=Markup('📝 <b>Предпросмотр поста</b> [{}{}]\n\n').format(src_icon, media_hint),
             after='\n\nВыберите действие:',
         )
 
@@ -584,7 +584,7 @@ def register(dp: MaxDispatcher) -> None:
         if list_mid_cur and not media_urls:
             try:
                 await bot.edit_message(list_mid_cur, preview_text,
-                                       attachments=attachments, format='html')
+                                       attachments=attachments)
                 user_preview_msg_ids[user_id] = [list_mid_cur]
                 user_list_msg_id.pop(user_id, None)
                 from state import user_main_msg_id
@@ -595,7 +595,7 @@ def register(dp: MaxDispatcher) -> None:
                     except Exception: pass
                 user_list_msg_id.pop(user_id, None)
                 resp = await bot.send_message(chat_id=chat_id, text=preview_text,
-                                              attachments=attachments, format='html')
+                                              attachments=attachments)
                 mid = message_id_of(resp)
                 user_preview_msg_ids[user_id] = [mid] if mid else []
         else:
@@ -611,7 +611,7 @@ def register(dp: MaxDispatcher) -> None:
 
             async def send(atts):
                 return await bot.send_message(chat_id=chat_id, text=preview_text,
-                                              attachments=atts, format='html')
+                                              attachments=atts)
 
             # Список уже удалён: если MAX не принял медиа ("Failed to upload
             # image" - фото ссылкой, которое MAX не смог скачать), пост
