@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 
 import pytest
 
-from max_api import MAX_TEXT_LIMIT, _fit_text
+from max_api import MAX_TEXT_LIMIT, Update, fit_text
 from utils.message_text import (
     ELLIPSIS, LIMIT, admin_text, dump_markup, load_markup, render, size, strip_with_markup,
 )
@@ -212,16 +212,17 @@ def test_strip_without_markup_and_blank_text():
 
 
 def test_admin_text_reads_the_update():
-    update = {"message": {"body": {"text": " Мы в MAX", "markup": [{"type": "strong", "from": 4, "length": 1}]}}}
+    update = Update.parse({"update_type": "message_created", "message": {"body": {
+        "text": " Мы в MAX", "markup": [{"type": "strong", "from": 4, "length": 1}]}}})
     assert admin_text(update) == ("Мы в MAX", [{"type": "strong", "from": 3, "length": 1}])
-    assert admin_text({}) == ("", None)
+    assert admin_text(Update.parse({})) == ("", None)
 
 
 # --- the last line of defence in the MAX client -----------------------------------------
 
 def test_client_cuts_by_utf16_and_logs_the_callers_bug(caplog):
     with caplog.at_level(logging.ERROR):
-        out = _fit_text("🟢" * 2100)
+        out = fit_text("🟢" * 2100)
     assert out == "🟢" * 2000 and size(out) == 4000
     assert "[MAX] text over 4000 UTF-16 units (4200)" in caplog.text
 
@@ -237,7 +238,7 @@ def test_every_send_and_edit_goes_through_the_guard():
         return {"message": {"body": {"mid": "m"}}}
 
     bot = MaxBot("token")
-    bot._request = types.MethodType(request, bot)
+    bot._http.request = types.MethodType(request, bot._http)
     long_text = "🟢" * 2100
     asyncio.run(bot.send_message(chat_id=1, text=long_text))
     asyncio.run(bot.send_message_to_user(user_id=1, text=long_text))
@@ -247,5 +248,5 @@ def test_every_send_and_edit_goes_through_the_guard():
 
 def test_client_leaves_fitting_text_alone(caplog):
     with caplog.at_level(logging.ERROR):
-        assert _fit_text("я" * 4000) == "я" * 4000
+        assert fit_text("я" * 4000) == "я" * 4000
     assert caplog.text == ""

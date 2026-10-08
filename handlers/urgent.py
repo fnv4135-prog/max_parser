@@ -11,8 +11,8 @@
 """
 import html
 import logging
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, show_main
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from handlers._kb import is_admin, show_main
 from database import db
 from state import set_state, clear_state, in_state, UrgentStates, user_editing_urgent_id
 from utils.delete_utils import delete_message_later
@@ -124,32 +124,32 @@ async def _show_same_urgent(bot, chat_id: int, post_id: int, msg_mid: str = None
 def register(dp: MaxDispatcher) -> None:
 
     @dp.on_message("/urgent")
-    async def cmd_urgent(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_urgent(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         _ensure_defaults()
         count = db.get_urgent_count()
         if count == 0:
             resp = await bot.send_message(chat_id=chat_id, text="Нет новых срочных новостей.")
-            mid = extract_mid(resp)
+            mid = message_id_of(resp)
             if mid: delete_message_later(bot, mid, delay=10)
             return
         await _show_next_urgent(bot, chat_id)
 
     @dp.on_callback("urg_next|")
-    async def cb_urg_next(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_urg_next(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
+        cb_id   = update.callback_id
         if user_id in _urgent_processing:
             log.warning(f"[ANTIFLOOD] urg_next заблокирован повторный клик: user_id={user_id}")
-            await bot.answer_callback(cb_id, "Секунду, ещё обрабатываю предыдущее...", notification=True)
+            await bot.answer_callback(cb_id, "Секунду, ещё обрабатываю предыдущее...")
             return
-        payload = bot.extract_callback_data(update) or ""
+        payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
 
         _urgent_processing.add(user_id)
         try:
@@ -175,23 +175,23 @@ def register(dp: MaxDispatcher) -> None:
             _urgent_processing.discard(user_id)
 
     @dp.on_callback("urg_pub|")
-    async def cb_urg_pub(update: dict, bot) -> None:
+    async def cb_urg_pub(update: Update, bot) -> None:
         """Показывает подтверждение перед публикацией -- саму отправку не делает."""
-        user_id = bot.extract_user_id(update)
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
 
         post = db.get_post_by_id(post_id)
         if not post:
-            await bot.answer_callback(cb_id, "Пост не найден", notification=True)
+            await bot.answer_callback(cb_id, "Пост не найден")
             return
 
         channels = db.get_publish_channels_by_folder(post['folder_id'])
         if not channels:
-            await bot.answer_callback(cb_id, "Нет каналов для публикации", notification=True)
+            await bot.answer_callback(cb_id, "Нет каналов для публикации")
             return
 
         confirm_text = f"Опубликовать в {len(channels)} канал(ов)?"
@@ -207,27 +207,27 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("urg_pub_confirm|")
-    async def cb_urg_pub_confirm(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_urg_pub_confirm(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
+        cb_id   = update.callback_id
         if user_id in _urgent_processing:
             log.warning(f"[ANTIFLOOD] urg_pub_confirm заблокирован повторный клик: user_id={user_id}")
-            await bot.answer_callback(cb_id, "Секунду, публикация уже идёт...", notification=True)
+            await bot.answer_callback(cb_id, "Секунду, публикация уже идёт...")
             return
-        payload = bot.extract_callback_data(update) or ""
+        payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
 
         post = db.get_post_by_id(post_id)
         if not post:
-            await bot.answer_callback(cb_id, "Пост не найден", notification=True)
+            await bot.answer_callback(cb_id, "Пост не найден")
             return
 
         channels = db.get_publish_channels_by_folder(post['folder_id'])
         if not channels:
-            await bot.answer_callback(cb_id, "Нет каналов для публикации", notification=True)
+            await bot.answer_callback(cb_id, "Нет каналов для публикации")
             return
 
         _urgent_processing.add(user_id)
@@ -255,30 +255,30 @@ def register(dp: MaxDispatcher) -> None:
             _urgent_processing.discard(user_id)
 
     @dp.on_callback("urg_pub_cancel|")
-    async def cb_urg_pub_cancel(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_urg_pub_cancel(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
         await bot.answer_callback(cb_id, "Отменено")
         await _show_same_urgent(bot, chat_id, post_id, msg_mid=msg_mid)
 
     @dp.on_callback("urg_edit|")
-    async def cb_urg_edit(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_urg_edit(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
 
         post = db.get_post_by_id(post_id)
         if not post:
-            await bot.answer_callback(cb_id, "Пост не найден", notification=True)
+            await bot.answer_callback(cb_id, "Пост не найден")
             return
 
         set_state(user_id, UrgentStates.waiting_edit_text)
@@ -308,7 +308,7 @@ def register(dp: MaxDispatcher) -> None:
                     text=prompt_text,
                     attachments=[inline_keyboard(prompt_kb)],
                 )
-                final_prompt_mid = extract_mid(resp)
+                final_prompt_mid = message_id_of(resp)
             except Exception as e:
                 log.error(f"cb_urg_edit: send_message fallback не удался: {e}")
 
@@ -319,29 +319,29 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("urg_edit_cancel|")
-    async def cb_urg_edit_cancel(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_urg_edit_cancel(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
         clear_state(user_id)
         user_editing_urgent_id.pop(user_id, None)
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
         await bot.answer_callback(cb_id, "Отменено")
         await _show_same_urgent(bot, chat_id, post_id, msg_mid=msg_mid)
 
     @dp.on_message(None)
-    async def fsm_urg_edit_text(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def fsm_urg_edit_text(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         if not in_state(user_id, UrgentStates.waiting_edit_text):
             return
 
         text, markup = admin_text(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         data       = user_editing_urgent_id.pop(user_id, {})
         post_id    = data.get('post_id')
@@ -366,9 +366,9 @@ def register(dp: MaxDispatcher) -> None:
         return True
 
     @dp.on_callback("urg_close")
-    async def cb_urg_close(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_urg_close(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
+        cb_id   = update.callback_id
         await show_main(bot, update, user_id)
         await bot.answer_callback(cb_id)

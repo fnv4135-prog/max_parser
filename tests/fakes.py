@@ -17,8 +17,8 @@ BOT_MESSAGE = "flow"   # a bot message the admin presses buttons on
 
 
 class FakeBot(MaxBot):
-    """MaxBot with the network replaced by a call log. The extract_* helpers
-    are the real ones, so updates are parsed exactly as in production."""
+    """MaxBot with the network replaced by a call log. Updates go through the
+    real dispatcher, so they are parsed (max_api.Update) exactly as in production."""
 
     instances: list = []
 
@@ -57,7 +57,7 @@ class FakeBot(MaxBot):
         self.calls.append(("delete", message_id))
         return {}
 
-    async def answer_callback(self, callback_id, text=None, notification=False):
+    async def answer_callback(self, callback_id, text=None):
         self.calls.append(("answer", callback_id, text))
         return {}
 

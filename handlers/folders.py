@@ -6,7 +6,7 @@ FSM-состояния: FolderStates.waiting_name, FolderStates.waiting_edit_nam
 Временные данные: user_editing_folder[user_id] = folder_id
 """
 import logging
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard
 from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, btn_close, open_menu, show_main, city_button, city_kb
 from database import db
 from state import (
@@ -58,8 +58,8 @@ def register(dp: MaxDispatcher) -> None:
     # /cities — показать список
     # ------------------------------------------------------------------
     @dp.on_message("/cities")
-    async def cmd_cities(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_cities(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -71,16 +71,16 @@ def register(dp: MaxDispatcher) -> None:
     # Кнопка «➕ Добавить город»
     # ------------------------------------------------------------------
     @dp.on_callback("add_city")
-    async def cb_add_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_add_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
-        cb_id = bot.extract_callback_id(update)
+        chat_id = update.chat_id or user_id
+        cb_id = update.callback_id
 
         set_state(user_id, FolderStates.waiting_name)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -100,39 +100,39 @@ def register(dp: MaxDispatcher) -> None:
     # Кнопка «❌ Отмена» добавления города
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_add_city")
-    async def cb_cancel_add_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_add_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
         folders = db.get_folders()
         text = "🏙 Список городов:" if folders else "📭 Нет добавленных городов.\n\nНажмите «➕ Добавить город»:"
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(msg_mid, text, attachments=[inline_keyboard(_cities_kb(folders))])
             except Exception: pass
-        try: await bot.answer_callback(bot.extract_callback_id(update))
+        try: await bot.answer_callback(update.callback_id)
         except Exception: pass
 
     # ------------------------------------------------------------------
     # Город — меню действий
     # ------------------------------------------------------------------
     @dp.on_callback("city_")
-    async def cb_city_actions(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_city_actions(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         city_id = int(payload.split("_")[1])
 
         city = db.get_folder_by_id(city_id)
         if not city:
-            await bot.answer_callback(cb_id, "Город не найден", notification=True)
+            await bot.answer_callback(cb_id, "Город не найден")
             return
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -148,18 +148,18 @@ def register(dp: MaxDispatcher) -> None:
     # Переименовать город
     # ------------------------------------------------------------------
     @dp.on_callback("edit_city_")
-    async def cb_edit_city_prompt(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_edit_city_prompt(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         city_id = int(payload.split("_")[2])
 
         user_editing_folder[user_id] = city_id
         set_state(user_id, FolderStates.waiting_edit_name)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -175,40 +175,40 @@ def register(dp: MaxDispatcher) -> None:
     # Кнопка «❌ Отмена» переименования
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_edit_city")
-    async def cb_cancel_edit_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_edit_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
         user_editing_folder.pop(user_id, None)
         folders = db.get_folders()
         text = "🏙 Список городов:" if folders else "📭 Нет добавленных городов.\n\nНажмите «➕ Добавить город»:"
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(msg_mid, text, attachments=[inline_keyboard(_cities_kb(folders))])
             except Exception: pass
-        try: await bot.answer_callback(bot.extract_callback_id(update))
+        try: await bot.answer_callback(update.callback_id)
         except Exception: pass
 
     # ------------------------------------------------------------------
     # Удалить город — подтверждение
     # ------------------------------------------------------------------
     @dp.on_callback("del_city_")
-    async def cb_del_city_confirm(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_del_city_confirm(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         city_id = int(payload.split("_")[2])
 
         city = db.get_folder_by_id(city_id)
         if not city:
-            await bot.answer_callback(cb_id, "Город не найден", notification=True)
+            await bot.answer_callback(cb_id, "Город не найден")
             return
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -225,18 +225,18 @@ def register(dp: MaxDispatcher) -> None:
     # Удалить город — подтверждено
     # ------------------------------------------------------------------
     @dp.on_callback("confirm_del_city_")
-    async def cb_del_city_confirmed(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_del_city_confirmed(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         city_id = int(payload.split("_")[3])
 
         db.delete_folder(city_id)
         clear_state(user_id)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         folders = db.get_folders()
         text = "✅ Город удалён.\n\n🏙 Список городов:" if folders else "✅ Город удалён.\n\n📭 Нет добавленных городов."
         if msg_mid:
@@ -254,16 +254,16 @@ def register(dp: MaxDispatcher) -> None:
     # Назад к списку городов
     # ------------------------------------------------------------------
     @dp.on_callback("back_to_cities_main")
-    async def cb_back_to_cities(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_back_to_cities(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
 
         folders = db.get_folders()
         text = "🏙 Список городов:" if folders else "📭 Нет добавленных городов."
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -278,8 +278,8 @@ def register(dp: MaxDispatcher) -> None:
     # Закрыть список городов
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_cities")
-    async def cb_cancel_cities(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_cities(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -289,15 +289,15 @@ def register(dp: MaxDispatcher) -> None:
     # FSM: ввод названия нового города
     # ------------------------------------------------------------------
     @dp.on_message(None)   # fallback — фильтруем по состоянию внутри
-    async def fsm_folder_text(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def fsm_folder_text(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
 
         # waiting_name — добавление города
         if in_state(user_id, FolderStates.waiting_name):
-            text = bot.extract_text(update).strip()
-            chat_id = bot.extract_chat_id(update) or user_id
+            text = update.text.strip()
+            chat_id = update.chat_id or user_id
 
             if not text:
                 await bot.send_message(chat_id=chat_id, text="❌ Название не может быть пустым. Попробуйте ещё раз:")
@@ -311,8 +311,8 @@ def register(dp: MaxDispatcher) -> None:
 
         # waiting_edit_name — переименование
         if in_state(user_id, FolderStates.waiting_edit_name):
-            text = bot.extract_text(update).strip()
-            chat_id = bot.extract_chat_id(update) or user_id
+            text = update.text.strip()
+            chat_id = update.chat_id or user_id
 
             if not text:
                 await bot.send_message(chat_id=chat_id, text="❌ Название не может быть пустым. Попробуйте ещё раз:")

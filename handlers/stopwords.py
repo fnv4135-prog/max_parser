@@ -1,7 +1,7 @@
 # handlers/stopwords.py
 import logging
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, show_main
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from handlers._kb import is_admin, show_main
 from database import db
 from state import set_state, clear_state, in_state, StopWordStates
 from utils.delete_utils import delete_message_later
@@ -33,10 +33,10 @@ def _sw_kb(words: list) -> list:
 def register(dp: MaxDispatcher) -> None:
 
     @dp.on_message("/stopwords")
-    async def cmd_stopwords(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_stopwords(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         words = db.get_stop_words()
         await bot.send_message(
             chat_id=chat_id,
@@ -46,11 +46,11 @@ def register(dp: MaxDispatcher) -> None:
         )
 
     @dp.on_callback("sw_add")
-    async def cb_sw_add(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_sw_add(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         set_state(user_id, StopWordStates.waiting_add)
         if msg_mid:
             try:
@@ -65,11 +65,11 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("sw_cancel_add")
-    async def cb_sw_cancel_add(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_sw_cancel_add(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         clear_state(user_id)
         words = db.get_stop_words()
         if msg_mid:
@@ -83,17 +83,17 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("sw_del|")
-    async def cb_sw_del(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_sw_del(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
         word    = payload.split("|", 1)[1] if "|" in payload else ""
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if db.remove_stop_word(word):
             await bot.answer_callback(cb_id, f"Удалено: {word}")
         else:
-            await bot.answer_callback(cb_id, "Не найдено", notification=True)
+            await bot.answer_callback(cb_id, "Не найдено")
             return
         words = db.get_stop_words()
         if msg_mid:
@@ -106,23 +106,23 @@ def register(dp: MaxDispatcher) -> None:
             except Exception: pass
 
     @dp.on_callback("sw_close")
-    async def cb_sw_close(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_sw_close(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
         clear_state(user_id)
         await show_main(bot, update, user_id)
         await bot.answer_callback(cb_id)
 
     @dp.on_message(None)
-    async def fsm_sw_add(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def fsm_sw_add(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         if not in_state(user_id, StopWordStates.waiting_add):
             return
 
-        text    = (bot.extract_text(update) or "").strip()
-        chat_id = bot.extract_chat_id(update) or user_id
+        text    = (update.text or "").strip()
+        chat_id = update.chat_id or user_id
 
         clear_state(user_id)
 
@@ -145,7 +145,7 @@ def register(dp: MaxDispatcher) -> None:
 
         if parts:
             resp = await bot.send_message(chat_id=chat_id, text="\n".join(parts))
-            mid = extract_mid(resp)
+            mid = message_id_of(resp)
             if mid: delete_message_later(bot, mid, delay=4)
 
         return True

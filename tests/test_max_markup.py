@@ -21,8 +21,9 @@ sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 import main  # noqa: E402
 from database import db  # noqa: E402
 from fakes import ADMIN, Admin, FakeBot  # noqa: E402
-from max_api import MaxBot  # noqa: E402
+from max_api import Update  # noqa: E402
 from utils.max_markup import markup_to_html  # noqa: E402
+from utils.message_text import admin_html  # noqa: E402
 
 JOIN = "https://max.ru/join/QyJ8shxqOD3jqBHq69g55ahURB_KcuV4M4tPbqvzjoc"
 
@@ -160,11 +161,12 @@ def test_any_markup_gives_well_nested_html_with_the_same_text():
 
 # --- the two places where an admin types a signature --------------------------------
 
-def test_maxbot_reads_markup_from_the_update():
-    update = {"message": {"body": {"text": "abc", "markup": [{"type": "underline", "from": 0, "length": 3}]}}}
-    assert MaxBot.extract_text_with_markup(None, update) == "<u>abc</u>"
-    padded = {"message": {"body": {"text": "  abc \n", "markup": [{"type": "underline", "from": 2, "length": 3}]}}}
-    assert MaxBot.extract_text_with_markup(None, padded) == "<u>abc</u>"     # stripped, the range kept on "abc"
+def test_admin_html_reads_markup_from_the_update():
+    def update(text, markup):
+        return Update.parse({"update_type": "message_created", "message": {"body": {"text": text, "markup": markup}}})
+    assert admin_html(update("abc", [{"type": "underline", "from": 0, "length": 3}])) == "<u>abc</u>"
+    padded = update("  abc \n", [{"type": "underline", "from": 2, "length": 3}])
+    assert admin_html(padded) == "<u>abc</u>"     # stripped, the range kept on "abc"
 
 
 @pytest.fixture

@@ -21,6 +21,7 @@ never cut.
 import json
 import logging
 
+from max_api import Update
 from utils.max_markup import markup_to_html
 
 log = logging.getLogger(__name__)
@@ -85,10 +86,15 @@ def signature_too_long(signature: str) -> str | None:
             f"можно до {SIGNATURE_LIMIT}. Сократите её и отправьте ещё раз:")
 
 
-def admin_text(update: dict) -> tuple[str, list | None]:
+def admin_text(update: Update) -> tuple[str, list | None]:
     """What the admin typed: stripped plain text and its MAX markup."""
-    body = (update.get("message") or {}).get("body") or {}
-    return strip_with_markup(body.get("text") or "", body.get("markup"))
+    return strip_with_markup(update.text, update.markup)
+
+
+def admin_html(update: Update) -> str:
+    """What the admin typed as HTML with their formatting (signatures, #28):
+    MAX's offsets in UTF-16, every MAX type, text and links escaped."""
+    return markup_to_html(*admin_text(update))
 
 
 def render(text: str | None, markup=None, *, before: str = "", after: str = "",

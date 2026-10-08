@@ -1,7 +1,7 @@
 # handlers/start.py
 import logging
 from database import db
-from max_api import MaxDispatcher, inline_keyboard
+from max_api import MaxDispatcher, Update, inline_keyboard
 from handlers._kb import is_admin, open_menu, show_main
 from state import (
     clear_state, user_posts_cache, user_pages, user_current_post,
@@ -16,9 +16,9 @@ log = logging.getLogger(__name__)
 def register(dp: MaxDispatcher) -> None:
 
     @dp.on_bot_started()
-    async def on_bot_started(update: dict, bot) -> None:
+    async def on_bot_started(update: Update, bot) -> None:
         """Срабатывает когда пользователь впервые открывает бота."""
-        user_id = bot.extract_user_id(update)
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         log.info(f"bot_started from user_id={user_id}")
@@ -26,11 +26,11 @@ def register(dp: MaxDispatcher) -> None:
         await show_main(bot, update, user_id)
 
     @dp.on_message("/start")
-    async def cmd_start(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_start(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         log.info(f"/start from user_id={user_id}")
         db.save_admin_chat(user_id, chat_id)
 
@@ -51,8 +51,8 @@ def register(dp: MaxDispatcher) -> None:
     # ------------------------------------------------------------------
 
     @dp.on_callback("menu_cities")
-    async def cb_menu_cities(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_cities(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         from state import clear_state
         from handlers.folders import _cities_kb
@@ -62,8 +62,8 @@ def register(dp: MaxDispatcher) -> None:
         await open_menu(bot, update, user_id, text, _cities_kb(folders))
 
     @dp.on_callback("menu_sources")
-    async def cb_menu_sources(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_sources(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         from state import clear_state
         from handlers._kb import btn_cancel
@@ -84,8 +84,8 @@ def register(dp: MaxDispatcher) -> None:
             _src_folders_kb(folders, "src_list_", "cancel_sources"))
 
     @dp.on_callback("menu_channels")
-    async def cb_menu_channels(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_channels(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         from state import clear_state
         from handlers._kb import btn_cancel
@@ -108,8 +108,8 @@ def register(dp: MaxDispatcher) -> None:
             _ch_folders_kb(folders, "ch_list_", "cancel_channels"))
 
     @dp.on_callback("menu_add_channel")
-    async def cb_menu_add_channel(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_add_channel(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         from state import clear_state
         from handlers._kb import btn_cancel
@@ -125,27 +125,27 @@ def register(dp: MaxDispatcher) -> None:
             _ch_folders_kb(folders, "addch_city_", "cancel_add_channel"))
 
     @dp.on_callback("menu_ad")
-    async def cb_menu_ad(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_ad(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         from handlers.ad import start_ad_flow
         await start_ad_flow(bot, update, user_id)
 
     @dp.on_callback("menu_scheduled")
-    async def cb_menu_scheduled(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_scheduled(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        try: await bot.answer_callback(bot.extract_callback_id(update))
+        try: await bot.answer_callback(update.callback_id)
         except Exception: pass
         from handlers.schedule import _show_scheduled_for_user
         await _show_scheduled_for_user(bot, update, user_id)
 
     @dp.on_callback("menu_stopwords")
-    async def cb_menu_stopwords(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_stopwords(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         try:
             from handlers.stopwords import _sw_text, _sw_kb
             words = db.get_stop_words()
@@ -159,42 +159,42 @@ def register(dp: MaxDispatcher) -> None:
         except Exception as e:
             import logging
             logging.getLogger(__name__).error(f"[menu_stopwords] {e}", exc_info=True)
-            await bot.answer_callback(cb_id, "Ошибка", notification=True)
+            await bot.answer_callback(cb_id, "Ошибка")
 
     @dp.on_callback("menu_urgent")
-    async def cb_menu_urgent(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_urgent(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
+        chat_id = update.chat_id or user_id
         from handlers.urgent import _show_next_urgent, _ensure_defaults
         _ensure_defaults()
         count = db.get_urgent_count()
         if count == 0:
-            await bot.answer_callback(cb_id, "Нет срочных новостей", notification=True)
+            await bot.answer_callback(cb_id, "Нет срочных новостей")
             return
         await bot.answer_callback(cb_id)
         await _show_next_urgent(bot, chat_id, msg_mid=msg_mid)
 
     @dp.on_callback("menu_today")
-    async def cb_menu_today(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_today(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         import handlers.autopilot as _ap
         await _ap.cmd_today_cb(update, bot)
 
     @dp.on_callback("menu_autopilot")
-    async def cb_menu_autopilot(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_autopilot(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
         from handlers.autopilot import _cities_kb
         from max_api import inline_keyboard
         folders = db.get_folders()
         if not folders:
-            await bot.answer_callback(cb_id, "Нет городов", notification=True)
+            await bot.answer_callback(cb_id, "Нет городов")
             return
         if msg_mid:
             try:
@@ -208,36 +208,36 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("menu_help")
-    async def cb_menu_help(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_help(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         from handlers.help import _HELP_TEXT
         from handlers._kb import btn_callback
         from max_api import inline_keyboard as _ik
         kb = [[btn_callback("◀ Главное меню", "back_to_main_menu")]]
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(msg_mid, _HELP_TEXT, format="html",
                                        attachments=[_ik(kb)])
             except Exception:
-                chat_id = bot.extract_chat_id(update) or user_id
+                chat_id = update.chat_id or user_id
                 await bot.send_message(chat_id=chat_id, text=_HELP_TEXT,
                                        format="html", attachments=[_ik(kb)])
-        try: await bot.answer_callback(bot.extract_callback_id(update))
+        try: await bot.answer_callback(update.callback_id)
         except Exception: pass
 
     @dp.on_callback("back_to_main_menu")
-    async def cb_back_to_main_menu(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_back_to_main_menu(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         await show_main(bot, update, user_id)
 
     @dp.on_callback("menu_posts")
-    async def cb_menu_posts(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_menu_posts(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        try: await bot.answer_callback(bot.extract_callback_id(update))
+        try: await bot.answer_callback(update.callback_id)
         except Exception: pass
         from handlers.posts import _show_posts_for_user
         await _show_posts_for_user(bot, update, user_id)

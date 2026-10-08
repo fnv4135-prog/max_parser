@@ -2,8 +2,8 @@
 import asyncio
 import logging
 from datetime import datetime
-from max_api import MaxDispatcher
-from handlers._kb import is_admin, extract_mid
+from max_api import MaxDispatcher, Update, message_id_of
+from handlers._kb import is_admin
 from scheduler.jobs import parse_vk_and_save, parse_rss_and_save
 from state import clear_state
 from database import db
@@ -30,11 +30,11 @@ def _last_tg_parse_info() -> str:
 
 def register(dp: MaxDispatcher) -> None:
     @dp.on_message("/parse_now")
-    async def cmd_parse_now(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_parse_now(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
         log.info(f"/parse_now from user_id={user_id}")
         clear_state(user_id)
 
@@ -45,7 +45,7 @@ def register(dp: MaxDispatcher) -> None:
             chat_id=chat_id,
             text=f"🔄 Запускаю парсинг VK и RSS...\n\n{tg_info}\n⏰ TG парсится автоматически каждый час в :30",
         )
-        status_mid = extract_mid(resp)
+        status_mid = message_id_of(resp)
 
         # Парсим VK и RSS параллельно (TG — только по расписанию)
         await asyncio.gather(
@@ -65,7 +65,7 @@ def register(dp: MaxDispatcher) -> None:
             chat_id=chat_id,
             text=f"✅ VK и RSS готово.\n\n{tg_info}\nИспользуйте /posts для просмотра новых постов.",
         )
-        done_mid = extract_mid(done_resp)
+        done_mid = message_id_of(done_resp)
         if done_mid:
             from utils.delete_utils import delete_message_later
             delete_message_later(bot, done_mid, delay=30)

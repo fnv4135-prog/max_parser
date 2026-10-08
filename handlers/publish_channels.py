@@ -9,15 +9,15 @@
   канала напрямую. Бот должен быть добавлен в канал как администратор.
 """
 import logging
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
-from handlers._kb import is_admin, extract_mid, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
 from database import db
 from state import (
     ChannelStates, set_state, clear_state, in_state,
     user_target_folder, user_editing_channel,
 )
 from utils.delete_utils import delete_message_later
-from utils.message_text import signature_too_long
+from utils.message_text import admin_html, signature_too_long
 
 log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
@@ -80,8 +80,8 @@ def register(dp: MaxDispatcher) -> None:
     # /channels — список городов
     # ------------------------------------------------------------------
     @dp.on_message("/channels")
-    async def cmd_channels(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_channels(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -107,12 +107,12 @@ def register(dp: MaxDispatcher) -> None:
     # Список каналов города
     # ------------------------------------------------------------------
     @dp.on_callback("ch_list_")
-    async def cb_ch_list(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ch_list(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         folder_id = int(payload.split("_")[2])
 
         channels = db.get_publish_channels_by_folder(folder_id)
@@ -124,7 +124,7 @@ def register(dp: MaxDispatcher) -> None:
             f"📭 В городе «{folder['name']}» нет каналов.\n\nНажмите «➕ Добавить канал»:"
         )
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -138,14 +138,14 @@ def register(dp: MaxDispatcher) -> None:
     # Назад к выбору города (каналы)
     # ------------------------------------------------------------------
     @dp.on_callback("back_to_cities_channels")
-    async def cb_back_channels(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_back_channels(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
+        cb_id = update.callback_id
 
         folders = db.get_folders()
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -159,23 +159,23 @@ def register(dp: MaxDispatcher) -> None:
     # Меню действий с каналом
     # ------------------------------------------------------------------
     @dp.on_callback("ch_action_")
-    async def cb_ch_action(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ch_action(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         ch_db_id = int(payload.split("_")[2])
 
         ch = _get_channel_row(ch_db_id)
         if not ch:
-            await bot.answer_callback(cb_id, "Канал не найден", notification=True)
+            await bot.answer_callback(cb_id, "Канал не найден")
             return
 
         folder = db.get_folder_by_id(ch['folder_id'])
         sig_text = ch.get('signature') or "❌ не задана"
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -194,18 +194,18 @@ def register(dp: MaxDispatcher) -> None:
     # Запрос новой подписи
     # ------------------------------------------------------------------
     @dp.on_callback("ch_sig_")
-    async def cb_ch_sig(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ch_sig(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         ch_db_id = int(payload.split("_")[2])
 
         user_editing_channel[user_id] = str(ch_db_id)
         set_state(user_id, ChannelStates.waiting_signature)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -226,19 +226,19 @@ def register(dp: MaxDispatcher) -> None:
     # Очистить подпись (кнопка в меню подписи)
     # ------------------------------------------------------------------
     @dp.on_callback("clear_signature_")
-    async def cb_clear_signature(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_clear_signature(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         ch_db_id = int(payload.split("_")[2])
 
         clear_state(user_id)
         user_editing_channel.pop(user_id, None)
         db.update_publish_channel_signature(ch_db_id, None)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try: await bot.edit_message(msg_mid, "✅ Подпись очищена.")
             except Exception: pass
@@ -248,8 +248,8 @@ def register(dp: MaxDispatcher) -> None:
     # Отмена редактирования подписи
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_signature")
-    async def cb_cancel_signature(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_signature(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -260,20 +260,20 @@ def register(dp: MaxDispatcher) -> None:
     # Удалить канал — подтверждение
     # ------------------------------------------------------------------
     @dp.on_callback("ch_del_")
-    async def cb_ch_del_confirm(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ch_del_confirm(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         ch_db_id = int(payload.split("_")[2])
 
         ch = _get_channel_row(ch_db_id)
         if not ch:
-            await bot.answer_callback(cb_id, "Канал не найден", notification=True)
+            await bot.answer_callback(cb_id, "Канал не найден")
             return
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -288,17 +288,17 @@ def register(dp: MaxDispatcher) -> None:
     # Удалить канал — подтверждено
     # ------------------------------------------------------------------
     @dp.on_callback("confirm_del_ch_")
-    async def cb_ch_del_confirmed(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_ch_del_confirmed(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         ch_db_id = int(payload.split("_")[3])
 
         db.delete_publish_channel(ch_db_id)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try: await bot.edit_message(msg_mid, "✅ Канал удалён.")
             except Exception: pass
@@ -308,8 +308,8 @@ def register(dp: MaxDispatcher) -> None:
     # Закрыть список каналов
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_channels")
-    async def cb_cancel_channels(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_channels(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -319,8 +319,8 @@ def register(dp: MaxDispatcher) -> None:
     # /add_channel — старт FSM
     # ------------------------------------------------------------------
     @dp.on_message("/add_channel")
-    async def cmd_add_channel(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cmd_add_channel(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -338,18 +338,18 @@ def register(dp: MaxDispatcher) -> None:
     # Выбор города → запрос chat_id канала
     # ------------------------------------------------------------------
     @dp.on_callback("addch_city_")
-    async def cb_addch_city(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_addch_city(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
         folder_id = int(payload.split("_")[2])
 
         user_target_folder[user_id] = folder_id
         set_state(user_id, ChannelStates.waiting_username)
 
-        msg_mid = bot.extract_message_id(update)
+        msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
@@ -370,8 +370,8 @@ def register(dp: MaxDispatcher) -> None:
     # Отмена добавления канала
     # ------------------------------------------------------------------
     @dp.on_callback("cancel_add_channel")
-    async def cb_cancel_add_channel(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_add_channel(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
@@ -382,16 +382,16 @@ def register(dp: MaxDispatcher) -> None:
     # FSM: приём chat_id канала
     # ------------------------------------------------------------------
     @dp.on_message(None)
-    async def fsm_channel_id(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def fsm_channel_id(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
 
         # FSM: ввод подписи канала
         if in_state(user_id, ChannelStates.waiting_signature):
-            signature = bot.extract_text_with_markup(update)
-            log.info(f"[SIG] raw body: {update.get('message',{}).get('body',{})}")
-            chat_id   = bot.extract_chat_id(update) or user_id
+            signature = admin_html(update)
+            log.info(f"[SIG] text={update.text!r} markup={update.markup}")
+            chat_id   = update.chat_id or user_id
 
             problem = signature_too_long(signature)
             if problem:                      # state is kept: the admin sends a shorter one
@@ -410,15 +410,15 @@ def register(dp: MaxDispatcher) -> None:
                 text=f"✅ Подпись сохранена!\n\n📝 {signature}",
                 format="html",
             )
-            confirm_mid = extract_mid(resp)
+            confirm_mid = message_id_of(resp)
             if confirm_mid:
                 delete_message_later(bot, confirm_mid, delay=15)
             return True
 
         # FSM: ввод chat_id нового канала
         if in_state(user_id, ChannelStates.waiting_username):
-            raw       = bot.extract_text(update).strip()
-            chat_id   = bot.extract_chat_id(update) or user_id
+            raw       = update.text.strip()
+            chat_id   = update.chat_id or user_id
 
             # Принимаем только числовой chat_id
             clean = raw.lstrip('-')
@@ -461,7 +461,7 @@ def register(dp: MaxDispatcher) -> None:
                     f"💡 Настройте подпись через /channels"
                 ),
             )
-            confirm_mid = extract_mid(resp)
+            confirm_mid = message_id_of(resp)
             if confirm_mid:
                 delete_message_later(bot, confirm_mid, delay=15)
         return None  # не наше состояние

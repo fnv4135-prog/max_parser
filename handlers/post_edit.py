@@ -27,10 +27,10 @@ import json
 import logging
 from datetime import datetime
 
-from max_api import MaxDispatcher, btn_callback, inline_keyboard
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers.posts import sort_newest_first
 from handlers._kb import (
-    is_admin, extract_mid, edit_or_send,
+    is_admin, edit_or_send,
     post_preview_kb, post_publish_kb,
 )
 from database import db
@@ -45,7 +45,7 @@ from state import (
 )
 from utils import clock
 from utils.delete_utils import delete_message_later
-from utils.message_text import admin_text, dump_markup, render, signature_too_long
+from utils.message_text import admin_html, admin_text, dump_markup, render, signature_too_long
 
 log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
@@ -81,17 +81,17 @@ def register(dp: MaxDispatcher) -> None:
     # ======================================================================
 
     @dp.on_callback("edit_post_text|")
-    async def cb_edit_post_text(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_edit_post_text(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         set_state(user_id, PostEditStates.waiting_text)
@@ -109,16 +109,16 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("cancel_edit_text|")
-    async def cb_cancel_edit_text(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_edit_text(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         clear_state(user_id)
         post = user_current_post.get(user_id)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         if post:
             await edit_or_send(
@@ -132,15 +132,15 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_message(None)
-    async def fsm_edit_text(update: dict, bot):
-        user_id = bot.extract_user_id(update)
+    async def fsm_edit_text(update: Update, bot):
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         if not in_state(user_id, PostEditStates.waiting_text):
             return
 
         text, markup = admin_text(update)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         if not text:
             await bot.send_message(chat_id=chat_id, text="❌ Текст не может быть пустым. Попробуйте ещё раз:")
@@ -164,7 +164,7 @@ def register(dp: MaxDispatcher) -> None:
             attachments=[inline_keyboard(post_preview_kb(post['id']))],
             format="html",
         )
-        new_mid = extract_mid(resp)
+        new_mid = message_id_of(resp)
         if new_mid:
             user_preview_msg_ids[user_id] = [new_mid]
         return True
@@ -174,21 +174,21 @@ def register(dp: MaxDispatcher) -> None:
     # ======================================================================
 
     @dp.on_callback("schedule_post|")
-    async def cb_schedule_post(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_schedule_post(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         if not user_selected_channels.get(user_id):
-            await bot.answer_callback(cb_id, "⚠️ Сначала выберите каналы для публикации.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Сначала выберите каналы для публикации.")
             return
 
         user_pending_schedule[user_id] = {
@@ -217,12 +217,12 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("cancel_schedule|")
-    async def cb_cancel_schedule(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_schedule(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         clear_state(user_id)
         user_pending_schedule.pop(user_id, None)
@@ -240,15 +240,15 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_message(None)
-    async def fsm_schedule_time(update: dict, bot):
-        user_id = bot.extract_user_id(update)
+    async def fsm_schedule_time(update: Update, bot):
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         if not in_state(user_id, PostEditStates.waiting_time):
             return
 
-        text    = bot.extract_text(update).strip()
-        chat_id = bot.extract_chat_id(update) or user_id
+        text    = update.text.strip()
+        chat_id = update.chat_id or user_id
 
         try:
             scheduled_msk = datetime.strptime(text, "%Y-%m-%d %H:%M")
@@ -317,17 +317,17 @@ def register(dp: MaxDispatcher) -> None:
     # ======================================================================
 
     @dp.on_callback("replace_photo|")
-    async def cb_replace_photo(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_replace_photo(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         # Сбрасываем буфер медиа
@@ -357,17 +357,17 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("cancel_replace_photo|")
-    async def cb_cancel_replace_photo(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_replace_photo(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         clear_state(user_id)
         user_pending_media.pop(user_id, None)
         post = user_current_post.get(user_id)
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         if post:
             await edit_or_send(
@@ -381,26 +381,26 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("done_replace_media|")
-    async def cb_done_replace_media(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_done_replace_media(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
             clear_state(user_id)
             user_pending_media.pop(user_id, None)
-            await bot.answer_callback(cb_id, "⚠️ Пост не найден — откройте заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Пост не найден — откройте заново.")
             return
 
         media = user_pending_media.pop(user_id, [])
         clear_state(user_id)
 
         if not media:
-            await bot.answer_callback(cb_id, "⚠️ Вы не отправили ни одного файла.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Вы не отправили ни одного файла.")
             return
 
         # Сохраняем медиа в посте в памяти. Формат - utils/media_items.py:
@@ -442,21 +442,21 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_message(None)
-    async def fsm_collect_media(update: dict, bot):
+    async def fsm_collect_media(update: Update, bot):
         """
         Накапливает медиа от пользователя в буфер user_pending_media.
 
         В MAX нет типов F.photo / F.video — определяем по вложениям.
         Игнорируем текстовые сообщения (подсказка уже показана в кнопке «Готово»).
         """
-        user_id = bot.extract_user_id(update)
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         if not in_state(user_id, PostEditStates.waiting_image):
             return
 
-        chat_id     = bot.extract_chat_id(update) or user_id
-        attachments = bot.extract_attachments(update)
+        chat_id     = update.chat_id or user_id
+        attachments = update.attachments
         media_atts  = [a for a in attachments if a.get("type") in ("image", "video")]
 
         if not media_atts:
@@ -481,7 +481,7 @@ def register(dp: MaxDispatcher) -> None:
             chat_id=chat_id,
             text=f"📎 Добавлено: {count}/10. Отправьте ещё или нажмите «Готово».",
         )
-        confirm_mid = extract_mid(resp)
+        confirm_mid = message_id_of(resp)
         if confirm_mid:
             delete_message_later(bot, confirm_mid, delay=4)
 
@@ -492,17 +492,17 @@ def register(dp: MaxDispatcher) -> None:
     # ======================================================================
 
     @dp.on_callback("edit_post_signature|")
-    async def cb_edit_post_signature(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_edit_post_signature(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        payload = bot.extract_callback_data(update) or ""
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
         post = user_current_post.get(user_id)
         if not post or not _validate_post_id(payload, post):
-            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.", notification=True)
+            await bot.answer_callback(cb_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
             return
 
         set_state(user_id, PostEditStates.waiting_signature)
@@ -529,12 +529,12 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("use_default_sig|")
-    async def cb_use_default_sig(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_use_default_sig(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         clear_state(user_id)
         user_custom_signature.pop(user_id, None)  # убираем кастомную → будет стандартная
@@ -554,19 +554,19 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("cancel_edit_sig|")
-    async def cb_cancel_edit_sig(update: dict, bot) -> None:
-        user_id = bot.extract_user_id(update)
+    async def cb_cancel_edit_sig(update: Update, bot) -> None:
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = bot.extract_callback_id(update)
-        msg_mid = bot.extract_message_id(update)
+        cb_id   = update.callback_id
+        msg_mid = update.message_id
 
         clear_state(user_id)
         post    = user_current_post.get(user_id)
         cur_sig = user_custom_signature.get(user_id)
         sig_line = (f"\n\n📝 Подпись: {cur_sig[:50]}{'...' if len(cur_sig) > 50 else ''}"
                     if cur_sig else "\n\n📝 Подпись: стандартная")
-        chat_id = bot.extract_chat_id(update) or user_id
+        chat_id = update.chat_id or user_id
 
         if post:
             await edit_or_send(
@@ -579,17 +579,17 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id)
 
     @dp.on_message(None)
-    async def fsm_receive_signature(update: dict, bot):
-        user_id = bot.extract_user_id(update)
+    async def fsm_receive_signature(update: Update, bot):
+        user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
         if not in_state(user_id, PostEditStates.waiting_signature):
             return
 
         # Ссылки и выделения админа сохраняются, как у подписи канала (#28).
-        signature = bot.extract_text_with_markup(update)
-        plain     = bot.extract_text(update).strip()
-        chat_id   = bot.extract_chat_id(update) or user_id
+        signature = admin_html(update)
+        plain     = update.text.strip()
+        chat_id   = update.chat_id or user_id
 
         if not plain:
             await bot.send_message(chat_id=chat_id, text="❌ Подпись не может быть пустой. Введите текст или нажмите «Стандартная подпись»:")
@@ -610,7 +610,7 @@ def register(dp: MaxDispatcher) -> None:
             attachments=[inline_keyboard(post_publish_kb(post['id']) if post else
                                          [[btn_callback("◀ К постам", "back_to_posts_list")]])],
         )
-        new_mid = extract_mid(resp)
+        new_mid = message_id_of(resp)
         if new_mid:
             user_preview_msg_ids[user_id] = [new_mid]
         return True

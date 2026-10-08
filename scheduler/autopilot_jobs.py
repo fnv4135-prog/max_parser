@@ -7,6 +7,7 @@ from typing import List, Dict
 from database import db
 from utils import clock
 from bot_instance import get_bot
+from max_api import message_id_of
 from config import ADMIN_IDS
 from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
 
@@ -251,7 +252,7 @@ async def send_morning_report(folder_id: int):
                 except Exception:
                     db.delete_bot_message(key)
             resp = await bot.send_message(chat_id=chat_id, text=text, attachments=[kb], format="html")
-            mid = resp.get('message', {}).get('body', {}).get('mid') if resp else None
+            mid = message_id_of(resp)
             if mid:
                 db.save_bot_message(key, chat_id, mid)
         except Exception as e:
