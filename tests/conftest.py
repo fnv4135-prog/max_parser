@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 os.environ["ADMIN_ID"] = "1"
-for _switch in ("VIDEO_FOLDERS", "VK_VIDEO_FOLDERS", "PHOTO_PRELOAD_FOLDERS"):
+for _switch in ("VIDEO_FOLDERS", "VK_VIDEO_FOLDERS", "PHOTO_PRELOAD_FOLDERS",
+                "AI_API_FOLDERS", "POLZA_API_KEY"):    # a local .env must never reach a paid API
     os.environ[_switch] = ""                # load_dotenv does not override what is set
 _workdir = tempfile.mkdtemp(prefix="max_parser_tests_")
 os.chdir(_workdir)

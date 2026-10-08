@@ -102,7 +102,7 @@ def complete_json(prompt: str, schema: dict, *, model: str, api_key: str,
         # OSError: нет соединения, таймаут, обрыв во время чтения (URLError - тоже OSError);
         # HTTPException: сервер закрыл соединение или прислал тело короче обещанного
         raise LlmApiError(f"no answer: {type(e).__name__}: {e}") from e
-    except json.JSONDecodeError as e:
+    except ValueError as e:                 # JSONDecodeError и UnicodeDecodeError
         raise LlmApiError("response is not JSON") from e
 
     try:
