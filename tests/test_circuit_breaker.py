@@ -6,6 +6,7 @@ failed test request up to a ceiling, and a reset on success. They run on the
 real database layer; an expired pause is made by writing resume_at into the
 past through the same database method the breaker uses, not by patching time.
 """
+import logging
 import sys
 import types
 from datetime import datetime, timedelta
@@ -171,3 +172,27 @@ def test_after_pause_until_a_failed_test_request_doubles_the_usual_pause():
     assert db.get_circuit_breaker_state("vk")["state"] == "half_open"
     assert breaker.record_error("vk", 29)
     assert db.get_circuit_breaker_state("vk")["pause_seconds"] == 6 * HOUR
+
+
+def test_short_pause_is_logged_in_minutes(caplog):
+    """The AI filter's breaker pauses for minutes; "OPEN на 0ч" would mislead."""
+    ai = CircuitBreaker(db, threshold=2, initial_pause=600, max_pause=3600)
+    for _ in range(2):
+        ai.record_error("ai_api")
+    assert "OPEN на 10мин" in caplog.text
+    caplog.clear()
+    vk = vk_breaker()
+    for _ in range(5):
+        vk.record_error("vk")
+    assert "OPEN на 3ч" in caplog.text
+
+
+def test_quiet_check_does_not_log_while_open(caplog):
+    caplog.set_level(logging.INFO)
+    ai = CircuitBreaker(db, threshold=1, initial_pause=600, max_pause=3600)
+    ai.record_error("ai_api")
+    caplog.clear()
+    assert ai.is_open("ai_api", quiet=True) is True
+    assert "CIRCUIT BREAKER" not in caplog.text
+    assert ai.is_open("ai_api") is True
+    assert "CIRCUIT BREAKER" in caplog.text

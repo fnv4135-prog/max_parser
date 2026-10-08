@@ -27,6 +27,11 @@ DEFAULT_INITIAL_PAUSE = 10800 # 3 часа в секундах
 DEFAULT_MAX_PAUSE = 86400     # 24 часа — потолок
 
 
+def _duration(seconds: int) -> str:
+    """Пауза для лога: часы у парсеров, минуты у ИИ-фильтра ("0ч" вводило бы в заблуждение)."""
+    return f"{seconds // 3600}ч" if seconds >= 3600 else f"{seconds // 60}мин"
+
+
 class CircuitBreaker:
     def __init__(self, db, threshold: int = DEFAULT_THRESHOLD,
                  initial_pause: int = DEFAULT_INITIAL_PAUSE,
@@ -36,11 +41,13 @@ class CircuitBreaker:
         self.initial_pause = initial_pause
         self.max_pause = max_pause
 
-    def is_open(self, source_type: str) -> bool:
+    def is_open(self, source_type: str, quiet: bool = False) -> bool:
         """Проверить, заблокирован ли парсинг для данного типа источника.
 
         Возвращает True — парсить нельзя (пауза активна).
         Возвращает False — можно парсить (либо CLOSED, либо пауза истекла).
+        quiet=True - не писать в лог строку "OPEN" на каждую проверку: для частых
+        вызовов (ИИ-фильтр, на каждый пост), где открытие и сброс и так видны.
         """
         state = self.db.get_circuit_breaker_state(source_type)
 
@@ -51,6 +58,8 @@ class CircuitBreaker:
             resume_at = datetime.strptime(state["resume_at"][:19], "%Y-%m-%d %H:%M:%S")
             if clock.utc_now() < resume_at:
                 remaining = (resume_at - clock.utc_now()).total_seconds()
+                if quiet:
+                    return True
                 log.info(
                     f"[CIRCUIT BREAKER] {source_type}: OPEN, "
                     f"возобновление через {int(remaining // 3600)}ч {int(remaining % 3600 // 60)}мин"
@@ -95,7 +104,7 @@ class CircuitBreaker:
             )
             log.critical(
                 f"[CIRCUIT BREAKER] {source_type}: тестовый запрос провалился "
-                f"(error={error_code}), OPEN на {new_pause // 3600}ч"
+                f"(error={error_code}), OPEN на {_duration(new_pause)}"
             )
             return True
 
@@ -114,7 +123,7 @@ class CircuitBreaker:
             )
             log.critical(
                 f"[CIRCUIT BREAKER] {source_type}: {errors} ошибок подряд "
-                f"(error={error_code}), OPEN на {pause // 3600}ч"
+                f"(error={error_code}), OPEN на {_duration(pause)}"
             )
             return True
 

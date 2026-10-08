@@ -175,14 +175,20 @@ def test_pool_line(model, monkeypatch):
     monkeypatch.setattr(af, "_latency", {"count": 6, "seconds": 144.0})
     line = aj.ai_pool_line()
     assert line == ("[AI_POOL] 1 Великий Новгород 0/3 +3 rej=3 wait=2; "
-                    "4 Челябинск 3/3 +2 rej=0 wait=3; avg=24s/6")
+                    "4 Челябинск 3/3 +2 rej=0 wait=3; avg=24s/6; api=0 fallback=0 cost=0.00RUB")
     assert aj._pool_hour == {} and af._latency == {"count": 0, "seconds": 0.0}     # the hour starts over
+
+
+def test_pool_line_shows_which_model_answered_and_the_cost(monkeypatch):
+    monkeypatch.setattr(af, "_models", {"api": 40, "fallback": 2, "cost_rub": 1.976})
+    assert aj.ai_pool_line().endswith("; api=40 fallback=2 cost=1.98RUB")
+    assert af._models == {"api": 0, "fallback": 0, "cost_rub": 0.0}
 
 
 def test_model_checks_are_timed_for_the_line(monkeypatch):
     """The real classify_post counts every model answer for avg= in [AI_POOL]."""
-    async def fake_enqueue(prompt, schema, source, background):
-        return {"ad_reason": "-", "is_ad": False, "region_reason": "-", "is_wrong_region": False}
+    async def fake_enqueue(prompt, schema, source, background, use_api):
+        return {"ad_reason": "-", "is_ad": False, "region_reason": "-", "is_wrong_region": False}, af.MODEL
     monkeypatch.setattr(af, "_enqueue", fake_enqueue)
     monkeypatch.setattr(af, "_latency", {"count": 0, "seconds": 0.0})
     asyncio.run(af.classify_post("Пост", folder_id=4, city="Челябинск"))

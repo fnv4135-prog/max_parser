@@ -1,23 +1,49 @@
 """
-Классификатор постов на рекламу и чужой регион через локальную модель (Ollama).
+Классификатор постов на рекламу и чужой регион.
 
-Fail open: при любой ошибке (ollama недоступна, таймаут, невалидный ответ) -
-пост считается прошедшим проверку. Публикация никогда не блокируется из-за
-сбоя классификатора, только из-за реального совпадения с одним из критериев.
+Модели (#53). Основная - внешняя (API_MODEL через utils/llm_api.py, polza.ai) в
+папках из переключателя AI_API_FOLDERS (.env), при заданном POLZA_API_KEY, для
+источников из API_SOURCES (срочные пока на локальной).
+Запасная и единственная в остальных папках - локальная MODEL (ollama). Если
+внешняя не ответила, тот же пост в ту же секунду проверяет локальная
+([AI_FALLBACK] в логе); после API_BREAKER_THRESHOLD ошибок подряд предохранитель
+на время отправляет все проверки сразу к локальной. Пустой AI_API_FOLDERS -
+стоп-кран: всё как до перехода. В posts.ai_model пишется модель, которая
+ответила на самом деле.
+
+Fail open: если не ответила ни одна модель (ollama недоступна, таймаут,
+невалидный ответ) - пост считается прошедшим проверку. Публикация никогда не
+блокируется из-за сбоя классификатора, только из-за реального совпадения с
+одним из критериев.
 """
 import asyncio
 import itertools
 import json
 import logging
+import os
 import re
 import time
 import urllib.request
+
+from utils import llm_api
 
 log = logging.getLogger(__name__)
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 MODEL = "qwen3:4b"
 TIMEOUT_SECONDS = 90
+
+API_MODEL = "google/gemini-2.5-flash"   # выбрана сравнением на наборе постов (#53, PR #104)
+API_TIMEOUT_SECONDS = 12                # обычный ответ 2-4 с; дольше - отдаём запасной
+API_SWITCH = "AI_API_FOLDERS"           # папки, где основная модель - внешняя
+API_KEY_ENV = "POLZA_API_KEY"
+# Источники, которые идут к внешней модели. Срочные пока проверяет локальная
+# (решение 09.10, ради расходов): вернуть - добавить "срочные" сюда.
+API_SOURCES = {"замена", "автопилот"}
+API_BREAKER = "ai_api"                  # имя в таблице circuit_breaker_state
+API_BREAKER_THRESHOLD = 5               # ошибок подряд до паузы
+API_BREAKER_PAUSE = 600                 # 10 мин, при повторном сбое удваивается
+API_BREAKER_MAX_PAUSE = 3600            # потолок паузы - 1 ч
 ENABLED_FOLDER_IDS = {1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27}  # все папки с активным AI-фильтром
 AD_ONLY_FOLDER_IDS = {14}  # агрегаторы без своего региона (ИЗБА) - только проверка на рекламу
 
@@ -250,7 +276,8 @@ PROMPT_TEMPLATE_CITY = """Ты — классификатор новостных
 1. РЕКЛАМА — цель поста продать или продвинуть конкретный бизнес, товар,
 услугу, платное мероприятие или вакансию. Это: предложение купить, заказать,
 записаться или прийти (платные занятия, выставки, ярмарки, шоу); афиша с ценами;
-вакансии; продвижение сообществ, каналов и сервисов; нативная реклама — компания
+подборки и анонсы фильмов, сериалов, музыки и концертов («что посмотреть», «премьеры
+недели») без пометки «реклама»; вакансии; продвижение сообществ, каналов и сервисов; нативная реклама — компания
 или бренд рассказывает о себе, своих акциях, новинках и событиях.
 НЕ реклама — новость, где цена, сумма, адрес или название компании просто часть
 факта: подорожание или новые тарифы и сборы, выплаты и пособия, торги и
@@ -358,6 +385,86 @@ def take_latency() -> tuple:
     return count, seconds
 
 
+# Кто отвечал за час - для строки [AI_POOL]: внешняя модель, запасная вместо неё
+# (сбой или пауза предохранителя), и сколько рублей стоили ответы внешней.
+_models = {"api": 0, "fallback": 0, "cost_rub": 0.0}
+
+
+def take_model_stats() -> dict:
+    stats = dict(_models)
+    _models.update(api=0, fallback=0, cost_rub=0.0)
+    return stats
+
+
+_breaker = None
+
+
+def _api_breaker():
+    """Предохранитель внешней модели. Создаётся при первом вызове: модуль
+    импортирует и скрипт проверки, которому база бота не нужна."""
+    global _breaker
+    if _breaker is None:
+        from database import db
+        from utils.circuit_breaker import CircuitBreaker
+        _breaker = CircuitBreaker(db, threshold=API_BREAKER_THRESHOLD,
+                                  initial_pause=API_BREAKER_PAUSE, max_pause=API_BREAKER_MAX_PAUSE)
+    return _breaker
+
+
+def _use_api(folder_id, source: str) -> bool:
+    if source not in API_SOURCES:
+        return False
+    import config                          # загружает .env, в том числе ключ
+    return bool(_api_key()) and config.folder_enabled(API_SWITCH, folder_id)
+
+
+def _api_key() -> str:
+    return (os.getenv(API_KEY_ENV) or "").strip()
+
+
+def _breaker_call(method, *args, **kwargs):
+    """Предохранитель пишет в базу. Его сбой (например, "database is locked") не
+    должен лишать пост проверки: считаем предохранитель закрытым и идём дальше."""
+    try:
+        return method(*args, **kwargs)
+    except Exception as e:
+        log.warning(f"[AI_FALLBACK] предохранитель {API_BREAKER} недоступен: {type(e).__name__}: {e}")
+        return False
+
+
+def _ask_api(prompt: str, schema: dict):
+    """Ответ внешней модели или None - тогда пост проверяет локальная."""
+    breaker = _api_breaker()
+    if _breaker_call(breaker.is_open, API_BREAKER, quiet=True):
+        _models["fallback"] += 1
+        return None
+    try:
+        reply = llm_api.complete_json(prompt, schema, model=API_MODEL, api_key=_api_key(),
+                                      timeout=API_TIMEOUT_SECONDS)
+    except Exception as e:
+        # текст печатаем только у ошибок API: в тексте прочих могут быть данные
+        # запроса, например ключ (ValueError заголовка HTTP)
+        why = str(e) if isinstance(e, llm_api.LlmApiError) else type(e).__name__
+        _breaker_call(breaker.record_error, API_BREAKER)
+        _models["fallback"] += 1
+        log.warning(f"[AI_FALLBACK] {API_MODEL}: {why}; проверяет {MODEL}")
+        return None
+    _breaker_call(breaker.record_success, API_BREAKER)
+    _models["api"] += 1
+    _models["cost_rub"] += reply.cost_rub or 0.0
+    return reply.data
+
+
+def _classify_chain(prompt: str, schema: dict, use_api: bool) -> tuple:
+    """(ответ, модель, которая ответила). Блокирующий, как _classify_sync:
+    вызывается только из _queue_worker() через run_in_executor."""
+    if use_api:
+        data = _ask_api(prompt, schema)
+        if data is not None:
+            return data, API_MODEL
+    return _classify_sync(prompt, schema), MODEL
+
+
 _QUEUE: asyncio.PriorityQueue = asyncio.PriorityQueue()
 _counter = itertools.count()  # разбивает равенство приоритетов, не даёт PriorityQueue
                                # пытаться сравнивать между собой сами Future/прочие объекты
@@ -372,10 +479,10 @@ def _priority_for(source: str, background: bool) -> int:
 
 async def _queue_worker():
     while True:
-        _, _, prompt, schema, future = await _QUEUE.get()
+        _, _, prompt, schema, use_api, future = await _QUEUE.get()
         loop = asyncio.get_running_loop()
         try:
-            result = await loop.run_in_executor(None, _classify_sync, prompt, schema)
+            result = await loop.run_in_executor(None, _classify_chain, prompt, schema, use_api)
             if not future.done():
                 future.set_result(result)
         except Exception as e:
@@ -385,14 +492,16 @@ async def _queue_worker():
             _QUEUE.task_done()
 
 
-async def _enqueue(prompt: str, schema: dict, source: str, background: bool) -> dict:
+async def _enqueue(prompt: str, schema: dict, source: str, background: bool,
+                   use_api: bool) -> tuple:
+    """(ответ, модель, которая ответила)."""
     global _worker_task
     if _worker_task is None or _worker_task.done():
         _worker_task = asyncio.create_task(_queue_worker())
     priority = _priority_for(source, background)
     loop = asyncio.get_running_loop()
     future = loop.create_future()
-    await _QUEUE.put((priority, next(_counter), prompt, schema, future))
+    await _QUEUE.put((priority, next(_counter), prompt, schema, use_api, future))
     return await future
 
 
@@ -435,16 +544,17 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
     label = "агрегатор" if is_aggregator else city
     try:
         t0 = time.monotonic()
+        use_api = _use_api(folder_id, source)
         if is_aggregator:
             prompt = PROMPT_TEMPLATE_AGGREGATOR.format(text=text)
-            raw = await _enqueue(prompt, RESPONSE_SCHEMA_AGGREGATOR, source, background)
+            raw, model = await _enqueue(prompt, RESPONSE_SCHEMA_AGGREGATOR, source, background, use_api)
             passed = bool(raw.get("passed", True))
             reason = raw.get("reason") or "(модель не дала причину)"
             if not passed:
                 reason = f"реклама: {reason}"
         else:
             prompt = city_prompt(text, folder_id, city)
-            raw = await _enqueue(prompt, RESPONSE_SCHEMA_CITY, source, background)
+            raw, model = await _enqueue(prompt, RESPONSE_SCHEMA_CITY, source, background, use_api)
 
             is_ad = bool(raw.get("is_ad", False))
             is_wrong_region = bool(raw.get("is_wrong_region", False))
@@ -476,8 +586,8 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
         _latency["seconds"] += elapsed
         reason = f"{tag}{reason}"
         verdict = "OK" if passed else "REJECT"
-        log.info(f"[AI-фильтр] {pid}{label}: {verdict} ({elapsed:.1f}s) - {reason}")
-        return {"passed": passed, "reason": reason, "model": MODEL}
+        log.info(f"[AI-фильтр] {pid}{label}: {verdict} ({elapsed:.1f}s, {model}) - {reason}")
+        return {"passed": passed, "reason": reason, "model": model}
     except Exception as e:
         log.warning(f"[AI-фильтр] {pid}{tag}недоступен, пропускаем без проверки ({label}): {e}")
         return {"passed": True, "reason": ""}

@@ -227,3 +227,9 @@ def test_token_count_that_is_not_finite_does_not_spoil_a_good_answer(provider, v
     provider.ok(json.dumps(VERDICT), usage={"prompt_tokens": value, "cost_rub": value})
     reply = call(provider)
     assert reply.prompt_tokens == 0 and reply.cost_rub is None
+
+
+def test_response_body_that_is_not_utf8_is_an_error(provider):
+    provider.body = b"\xff\xfe\x00broken"
+    with pytest.raises(llm_api.LlmApiError, match="response is not JSON"):
+        call(provider)

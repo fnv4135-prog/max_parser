@@ -22,11 +22,11 @@ def model(monkeypatch):
     """The model's raw answer for the next call; the prompt it got is kept."""
     state = {"answer": None, "prompts": []}
 
-    async def fake_enqueue(prompt, schema, source, background):
+    async def fake_enqueue(prompt, schema, source, background, use_api):
         state["prompts"].append(prompt)
         if isinstance(state["answer"], Exception):
             raise state["answer"]
-        return state["answer"]
+        return state["answer"], af.MODEL
 
     monkeypatch.setattr(af, "_enqueue", fake_enqueue)
     return state
