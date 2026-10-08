@@ -1,7 +1,7 @@
 # handlers/start.py
 import logging
 from database import db
-from max_api import MaxDispatcher, Update, inline_keyboard
+from max_api import Markup, MaxDispatcher, Update, inline_keyboard
 from handlers._kb import is_admin, open_menu, show_main
 from state import (
     clear_state, user_posts_cache, user_pages, user_current_post,
@@ -153,7 +153,6 @@ def register(dp: MaxDispatcher) -> None:
                 await bot.edit_message(
                     msg_mid, _sw_text(words),
                     attachments=[inline_keyboard(_sw_kb(words))],
-                    format="html",
                 )
             await bot.answer_callback(cb_id)
         except Exception as e:
@@ -200,9 +199,8 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "<b>Автопилот</b>\n\nВыберите город для настройки:",
+                    Markup("<b>Автопилот</b>\n\nВыберите город для настройки:"),
                     attachments=[inline_keyboard(_cities_kb(folders))],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -218,12 +216,11 @@ def register(dp: MaxDispatcher) -> None:
         msg_mid = update.message_id
         if msg_mid:
             try:
-                await bot.edit_message(msg_mid, _HELP_TEXT, format="html",
-                                       attachments=[_ik(kb)])
+                await bot.edit_message(msg_mid, _HELP_TEXT, attachments=[_ik(kb)])
             except Exception:
                 chat_id = update.chat_id or user_id
                 await bot.send_message(chat_id=chat_id, text=_HELP_TEXT,
-                                       format="html", attachments=[_ik(kb)])
+                                       attachments=[_ik(kb)])
         try: await bot.answer_callback(update.callback_id)
         except Exception: pass
 

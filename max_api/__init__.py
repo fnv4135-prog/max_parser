@@ -4,7 +4,7 @@ The only place that knows how MAX is spoken to:
 
     transport.py   HTTP: session, 30 requests a second, retries, "attachment.not.ready"
     client.py      MaxBot: messages, uploads, button answers, events, chats
-    text.py        the 4000-unit limit of a message text
+    text.py        plain text or HTML (Markup), the 4000-unit limit
     keyboard.py    keyboard, buttons, image and video attachments
     updates.py     Update: an incoming event parsed once; message_id_of a reply
     dispatcher.py  MaxDispatcher: event to handler, webhook and polling
@@ -18,11 +18,11 @@ from max_api.dispatcher import MaxDispatcher
 from max_api.errors import MaxAPIError, MaxNetworkError
 from max_api.keyboard import (attachment_image, attachment_video, btn_callback, btn_link, btn_message,
                               inline_keyboard)
-from max_api.text import MAX_TEXT_LIMIT, fit_text
+from max_api.text import MAX_TEXT_LIMIT, Markup, escape, fit_text
 from max_api.updates import Update, message_id_of
 
 __all__ = [
     "MaxBot", "MaxDispatcher", "MaxAPIError", "MaxNetworkError", "Update", "message_id_of",
     "inline_keyboard", "btn_callback", "btn_link", "btn_message", "attachment_image", "attachment_video",
-    "MAX_TEXT_LIMIT", "fit_text",
+    "MAX_TEXT_LIMIT", "Markup", "escape", "fit_text",
 ]

@@ -9,9 +9,8 @@
 27.07.2026. "Далее" помечает пост skipped и переходит к следующему; отдельной
 кнопки "Пропустить" больше нет -- она объединена с "Далее".
 """
-import html
 import logging
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import is_admin, show_main
 from database import db
 from state import set_state, clear_state, in_state, UrgentStates, user_editing_urgent_id
@@ -73,8 +72,8 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
     # Текст экранирован, форматирование админа видно, первые 900 символов (#91, #92).
     nav_text = render(
         post.get('text'), post.get('text_markup'),
-        before=f"<b>СРОЧНАЯ</b> — {city}\n\n",
-        after=f"\n\nКлючевое слово: <b>{html.escape(urgent_word or '')}</b>\nВсего в очереди: {total}",
+        before=Markup("<b>СРОЧНАЯ</b> — {}\n\n").format(city),
+        after=Markup("\n\nКлючевое слово: <b>{}</b>\nВсего в очереди: {}").format(urgent_word or "", total),
         max_visible=URGENT_PREVIEW_CHARS,
     )
 
@@ -85,8 +84,8 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
 
     async def show(attachments):
         if msg_mid:
-            return await bot.edit_message(msg_mid, nav_text, attachments=attachments, format="html")
-        return await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments, format="html")
+            return await bot.edit_message(msg_mid, nav_text, attachments=attachments)
+        return await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments)
 
     if msg_mid:
         try:
@@ -94,7 +93,7 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
         except Exception as e:
             log.warning(f"[URGENT] edit_message не удался (mid={msg_mid}), пробую без медиа: {type(e).__name__}: {e}")
             try:
-                await bot.edit_message(msg_mid, nav_text, attachments=[kb_att], format="html")
+                await bot.edit_message(msg_mid, nav_text, attachments=[kb_att])
             except Exception as e2:
                 log.error(f"[URGENT] fallback тоже не удался, экран не обновился: {type(e2).__name__}: {e2}")
     else:

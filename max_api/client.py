@@ -9,7 +9,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
-from max_api.text import fit_text
+from max_api.text import Markup, fit_text, text_format
 from max_api.transport import BASE_URL, Transport, query
 
 log = logging.getLogger("max_api")
@@ -47,32 +47,36 @@ class MaxBot:
     # --- messages ------------------------------------------------------------
 
     @staticmethod
-    def _message_body(text: str, attachments: Optional[List[Dict]], format: str, **extra: Any) -> Dict:
-        body: Dict[str, Any] = {"text": fit_text(text), "format": format}
+    def _message_body(text: "str | Markup", attachments: Optional[List[Dict]], **extra: Any) -> Dict:
+        """`text`: a str is sent as plain text, a Markup as HTML (max_api/text.py)."""
+        text = fit_text(text)                   # an over-long Markup is cut as plain text: format after it
+        body: Dict[str, Any] = {"text": text}
+        fmt = text_format(text)
+        if fmt:
+            body["format"] = fmt
         if attachments is not None:
             body["attachments"] = attachments
         body.update({k: v for k, v in extra.items() if v is not None})
         return body
 
-    async def send_message(self, chat_id: int, text: str, attachments: Optional[List[Dict]] = None,
-                           format: str = "html", disable_link_preview: bool = False,
-                           notify: bool = True) -> Dict:
+    async def send_message(self, chat_id: int, text: "str | Markup", attachments: Optional[List[Dict]] = None,
+                           disable_link_preview: bool = False, notify: bool = True) -> Dict:
         """POST /messages to a chat or channel."""
-        body = self._message_body(text, attachments or None, format, notify=notify,
+        body = self._message_body(text, attachments or None, notify=notify,
                                   disable_link_preview=True if disable_link_preview else None)
         return await self._http.message_request("POST", {"chat_id": chat_id}, body)
 
-    async def send_message_to_user(self, user_id: int, text: str, attachments: Optional[List[Dict]] = None,
-                                   format: str = "html", notify: bool = True) -> Dict:
+    async def send_message_to_user(self, user_id: int, text: "str | Markup",
+                                   attachments: Optional[List[Dict]] = None, notify: bool = True) -> Dict:
         """POST /messages to a user's dialog with the bot."""
-        body = self._message_body(text, attachments or None, format, notify=notify)
+        body = self._message_body(text, attachments or None, notify=notify)
         return await self._http.message_request("POST", {"user_id": user_id}, body)
 
-    async def edit_message(self, message_id: str, text: str, attachments: Optional[List[Dict]] = None,
-                           format: str = "html") -> Dict:
+    async def edit_message(self, message_id: str, text: "str | Markup",
+                           attachments: Optional[List[Dict]] = None) -> Dict:
         """PUT /messages. attachments=None keeps the message's attachments,
         [] removes them."""
-        body = self._message_body(text, attachments, format)
+        body = self._message_body(text, attachments)
         return await self._http.message_request("PUT", {"message_id": message_id}, body)
 
     async def delete_message(self, message_id: str) -> Dict:

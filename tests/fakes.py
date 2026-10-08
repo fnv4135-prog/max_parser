@@ -9,7 +9,8 @@ handler swallowed the error (#36).
 """
 import asyncio
 
-from max_api import MaxBot, MaxDispatcher
+from max_api import Markup, MaxBot, MaxDispatcher
+from max_api.text import HTML_TAG
 
 ADMIN = 1
 CHAT = 100
@@ -25,6 +26,7 @@ class FakeBot(MaxBot):
     def __init__(self, fail_channels=()):
         self.calls = []
         self.denied = []
+        self.plain_with_tags = []    # a str with HTML tags: MAX would show the tags (conftest fails the test)
         self.fail_channels = set(fail_channels)
         self.own = {BOT_MESSAGE}
         self._next_mid = 0
@@ -39,7 +41,15 @@ class FakeBot(MaxBot):
             self.denied.append((action, str(message_id)))
             raise RuntimeError("[403] access.denied: Insufficient permissions")
 
-    async def send_message(self, chat_id, text, attachments=None, format="html", **kwargs):
+    def _check_text(self, text):
+        """HTML the bot meant, sent as a plain str: MAX would show the tags."""
+        if not isinstance(text, Markup) and HTML_TAG.search(text):
+            self.plain_with_tags.append(text[:120])
+
+    # The real MaxBot's parameters, no **kwargs: an argument MaxBot does not
+    # take (format= after #21) must fail here as it fails in production.
+    async def send_message(self, chat_id, text, attachments=None, disable_link_preview=False, notify=True):
+        self._check_text(text)
         if chat_id in self.fail_channels:
             raise RuntimeError("channel is not available")
         mid = self._mid()
@@ -47,7 +57,8 @@ class FakeBot(MaxBot):
         self.calls.append(("send", chat_id, text, attachments, mid))
         return {"message": {"body": {"mid": mid}}}
 
-    async def edit_message(self, message_id, text, attachments=None, format="html"):
+    async def edit_message(self, message_id, text, attachments=None):
+        self._check_text(text)
         self._refuse_foreign("edit", message_id)
         self.calls.append(("edit", message_id, text, attachments))
         return {}

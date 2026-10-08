@@ -37,6 +37,7 @@ from state import (
     user_posts_cache, user_pages,
     user_preview_msg_ids, user_list_msg_id,
 )
+from utils.message_text import signature_preview
 from utils.post_sender import send_post
 from handlers.post_edit import _validate_post_id
 
@@ -65,8 +66,7 @@ def _sig_line(user_id: int) -> str:
     """Строка с текущей подписью для отображения в меню действий."""
     sig = user_custom_signature.get(user_id)
     if sig:
-        preview = sig[:50] + ("..." if len(sig) > 50 else "")
-        return f"\n\n📝 Подпись: {preview}"
+        return f"\n\n📝 Подпись: {signature_preview(sig)}"
     return "\n\n📝 Подпись: стандартная (из настроек канала)"
 
 

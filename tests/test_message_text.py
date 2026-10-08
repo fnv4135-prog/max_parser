@@ -14,9 +14,9 @@ from html.parser import HTMLParser
 
 import pytest
 
-from max_api import MAX_TEXT_LIMIT, Update, fit_text
+from max_api import MAX_TEXT_LIMIT, Markup, Update, fit_text
 from utils.message_text import (
-    ELLIPSIS, LIMIT, admin_text, dump_markup, load_markup, render, size, strip_with_markup,
+    ELLIPSIS, LIMIT, admin_text, dump_markup, load_markup, render, signature_after, size, strip_with_markup,
 )
 
 BOLD_MAX = [{"type": "strong", "from": 5, "length": 3}]   # "MAX" in "Мы в MAX"
@@ -70,8 +70,25 @@ def test_markup_from_the_database_column():
 
 
 def test_before_and_after_are_kept_as_html():
-    out = render("x < y", before="<b>Город</b>\n\n", after="\n\n<a href=\"https://max.ru/join/a\">Подпись</a>")
+    out = render("x < y", before=Markup("<b>Город</b>\n\n"),
+                 after=signature_after('<a href="https://max.ru/join/a">Подпись</a>'))
+    assert isinstance(out, Markup)
     assert out == '<b>Город</b>\n\nx &lt; y\n\n<a href="https://max.ru/join/a">Подпись</a>'
+
+
+def test_a_plain_header_is_text_not_markup(caplog):
+    """A city named "A<1>" stays "A<1>": a header is HTML only if built as Markup."""
+    assert render("x", before="A<1> & Co\n") == "A&lt;1&gt; &amp; Co\nx"
+    assert render("x", before=Markup("<b>{}</b>\n").format("A<b>")) == "<b>A&lt;b&gt;</b>\nx"
+    assert not caplog.records
+    render("x", before="<b>Город</b>\n")                     # the tags meant as HTML: a bug, logged
+    assert "[MAX_TEXT]" in caplog.text
+    caplog.clear()                                           # provoked on purpose (conftest)
+
+
+def test_signature_after_is_empty_without_a_signature():
+    assert signature_after(None) == "" and signature_after("") == ""
+    assert signature_after("<u>ВН</u>") == Markup("\n\n<u>ВН</u>")
 
 
 # --- the limit --------------------------------------------------------------------------
@@ -83,7 +100,7 @@ def test_text_exactly_at_the_limit_is_not_cut():
 
 def test_long_text_is_cut_and_the_signature_kept_whole():
     signature = '<a href="https://max.ru/join/X89bifNBp_ETHEMwf0OA_NdmEjveY-gyMLSQ1GqrPfw"><u>ВН. Подписаться!</u></a>'
-    out = render("слово " * 1000, after="\n\n" + signature)
+    out = render("слово " * 1000, after=signature_after(signature))
     assert size(out) <= LIMIT
     assert out.endswith(ELLIPSIS + "\n\n" + signature)
     assert not out[: -len(signature) - 3].endswith(" ")          # no space before the "…"
@@ -171,7 +188,7 @@ def test_any_text_and_markup_fit_and_stay_well_formed():
                 item["url"] = "https://a.ru/?x=<1>&y=\"2\""
             markup.append(item)
         limit = rng.randint(40, 1500)
-        after = rng.choice(["", "\n\nПодпись", '\n\n<a href="https://max.ru">🟢 Подпись</a>'])
+        after = signature_after(rng.choice(["", "Подпись", '<a href="https://max.ru">🟢 Подпись</a>']))
         out = render(text, markup, after=after, limit=limit, max_visible=rng.choice([None, 300]))
         assert size(out) <= limit, (text, markup, limit)
         ok, seen = visible(out)

@@ -7,7 +7,7 @@ from typing import List, Dict
 from database import db
 from utils import clock
 from bot_instance import get_bot
-from max_api import message_id_of
+from max_api import Markup, message_id_of
 from config import ADMIN_IDS
 from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
 
@@ -231,11 +231,8 @@ async def send_morning_report(folder_id: int):
     )
 
     from max_api import btn_callback, inline_keyboard
-    text = (
-        f"<b>План на сегодня</b>\n\n"
-        f"Городов: {_plan_cities_count}\n"
-        f"Всего постов: {total_posts}"
-    )
+    text = Markup("<b>План на сегодня</b>\n\nГородов: {}\nВсего постов: {}").format(
+        _plan_cities_count, total_posts)
     kb = inline_keyboard([[btn_callback("Подробнее", "menu_today")]])
 
     for user_id in ADMIN_IDS:
@@ -247,11 +244,11 @@ async def send_morning_report(folder_id: int):
             saved = db.get_bot_message(key)
             if saved:
                 try:
-                    await bot.edit_message(saved['message_id'], text, attachments=[kb], format="html")
+                    await bot.edit_message(saved['message_id'], text, attachments=[kb])
                     continue
                 except Exception:
                     db.delete_bot_message(key)
-            resp = await bot.send_message(chat_id=chat_id, text=text, attachments=[kb], format="html")
+            resp = await bot.send_message(chat_id=chat_id, text=text, attachments=[kb])
             mid = message_id_of(resp)
             if mid:
                 db.save_bot_message(key, chat_id, mid)

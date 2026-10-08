@@ -11,7 +11,7 @@
 import logging
 from datetime import datetime
 
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import is_admin, build_list_kb, btn_back, btn_close, edit_or_send, city_button, city_kb
 from database import db
 from state import (
@@ -240,14 +240,13 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "⏰ Введите новое время публикации:\n\n"
+                    Markup("⏰ Введите новое время публикации:\n\n"
                     "Формат: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\n"
                     "Пример: <code>2026-05-01 15:30</code>\n\n"
-                    "Время московское (UTC+3).",
+                    "Время московское (UTC+3)."),
                     attachments=[inline_keyboard(
                         [[btn_callback("❌ Отмена", "cancel_edit_sched_time")]]
                     )],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -389,9 +388,8 @@ def register(dp: MaxDispatcher) -> None:
         except ValueError:
             await bot.send_message(
                 chat_id=chat_id,
-                text="❌ Неверный формат. Используйте: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\n"
-                     "Пример: <code>2026-05-01 15:30</code>",
-                format="html",
+                text=Markup("❌ Неверный формат. Используйте: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\n"
+                     "Пример: <code>2026-05-01 15:30</code>"),
             )
             return True  # обработали (валидация не прошла) — дальше не передаём
 

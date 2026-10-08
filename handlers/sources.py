@@ -11,7 +11,7 @@
 import logging
 import aiohttp
 import ssl
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
 from database import db
 from state import (
@@ -370,11 +370,8 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"{icon} <b>{src['name']}</b>\n\n"
-                    f"🔗 {src['value']}\n"
-                    f"📁 {folder['name']}",
+                    Markup("{} <b>{}</b>\n\n🔗 {}\n📁 {}").format(icon, src['name'], src['value'], folder['name']),
                     attachments=[inline_keyboard(_src_action_kb(source_id, src['folder_id']))],
-                    format="html",
                 )
             except Exception as e:
                 log.error(f"[SRC_ACTION] error: {e}")
@@ -524,19 +521,19 @@ def register(dp: MaxDispatcher) -> None:
 
         hints = {
             'vk': (
-                "Введите ID или короткий адрес группы VK\n\n"
-                "Пример: <code>club215921691</code> или <code>novgorod_life</code>"
+                Markup("Введите ID или короткий адрес группы VK\n\n"
+                "Пример: <code>club215921691</code> или <code>novgorod_life</code>")
             ),
             'telegram': (
-                "Введите username канала\n\n"
-                "Пример: <code>@novgorodtop</code> или <code>novgorodtop</code>"
+                Markup("Введите username канала\n\n"
+                "Пример: <code>@novgorodtop</code> или <code>novgorodtop</code>")
             ),
             'rss': (
-                "Введите URL RSS-ленты или ссылку Яндекс.Новостей — я сам конвертирую.\n\n"
+                Markup("Введите URL RSS-ленты или ссылку Яндекс.Новостей — я сам конвертирую.\n\n"
                 "Примеры:\n"
                 "• <code>https://news.yandex.ru/Novgorod.rss</code>\n"
                 "• <code>https://yandex.ru/news/search?text=Новгород</code>\n"
-                "• <code>https://rss.example.com/feed.xml</code>"
+                "• <code>https://rss.example.com/feed.xml</code>")
             ),
         }
         hint = hints.get(source_type, "Введите значение источника:")
@@ -546,9 +543,8 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"🔗 {hint}",
+                    Markup("🔗 ") + hint,
                     attachments=[inline_keyboard([[btn_cancel("cancel_add_source")]])],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -635,13 +631,8 @@ def register(dp: MaxDispatcher) -> None:
 
         resp = await bot.send_message(
             chat_id=chat_id,
-            text=(
-                f"✅ <b>Источник добавлен!</b>\n\n"
-                f"{icon} Тип: {type_name}\n"
-                f"📁 Город: {folder['name']}\n"
-                f"🔗 {value}"
-            ),
-            format="html",
+            text=Markup("✅ <b>Источник добавлен!</b>\n\n{} Тип: {}\n📁 Город: {}\n🔗 {}").format(
+                icon, type_name, folder['name'], value),
         )
         confirm_mid = message_id_of(resp)
         if confirm_mid:

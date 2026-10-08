@@ -15,13 +15,15 @@ here, at the moment a message is sent or shown:
 - a long text is cut as plain text and the HTML is built again, so a tag is
   never cut in half; the cut ends with "…".
 
-`before` and `after` are ready HTML (a screen header, a signature) and are
-never cut.
+`before` and `after` (a screen header, a signature) are never cut: a Markup
+is kept as HTML, a plain str is escaped. The result is a Markup, so the client
+sends it as HTML (max_api/text.py).
 """
 import json
 import logging
 
-from max_api import Update
+from max_api import Markup, Update, escape
+from max_api.text import HTML_TAG
 from utils.max_markup import markup_to_html
 
 log = logging.getLogger(__name__)
@@ -91,25 +93,42 @@ def admin_text(update: Update) -> tuple[str, list | None]:
     return strip_with_markup(update.text, update.markup)
 
 
-def admin_html(update: Update) -> str:
+def signature_after(signature: str | None) -> Markup:
+    """A stored signature as the end of a post. Signatures are stored as HTML
+    made by markup_to_html (#28), so they are taken as Markup, not escaped."""
+    return Markup("\n\n") + Markup(signature) if signature else Markup("")
+
+
+def signature_preview(signature: str, length: int = 50) -> str:
+    """The start of a stored signature as plain text, for a one-line menu:
+    cutting the HTML itself could split a tag."""
+    plain = Markup(signature).striptags()
+    return plain[:length] + ("..." if len(plain) > length else "")
+
+
+def admin_html(update: Update) -> Markup:
     """What the admin typed as HTML with their formatting (signatures, #28):
     MAX's offsets in UTF-16, every MAX type, text and links escaped."""
     return markup_to_html(*admin_text(update))
 
 
-def render(text: str | None, markup=None, *, before: str = "", after: str = "",
-           limit: int = LIMIT, max_visible: int | None = None) -> str:
+def render(text: str | None, markup=None, *, before: str | Markup = "", after: str | Markup = "",
+           limit: int = LIMIT, max_visible: int | None = None) -> Markup:
     """HTML for a MAX message: before + text (escaped, formatted, cut) + after.
 
     max_visible caps how much of the text a screen shows (previews); the
     whole result never exceeds `limit` UTF-16 units."""
     text = text or ""
+    for part in (before, after):
+        if not isinstance(part, Markup) and HTML_TAG.search(part):
+            log.warning(f"[MAX_TEXT] HTML tags in a plain header or footer, escaped (build it as Markup): {part[:80]!r}")
+    before, after = escape(before), escape(after)
     markup = load_markup(markup)
     room = limit - size(before) - size(after)
     if room < 0:
         raise ValueError(f"header and footer alone exceed the limit ({limit})")
 
-    def build(chars: int) -> str:
+    def build(chars: int) -> Markup:
         body = markup_to_html(text[:chars], markup)
         return body + ELLIPSIS if chars < len(text) else body
 
@@ -136,5 +155,5 @@ def render(text: str | None, markup=None, *, before: str = "", after: str = "",
             cut -= 1
     body = build(cut)
     if size(body) > room:          # not even "…" fits: the header and footer only
-        body = ""
+        body = Markup("")
     return before + body + after

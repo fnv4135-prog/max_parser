@@ -23,7 +23,7 @@ from typing import List, Union
 
 from max_api import MaxBot, attachment_image, attachment_video
 from utils import media_items
-from utils.message_text import render, size
+from utils.message_text import render, signature_after, size
 
 log = logging.getLogger(__name__)
 
@@ -216,7 +216,7 @@ async def send_post(
     # Текст экранирован, форматирование админа применено, подпись целиком;
     # обрезается только сам текст, по границе, а не посреди тега (#91, #92).
     try:
-        full_text = render(text, post.get('text_markup'), after=f"\n\n{signature}" if signature else "")
+        full_text = render(text, post.get('text_markup'), after=signature_after(signature))
     except ValueError as e:              # the signature alone does not fit: nothing sensible to send
         log.error(f"[SEND] post_id={post.get('id')}, channel={channel_id}: {e}")
         return False
@@ -227,16 +227,16 @@ async def send_post(
     try:
         if not media_urls:
             await bot.send_message(chat_id=channel_id, text=full_text,
-                                   format="html", disable_link_preview=True)
+                                   disable_link_preview=True)
             return True
 
         async def send(attachments):
             if not attachments:
                 log.warning("[SEND] Медиа не загружено — шлём только текст")
                 return await bot.send_message(chat_id=channel_id, text=full_text,
-                                              format="html", disable_link_preview=True)
+                                              disable_link_preview=True)
             return await bot.send_message(chat_id=channel_id, text=full_text,
-                                          attachments=attachments, format="html")
+                                          attachments=attachments)
 
         await send_with_media(bot, media_urls, send)
         return True

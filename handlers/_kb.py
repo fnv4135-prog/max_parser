@@ -5,7 +5,7 @@
   - Guard: проверка ADMIN_ID
 """
 from typing import List, Optional
-from max_api import Update, btn_callback, message_id_of
+from max_api import Markup, Update, btn_callback, message_id_of
 from config import ADMIN_IDS
 
 
@@ -147,7 +147,7 @@ def post_publish_kb(post_id: int) -> list:
     ]
 
 
-MAIN_MENU_TEXT = "📌 <b>Главное меню</b>"
+MAIN_MENU_TEXT = Markup("📌 <b>Главное меню</b>")
 
 def main_menu_kb() -> list:
     return [
@@ -165,7 +165,7 @@ def main_menu_kb() -> list:
     ]
 
 
-async def edit_or_send(bot, mid, chat_id, text, attachments=None, format=None):
+async def edit_or_send(bot, mid, chat_id, text, attachments=None):
     """Пробует отредактировать mid, при неудаче логирует и шлёт новое сообщение.
     Возвращает финальный mid (или None при полной неудаче)."""
     import logging as __log2
@@ -173,8 +173,6 @@ async def edit_or_send(bot, mid, chat_id, text, attachments=None, format=None):
     kwargs = {}
     if attachments is not None:
         kwargs['attachments'] = attachments
-    if format:
-        kwargs['format'] = format
     if mid:
         try:
             await bot.edit_message(mid, text, **kwargs)
@@ -211,7 +209,7 @@ async def show_main(bot, update: Update, user_id: int) -> None:
     # Callback — редактируем то сообщение где нажали
     if cb_id and msg_mid:
         try:
-            await bot.edit_message(msg_mid, MAIN_MENU_TEXT, format="html", attachments=[__ik(main_menu_kb())])
+            await bot.edit_message(msg_mid, MAIN_MENU_TEXT, attachments=[__ik(main_menu_kb())])
             user_main_msg_id[user_id] = msg_mid
             try: await bot.answer_callback(cb_id)
             except Exception: pass
@@ -237,12 +235,12 @@ async def show_main(bot, update: Update, user_id: int) -> None:
             __logger.warning(f"show_main: не удалось удалить старое меню (mid={old_mid}): {e}")
         user_main_msg_id.pop(user_id, None)
 
-    resp = await bot.send_message(chat_id=chat_id, text=MAIN_MENU_TEXT, format="html", attachments=[__ik(main_menu_kb())])
+    resp = await bot.send_message(chat_id=chat_id, text=MAIN_MENU_TEXT, attachments=[__ik(main_menu_kb())])
     user_main_msg_id[user_id] = message_id_of(resp)
 
 
 async def open_menu(bot, update: Update, user_id: int,
-                    text: str, kb: list, fmt: str = None) -> str:
+                    text: "str | Markup", kb: list) -> str:
     """
     Переиспользует сообщения по стратегии:
     - callback: редактируем то сообщение, на котором нажали кнопку (msg_mid)
@@ -255,8 +253,6 @@ async def open_menu(bot, update: Update, user_id: int,
 
     chat_id = update.chat_id or user_id
     kwargs = dict(attachments=[_ik(kb)])
-    if fmt:
-        kwargs["format"] = fmt
 
     # Определяем: это callback или текстовая команда
     is_cb = False

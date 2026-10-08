@@ -316,19 +316,19 @@ class RefusingBot(UploadBot):
         self.refused = set(refused)
         self.attempts = 0
 
-    async def send_message(self, chat_id, text, attachments=None, format="html", **kwargs):
+    async def send_message(self, chat_id, text, attachments=None, **kwargs):
         self.attempts += 1
         tokens = {a["payload"].get("token") for a in attachments or [] if "payload" in a}
         if tokens & self.refused:
             raise RuntimeError("[400] attachment.invalid")
-        return await super().send_message(chat_id, text, attachments, format, **kwargs)
+        return await super().send_message(chat_id, text, attachments, **kwargs)
 
-    async def edit_message(self, message_id, text, attachments=None, format="html"):
+    async def edit_message(self, message_id, text, attachments=None):
         self.attempts += 1
         tokens = {a["payload"].get("token") for a in attachments or [] if "payload" in a}
         if tokens & self.refused:
             raise RuntimeError("[400] attachment.invalid")
-        return await super().edit_message(message_id, text, attachments, format)
+        return await super().edit_message(message_id, text, attachments)
 
 
 def _sent_payloads(bot):

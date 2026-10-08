@@ -9,7 +9,7 @@
   канала напрямую. Бот должен быть добавлен в канал как администратор.
 """
 import logging
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
 from database import db
 from state import (
@@ -173,19 +173,17 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         folder = db.get_folder_by_id(ch['folder_id'])
-        sig_text = ch.get('signature') or "❌ не задана"
+        signature = ch.get('signature')
+        sig_text = Markup(signature) if signature else "❌ не задана"     # stored as HTML (#28)
 
         msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"📢 Канал: {ch['channel_name']}\n"
-                    f"👤 Username: {ch.get('channel_username', '')}\n"
-                    f"🏙 Город: {folder['name']}\n\n"
-                    f"📝 Подпись:\n{sig_text}",
+                    Markup("📢 Канал: {}\n👤 Username: {}\n🏙 Город: {}\n\n📝 Подпись:\n{}").format(
+                        ch['channel_name'], ch.get('channel_username', ''), folder['name'], sig_text),
                     attachments=[inline_keyboard(_ch_action_kb(ch_db_id, ch['folder_id']))],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -210,14 +208,13 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "✍️ Введите текст подписи для этого канала.\n\n"
+                    Markup("✍️ Введите текст подписи для этого канала.\n\n"
                     "Подпись добавляется в конец каждого поста.\n\n"
                     "💡 Форматирование - выделите текст в редакторе MAX:\n"
                     "• <b>жирный</b>, <i>курсив</i>, <u>подчёркнутый</u>\n"
                     "• ссылка на слове\n"
-                    "• @username каналов",
+                    "• @username каналов"),
                     attachments=[inline_keyboard(_sig_edit_kb(ch_db_id))],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -354,14 +351,13 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    "📢 Введите числовой <b>chat_id</b> канала MAX.\n\n"
+                    Markup("📢 Введите числовой <b>chat_id</b> канала MAX.\n\n"
                     "Пример: <code>-1002501421021</code>\n\n"
                     "⚠️ Бот должен быть администратором канала!\n\n"
                     "💡 Как узнать chat_id: добавьте бота в канал, "
                     "затем отправьте любое сообщение в канал — "
-                    "chat_id придёт в /updates как <code>recipient.chat_id</code>.",
+                    "chat_id придёт в /updates как <code>recipient.chat_id</code>."),
                     attachments=[inline_keyboard([[btn_cancel("cancel_add_channel")]])],
-                    format="html",
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -407,8 +403,7 @@ def register(dp: MaxDispatcher) -> None:
             # Подпись целиком, как в канале: обрезка HTML ломала бы теги (#28).
             resp = await bot.send_message(
                 chat_id=chat_id,
-                text=f"✅ Подпись сохранена!\n\n📝 {signature}",
-                format="html",
+                text=Markup("✅ Подпись сохранена!\n\n📝 ") + signature,
             )
             confirm_mid = message_id_of(resp)
             if confirm_mid:
@@ -425,8 +420,7 @@ def register(dp: MaxDispatcher) -> None:
             if not clean.isdigit():
                 await bot.send_message(
                     chat_id=chat_id,
-                    text="❌ Введите числовой chat_id канала.\n\nПример: <code>-1002501421021</code>",
-                    format="html",
+                    text=Markup("❌ Введите числовой chat_id канала.\n\nПример: <code>-1002501421021</code>"),
                 )
                 return True
 
