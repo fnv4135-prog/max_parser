@@ -44,17 +44,25 @@ def models(monkeypatch):
 # --- the switch ----------------------------------------------------------------------------------
 
 def test_api_only_in_switched_folders_and_with_a_key(models, monkeypatch):
-    assert af._use_api(4) is True
-    assert af._use_api(7) is False
+    assert af._use_api(4, "замена") is True
+    assert af._use_api(7, "замена") is False
     monkeypatch.setenv(af.API_SWITCH, "*")
-    assert af._use_api(7) is True
+    assert af._use_api(7, "автопилот") is True
     monkeypatch.setenv(af.API_KEY_ENV, "")
-    assert af._use_api(4) is False                 # no key: the local model, as before
+    assert af._use_api(4, "замена") is False       # no key: the local model, as before
+
+
+def test_urgent_posts_stay_on_the_local_model(models, monkeypatch):
+    monkeypatch.setenv(af.API_SWITCH, "*")
+    assert af._use_api(4, "срочные") is False
+    assert af._use_api(4, "") is False             # an unknown caller does not spend money
+    r = classify(4, monkeypatch, source="срочные")
+    assert r["model"] == af.MODEL and models["api_calls"] == 0
 
 
 def test_empty_switch_is_the_stop_tap(models, monkeypatch):
     monkeypatch.setenv(af.API_SWITCH, "")
-    assert af._use_api(4) is False
+    assert af._use_api(4, "замена") is False
 
 
 # --- the chain -----------------------------------------------------------------------------------
@@ -109,12 +117,12 @@ def test_api_success_resets_the_error_count(models):
 
 # --- through the real queue ----------------------------------------------------------------------
 
-def classify(folder_id, monkeypatch):
+def classify(folder_id, monkeypatch, source="замена"):
     async def go():
         monkeypatch.setattr(af, "_QUEUE", asyncio.PriorityQueue())
         monkeypatch.setattr(af, "_worker_task", None)
         try:
-            return await af.classify_post("Пост", folder_id=folder_id, city="Город", source="замена", post_id=7)
+            return await af.classify_post("Пост", folder_id=folder_id, city="Город", source=source, post_id=7)
         finally:
             af._worker_task.cancel()
     return asyncio.run(go())
@@ -175,7 +183,7 @@ def test_breaker_database_failure_does_not_skip_the_check(models, monkeypatch, c
 
 def test_key_is_stripped(models, monkeypatch):
     monkeypatch.setenv(af.API_KEY_ENV, " sk-test \n")
-    assert af._use_api(4) is True
+    assert af._use_api(4, "замена") is True
     # fake_api asserts the key; a failed assert there would show up as a fallback
     assert af._classify_chain("p", af.RESPONSE_SCHEMA_CITY, True) == (ANSWER, af.API_MODEL)
 

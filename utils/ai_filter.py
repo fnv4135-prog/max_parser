@@ -2,7 +2,8 @@
 Классификатор постов на рекламу и чужой регион.
 
 Модели (#53). Основная - внешняя (API_MODEL через utils/llm_api.py, polza.ai) в
-папках из переключателя AI_API_FOLDERS (.env), при заданном POLZA_API_KEY.
+папках из переключателя AI_API_FOLDERS (.env), при заданном POLZA_API_KEY, для
+источников из API_SOURCES (срочные пока на локальной).
 Запасная и единственная в остальных папках - локальная MODEL (ollama). Если
 внешняя не ответила, тот же пост в ту же секунду проверяет локальная
 ([AI_FALLBACK] в логе); после API_BREAKER_THRESHOLD ошибок подряд предохранитель
@@ -36,6 +37,9 @@ API_MODEL = "google/gemini-2.5-flash"   # выбрана сравнением н
 API_TIMEOUT_SECONDS = 12                # обычный ответ 2-4 с; дольше - отдаём запасной
 API_SWITCH = "AI_API_FOLDERS"           # папки, где основная модель - внешняя
 API_KEY_ENV = "POLZA_API_KEY"
+# Источники, которые идут к внешней модели. Срочные пока проверяет локальная
+# (решение 09.10, ради расходов): вернуть - добавить "срочные" сюда.
+API_SOURCES = {"замена", "автопилот"}
 API_BREAKER = "ai_api"                  # имя в таблице circuit_breaker_state
 API_BREAKER_THRESHOLD = 5               # ошибок подряд до паузы
 API_BREAKER_PAUSE = 600                 # 10 мин, при повторном сбое удваивается
@@ -407,7 +411,9 @@ def _api_breaker():
     return _breaker
 
 
-def _use_api(folder_id) -> bool:
+def _use_api(folder_id, source: str) -> bool:
+    if source not in API_SOURCES:
+        return False
     import config                          # загружает .env, в том числе ключ
     return bool(_api_key()) and config.folder_enabled(API_SWITCH, folder_id)
 
@@ -538,7 +544,7 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
     label = "агрегатор" if is_aggregator else city
     try:
         t0 = time.monotonic()
-        use_api = _use_api(folder_id)
+        use_api = _use_api(folder_id, source)
         if is_aggregator:
             prompt = PROMPT_TEMPLATE_AGGREGATOR.format(text=text)
             raw, model = await _enqueue(prompt, RESPONSE_SCHEMA_AGGREGATOR, source, background, use_api)
