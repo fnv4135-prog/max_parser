@@ -8,7 +8,7 @@ from database import db
 from utils import clock
 from bot_instance import get_bot
 from max_api import Markup, message_id_of
-from config import ADMIN_IDS
+from config import ADMIN_IDS, admin_notices_enabled
 from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
 
 log = logging.getLogger(__name__)
@@ -203,6 +203,8 @@ async def build_autopilot_plan(folder_id: int):
 async def send_morning_report(folder_id: int):
     """Обновляет единую сводку плана для всех городов."""
     global _plan_summary_date, _plan_cities_count
+    if not admin_notices_enabled():
+        return
 
     settings = db.get_autopilot_settings(folder_id)
     if not settings or not settings['is_enabled']:
