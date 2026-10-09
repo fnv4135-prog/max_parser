@@ -21,7 +21,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
 from max_api import Markup, message_id_of
-from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS
+from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS, admin_notices_enabled
 from database import db
 from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
@@ -887,6 +887,8 @@ def _urgent_due_before() -> str:
 
 async def _notify_urgent_admins() -> None:
     """Обновляет у каждого админа уведомление со счётчиком срочных."""
+    if not admin_notices_enabled():
+        return
     count = db.get_urgent_count()
     bot = get_bot()
     text = Markup("Срочных новостей: <b>{}</b>\n\nНажмите кнопку Срочные в меню").format(count)
@@ -936,6 +938,8 @@ def log_urgent() -> None:
 
 async def check_urgent_notify() -> None:
     """Раз в 5 минут: подстраховка (обновляет счётчик и переотправляет при сбое, удаляет уведомление если срочных не осталось)."""
+    if not admin_notices_enabled():
+        return
     try:
         count = db.get_urgent_count()
         bot = get_bot()

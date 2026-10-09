@@ -61,6 +61,14 @@ def folder_switch(name: str) -> set | str:
     return {int(part) for part in (p.strip() for p in raw.split(",")) if part.isdigit()}
 
 
+def admin_notices_enabled() -> bool:
+    """ADMIN_NOTICES=1 - сводка «План на сегодня» и уведомление о срочных
+    админам. Пусто - не отправляются и не правятся (10.10: каждая правка
+    сообщения приходит пушем, сводка правилась после каждого города, срочные -
+    каждые несколько минут). Читается при каждом вызове."""
+    return (os.getenv("ADMIN_NOTICES") or "").strip() == "1"
+
+
 def folder_enabled(name: str, folder_id) -> bool:
     switch = folder_switch(name)
     return switch == "*" or folder_id in switch
