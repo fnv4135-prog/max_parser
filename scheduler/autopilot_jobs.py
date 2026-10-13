@@ -65,6 +65,8 @@ async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name
                 result = await classify_post(post.get('text') or '', folder_id=folder_id, city=folder_name, source="автопилот", post_id=post['id'], background=background)
                 if result.get('model'):
                     db.set_ai_model(post['id'], result['model'])
+                else:
+                    log.warning(f"[AI-фильтр] пост {post['id']}: вердикта нет, в план идёт без проверки (fail open)")
                 passed = result['passed']
                 if not passed:
                     db.set_ai_reject_reason(post['id'], result['reason'])

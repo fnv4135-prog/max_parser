@@ -336,11 +336,34 @@ async def cmd_today_cb(update: Update, bot) -> None:
         await bot.answer_callback(cb_id)
 
 
+SLOT_GONE = "Этого поста уже нет в плане: он отправлен или удалён"
+
+
+def _slot_waiting(scheduled_id: int) -> bool:
+    sch = db.get_scheduled_by_id(scheduled_id)
+    return bool(sch) and sch.get('status') == 'pending'
+
+
+async def _slot_already_sent(bot, cb_id, scheduled_id: int, folder_id: int, index: int,
+                             msg_mid, date_str: str, cb_prefix: str) -> bool:
+    """Слот уже не ждёт отправки - ушёл в канал (или уходит прямо сейчас) или
+    удалён: "Заменить" и "Удалить" на нём удалили бы опубликованный пост.
+    Админу - ответ и обновлённый план, где этого слота уже нет. True - дальше
+    делать нечего."""
+    if _slot_waiting(scheduled_id):
+        return False
+    log.info(f"[AUTOPILOT] слот {scheduled_id} города {folder_id}: уже не в плане, "
+             f"замена и удаление отменены")
+    await bot.answer_callback(cb_id, SLOT_GONE)
+    await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
+    return True
+
+
 def _no_replacement_kb(folder_id: int, scheduled_id: int, index: int, date_str: str, cb_prefix: str) -> list:
     """Экран 'нет кандидата на замену' - вместо тупикового уведомления
     даём явный, но защищённый двумя шагами выход из ситуации."""
     return [
-        [btn_callback("Да, удалить без замены", f"confirm_del_slot|{scheduled_id}|{folder_id}|{index}|{date_str}")],
+        [btn_callback("Да, удалить без замены", f"confirm_del_slot|{scheduled_id}|{folder_id}|{index}|{date_str}|{cb_prefix}")],
         [btn_callback("Отмена", f"{cb_prefix}_review|{folder_id}|{date_str}|{index}")],
     ]
 
@@ -713,6 +736,8 @@ def register(dp: MaxDispatcher) -> None:
         scheduled_id = int(parts[2])
         index        = int(parts[3]) if len(parts) > 3 else 0
         date_str     = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
+        if await _slot_already_sent(bot, cb_id, scheduled_id, folder_id, index, update.message_id, date_str, cb_prefix):
+            return
         candidates   = db.get_posts_for_replacement(folder_id, limit=100)
         from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
         replacement  = None
@@ -732,6 +757,8 @@ def register(dp: MaxDispatcher) -> None:
                 result = await classify_post(c['text'], folder_id=folder_id, city=folder_name, source="замена", post_id=c['id'])
                 if result.get('model'):
                     db.set_ai_model(c['id'], result['model'])
+                else:
+                    log.warning(f"[AI-фильтр] пост {c['id']}: вердикта нет, замена идёт без проверки (fail open)")
                 if result['passed']:
                     replacement = c
                     break
@@ -755,6 +782,11 @@ def register(dp: MaxDispatcher) -> None:
                 except Exception:
                     pass
             await bot.answer_callback(cb_id)
+            return
+        # Пока модель проверяла кандидатов, слот мог уйти в канал: тогда его
+        # пост уже опубликован, удалять его и подменять слот нельзя. Отсюда и до
+        # записи нет await - отправка плана не вклинится.
+        if await _slot_already_sent(bot, cb_id, scheduled_id, folder_id, index, update.message_id, date_str, cb_prefix):
             return
         # 16.08: старый пост на этом слоте удаляем сразу, не оставляем висеть в
         # posts - иначе мог снова всплыть в выборке кандидатов для замены
@@ -794,6 +826,9 @@ def register(dp: MaxDispatcher) -> None:
         folder_id    = int(parts[2])
         index        = int(parts[3]) if len(parts) > 3 else 0
         date_str     = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
+        cb_prefix    = parts[5] if len(parts) > 5 and parts[5] in ("ap", "today") else "ap"
+        if await _slot_already_sent(bot, cb_id, scheduled_id, folder_id, index, update.message_id, date_str, cb_prefix):
+            return
         old_scheduled = db.get_scheduled_by_id(scheduled_id)
         old_post_id = old_scheduled.get('post_id') if old_scheduled else None
         if old_post_id:
@@ -804,7 +839,7 @@ def register(dp: MaxDispatcher) -> None:
         db.mark_scheduled_done(scheduled_id)
         msg_mid = update.message_id
         await bot.answer_callback(cb_id, "Удалён")
-        await _show_review(bot, folder_id, max(0, index - 1), msg_mid, date_str, "ap")
+        await _show_review(bot, folder_id, max(0, index - 1), msg_mid, date_str, cb_prefix)
 
     @dp.on_callback("ap_edit|")
     @dp.on_callback("today_edit|")
@@ -959,11 +994,15 @@ def register(dp: MaxDispatcher) -> None:
         if not scheduled_id or not text:
             return True
 
-        try:
-            db.update_scheduled_text(scheduled_id, text, dump_markup(markup))
-        except Exception as e:
-            log.error(f"[AP_FSM] Ошибка UPDATE: {e}")
-            return True
+        if not _slot_waiting(scheduled_id):
+            # Пока админ писал текст, пост ушёл в канал: правка ни на что не повлияет.
+            await bot.send_message(chat_id=chat_id, text=f"{SLOT_GONE}. Правка не применена.")
+        else:
+            try:
+                db.update_scheduled_text(scheduled_id, text, dump_markup(markup))
+            except Exception as e:
+                log.error(f"[AP_FSM] Ошибка UPDATE: {e}")
+                return True
 
         if prompt_mid:
             try:

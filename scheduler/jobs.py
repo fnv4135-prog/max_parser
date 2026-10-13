@@ -590,12 +590,18 @@ async def check_scheduled_posts() -> None:
 
     scheduled = db.get_pending_scheduled()
 
-    for sch in scheduled:
-        db.mark_scheduled_done(sch['id'])   # защита от дублей
+    for due in scheduled:
+        # Защита от дублей и от правок админа: слот забирается одной операцией
+        # и читается заново - пока отправлялись предыдущие слоты, "Заменить"
+        # мог дать ему другой пост, а "Удалить" - убрать (13.10).
+        if not db.claim_scheduled(due['id']):
+            log.info(f"[SCHED] слот id={due['id']} уже не ждёт отправки - пропускаем")
+            continue
+        sch = db.get_scheduled_by_id(due['id'])
 
         channel_ids: list = sch['channel_ids']
 
-        # mark_scheduled_done стоит выше, до отправки - это осознанная защита от
+        # claim_scheduled стоит выше, до отправки - это осознанная защита от
         # дублей при рестарте джобы посреди цикла по нескольким каналам, не трогаем.
         # Но раньше при полном провале отправки (и is_ad, и обычная ветка) статус
         # оставался 'done' без единого следа - слот считался использованным, хотя
