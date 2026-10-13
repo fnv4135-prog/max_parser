@@ -8,6 +8,7 @@ APScheduler задачи:
   - parse_rss_and_save      — парсинг RSS каждые PARSE_INTERVAL сек
   - check_scheduled_posts   — отправка отложенных постов каждые 60 сек
   - cleanup_old_posts       — очистка БД и медиафайлов раз в час
+  - cleanup_channel_messages — удаление старых постов из каналов, каждый день в 02:05 UTC
   - vacuum_database         — VACUUM каждое воскресенье в 4:00
 """
 import glob
@@ -568,6 +569,10 @@ def cleanup_old_posts() -> None:
 CHANNEL_CLEANUP_DRY_RUN = False
 
 CHANNEL_MESSAGE_RETENTION_DAYS = 14
+# 02:05 UTC (05:05 МСК): мало читателей, в стороне от ротации логов в 00:00
+# и от циклов сбора (:30 - :55).
+CHANNEL_CLEANUP_HOUR = 2
+CHANNEL_CLEANUP_MINUTE = 5
 MAX_PER_CHANNEL_PER_RUN = 200
 PAGE_SIZE = 100
 GIVE_UP_AFTER_DAYS = 7  # если удаление одного и того же сообщения проваливается
@@ -983,7 +988,11 @@ def setup_scheduler() -> None:
     scheduler.add_job(log_ai_pool,             'interval', hours=1,                id='ai_pool_log')
     scheduler.add_job(log_urgent,              'interval', hours=1,                id='urgent_log')
     scheduler.add_job(cleanup_old_posts,       'interval', hours=1,                id='cleanup')
-    scheduler.add_job(cleanup_channel_messages, 'interval', hours=24, id='cleanup_channel_messages', max_instances=1, misfire_grace_time=3600)
+    # 13.10: фиксированное время, а не 'interval'. Интервал отсчитывается от
+    # запуска бота: каждый перезапуск сдвигал следующий прогон, и при
+    # перезапусках чаще раза в сутки очистка не шла днями (29.09 - 04.10 - 11.10).
+    scheduler.add_job(cleanup_channel_messages, 'cron', hour=CHANNEL_CLEANUP_HOUR, minute=CHANNEL_CLEANUP_MINUTE,
+                      id='cleanup_channel_messages', max_instances=1, misfire_grace_time=3600)
     scheduler.add_job(vacuum_database,         'cron',     day_of_week='sun',
                       hour=4,                              id='vacuum')
     scheduler.add_job(check_urgent_notify,     'interval', minutes=5,           id='check_urgent')
