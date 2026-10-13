@@ -719,8 +719,10 @@ def register(dp: MaxDispatcher) -> None:
         if folder_id in ENABLED_FOLDER_IDS:
             folder = db.get_folder_by_id(folder_id)
             folder_name = folder['name'] if folder else ''
-            # get_posts_for_replacement уже отдаёт проверенных (ai_model заполнен) первыми -
-            # в обычном случае первый же кандидат в цикле такой, обращения к ollama не будет
+            # get_posts_for_replacement отдаёт свежих проверенных (ai_model заполнен)
+            # первыми, самые новые впереди - в обычном случае первый же кандидат
+            # такой, обращения к модели не будет. Проверенные кончились - самый
+            # свежий непроверенный проверяется прямо сейчас.
             for c in candidates:
                 if not c.get('text'):
                     continue
@@ -734,6 +736,11 @@ def register(dp: MaxDispatcher) -> None:
                     replacement = c
                     break
                 db.set_ai_reject_reason(c['id'], result['reason'])
+            # 13.10: пул города убывает - доливка восполнит его раньше очереди.
+            # После выбора замены, чтобы доливка не взяла тот же пост, который
+            # здесь проверялся на лету.
+            from scheduler.autopilot_jobs import mark_hungry
+            mark_hungry(folder_id)
         else:
             replacement = next((c for c in candidates if c.get('text')), None)
         if not replacement:
@@ -750,7 +757,7 @@ def register(dp: MaxDispatcher) -> None:
             await bot.answer_callback(cb_id)
             return
         # 16.08: старый пост на этом слоте удаляем сразу, не оставляем висеть в
-        # posts - иначе мог случайно снова всплыть в выборке (ORDER BY RANDOM())
+        # posts - иначе мог снова всплыть в выборке кандидатов для замены
         old_scheduled = db.get_scheduled_by_id(scheduled_id)
         old_post_id = old_scheduled.get('post_id') if old_scheduled else None
         db.update_scheduled_post(

@@ -269,6 +269,7 @@ def test_replace_button_takes_the_new_posts_formatting(admin, monkeypatch):
 def test_published_post_freed_slot_gets_the_replacements_formatting():
     taken = _post("Опубликованная", key="vk_-1_1")
     spare = _post(TEXT, key="vk_-1_2")
+    db.set_ai_model(spare["id"], "m")                     # a city with the AI filter takes only approved posts
     db.update_post_text(spare["id"], TEXT, json.dumps(BOLD))
     sid = _slot(taken, when=datetime(2030, 1, 1))
     db.replace_scheduled_by_post(taken["id"])

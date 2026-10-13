@@ -295,24 +295,44 @@ async def run_autopilot_planner():
 
 # --- Фоновая доливка пула проверенных постов (#23, 05.10) ---------------------
 #
-# Пул города - посты, уже проверенные ИИ и одобренные: из них "Заменить" берёт
-# пост мгновенно. Цель - posts_per_day * POOL_TARGET_DAYS. Доливка работает
-# весь день справедливой очередью: за один круг каждый город с неполным пулом
-# получает не больше POOL_BATCH проверок, следующий круг начинается с города
-# после последнего обслуженного. Раньше города обходились по порядку и каждому
-# сразу давалось до "нехватка x 3" проверок: город, где почти всё отклоняется
-# (Казань 04.10: 81% отказов, пул 0 из 30), занимал модель часами, и города в
-# конце списка (Ярославль) не получали ни одной проверки.
+# Пул города - свежие посты (database.POOL_FRESH_HOURS), уже проверенные ИИ и
+# одобренные: из них "Заменить" берёт пост мгновенно. Цель - posts_per_day *
+# POOL_SIZE_FACTOR. Доливка работает весь день справедливой очередью: за один
+# круг каждый город с неполным пулом получает не больше POOL_BATCH проверок,
+# следующий круг начинается с города после последнего обслуженного. Раньше
+# города обходились по порядку и каждому сразу давалось до "нехватка x 3"
+# проверок: город, где почти всё отклоняется (Казань 04.10: 81% отказов, пул 0
+# из 30), занимал модель часами, и города в конце списка (Ярославль) не
+# получали ни одной проверки.
 # Приоритет в очереди к модели - фон (3): "Заменить", слоты плана и "Срочные"
 # идут впереди. Доливка кладёт в очередь по одному посту и ждёт ответа, так что
 # перед "Заменить" никогда не стоит пачка фоновых проверок.
+#
+# 13.10: город, где нажали "Заменить", - "голодный" (mark_hungry): доливка даёт
+# ему порцию перед каждым городом круга, пока пул не вернётся к цели. На qwen круг по
+# всем городам идёт порядка часа, и активный город, где "Заменить" жмут десятки
+# раз в день (Ростов 10.10: 66), доходил до конца пула и ждал проверки на лету.
+# Размер пула - posts_per_day * 2 вместо * 3: пул теперь обновляется каждые
+# сутки, и лишние посты в тихих городах только тратили бы проверки.
 
-POOL_TARGET_DAYS = 3        # пул = posts_per_day * 3
-POOL_BATCH = 3              # проверок на город за круг
+POOL_SIZE_FACTOR = 2        # пул = posts_per_day * 2
+POOL_BATCH = 3              # проверок на город за круг (и за подход голодного города)
 POOL_IDLE_SECONDS = 10      # пауза, когда за круг не было ни одной проверки
 
 _pool_cursor: int | None = None          # папка, обслуженная последней
-_pool_hour: dict = {}                    # папка -> {"checked": n, "rejected": n} с прошлой [AI_POOL]
+_pool_hour: dict = {}                    # папка -> {"checked", "rejected", "first"} с прошлой [AI_POOL]
+_hungry: dict = {}                       # голодные папки по порядку нажатий (dict как упорядоченное множество)
+
+
+def pool_target(settings: dict) -> int:
+    return settings['posts_per_day'] * POOL_SIZE_FACTOR
+
+
+def mark_hungry(folder_id: int) -> None:
+    """В городе нажали "Заменить": доливка обслужит его раньше очереди.
+    Повторные нажатия не плодят работу - город просто остаётся в списке."""
+    if folder_id in ENABLED_FOLDER_IDS:
+        _hungry[folder_id] = None
 
 
 def _pool_folders() -> list:
@@ -326,40 +346,93 @@ def _pool_folders() -> list:
     return after + [s for s in folders if s['folder_id'] <= _pool_cursor]
 
 
+async def _refill_batch(settings: dict, *, first: bool = False) -> tuple:
+    """Одна порция доливки города: до POOL_BATCH проверок, не больше нехватки.
+    Возвращает (вердиктов, была ли работа). Работы нет - пул полон или нет
+    свежих непроверенных постов."""
+    folder_id = settings['folder_id']
+    missing = pool_target(settings) - db.get_ai_pool_count(folder_id)
+    if missing <= 0:
+        return 0, False
+    candidates = db.get_unclassified_posts_for_autopilot(folder_id, limit=min(POOL_BATCH, missing))
+    if not candidates:
+        return 0, False
+    folder = db.get_folder_by_id(folder_id)
+    folder_name = folder['name'] if folder else f"Город #{folder_id}"
+    stats = _pool_hour.setdefault(folder_id, {"checked": 0, "rejected": 0, "first": 0})
+    verdicts = 0
+    for post in candidates:
+        # Пока доливка ждала модель, "Заменить" мог проверить этот пост на лету
+        # и поставить в план: вторая проверка - лишние деньги и риск чужого
+        # вердикта у поста в плане.
+        current = db.get_post_by_id(post['id'])
+        if not current or current.get('ai_model') or db.is_post_scheduled(post['id']):
+            continue
+        try:
+            result = await classify_post(post.get('text') or '', folder_id=folder_id, city=folder_name,
+                                         source="автопилот", post_id=post['id'], background=True)
+        except Exception as e:
+            log.error(f"Пул ИИ-фильтра [{folder_name}]: ошибка классификации поста {post['id']}: {e}")
+            continue
+        if not result.get('model'):
+            # Вердикта нет (модель недоступна, fail open) - сохранять нечего;
+            # пост останется непроверенным и придёт в следующий раз.
+            continue
+        current = db.get_post_by_id(post['id'])
+        if not current or current.get('ai_model') or db.is_post_scheduled(post['id']):
+            # Пока пост ждал в очереди к модели, "Заменить" проверил его сам и
+            # поставил в план: его вердикт главный, наш не записываем.
+            continue
+        db.set_ai_model(post['id'], result['model'])
+        stats["checked"] += 1
+        if first:
+            stats["first"] += 1
+        verdicts += 1
+        if not result['passed']:
+            stats["rejected"] += 1
+            db.set_ai_reject_reason(post['id'], result['reason'])
+    return verdicts, True
+
+
+async def _serve_hungry() -> int:
+    """Одна порция доливки каждому голодному городу по порядку нажатий.
+    Город с неполным пулом остаётся в списке (в конец) и получит следующую
+    порцию перед следующим городом круга: голодный город берёт примерно
+    половину времени модели, но не всё - город, где отклоняется почти всё
+    (Казань 04.10: 81%), не занимает модель на десятки минут. Город выходит из
+    списка, когда доливать нечего (пул полон или свежих непроверенных нет) или
+    модель не дала ни одного вердикта (недоступна: не крутимся впустую,
+    следующее нажатие снова поставит город первым)."""
+    verdicts = 0
+    for folder_id in list(_hungry):
+        _hungry.pop(folder_id, None)
+        settings = db.get_autopilot_settings(folder_id)
+        if not settings or not settings.get('is_enabled'):
+            continue
+        got, had_work = await _refill_batch({**settings, 'folder_id': folder_id}, first=True)
+        verdicts += got
+        if had_work and got:
+            _hungry[folder_id] = None
+    return verdicts
+
+
 async def refill_round() -> int:
-    """Один круг доливки. Возвращает число вынесенных вердиктов (0 - работы не
-    было или модель недоступна)."""
+    """Один круг доливки. Перед каждым городом круга - по порции голодным
+    городам, так что нажатие "Заменить" ждёт не круга, а самое большее порции
+    одного города.
+    Возвращает число вынесенных вердиктов (0 - работы не было или модель
+    недоступна)."""
     global _pool_cursor
     verdicts = 0
     for settings in _pool_folders():
-        folder_id = settings['folder_id']
-        missing = settings['posts_per_day'] * POOL_TARGET_DAYS - db.get_ai_pool_count(folder_id)
-        if missing <= 0:
-            continue
-        candidates = db.get_unclassified_posts_for_autopilot(folder_id, limit=min(POOL_BATCH, missing))
-        if not candidates:
-            continue
-        folder = db.get_folder_by_id(folder_id)
-        folder_name = folder['name'] if folder else f"Город #{folder_id}"
-        stats = _pool_hour.setdefault(folder_id, {"checked": 0, "rejected": 0})
-        for post in candidates:
-            try:
-                result = await classify_post(post.get('text') or '', folder_id=folder_id, city=folder_name,
-                                             source="автопилот", post_id=post['id'], background=True)
-            except Exception as e:
-                log.error(f"Пул ИИ-фильтра [{folder_name}]: ошибка классификации поста {post['id']}: {e}")
-                continue
-            if not result.get('model'):
-                # Вердикта нет (модель недоступна, fail open) - сохранять нечего;
-                # пост останется непроверенным и придёт в следующий круг.
-                continue
-            db.set_ai_model(post['id'], result['model'])
-            stats["checked"] += 1
-            verdicts += 1
-            if not result['passed']:
-                stats["rejected"] += 1
-                db.set_ai_reject_reason(post['id'], result['reason'])
-        _pool_cursor = folder_id
+        verdicts += await _serve_hungry()
+        got, had_work = await _refill_batch(settings)
+        verdicts += got
+        if had_work:
+            _pool_cursor = settings['folder_id']
+    # Конец круга: голодные, кому ещё не хватает, дальше идут порциями сами -
+    # следующий круг начнётся сразу, раз вердикты были.
+    verdicts += await _serve_hungry()
     return verdicts
 
 
@@ -381,7 +454,8 @@ async def ai_pool_worker():
 def ai_pool_line() -> str:
     """Состояние пулов одной строкой (#23), раз в час:
     [AI_POOL] 26 Ярославль 12/30 +15 rej=3 wait=303; 8 Казань 4/30 +9 rej=7 wait=236; avg=24s/41
-    готово/цель, проверено и отклонено доливкой за час, сколько ждёт проверки;
+    готово/цель, проверено и отклонено доливкой за час (first= - из них вне
+    очереди, после "Заменить"), сколько свежих постов ждёт проверки;
     avg - среднее время проверки моделью (с ожиданием в очереди) и их число за
     час по всем источникам; api/fallback - ответы внешней модели и запасной
     вместо неё, cost - рубли за ответы внешней (#53). Обнуляет счётчики часа."""
@@ -393,9 +467,10 @@ def ai_pool_line() -> str:
             continue
         folder = db.get_folder_by_id(folder_id)
         name = FOLDER_CITIES.get(folder_id) or (folder['name'] if folder else f"#{folder_id}")
-        stats = _pool_hour.get(folder_id, {"checked": 0, "rejected": 0})
+        stats = _pool_hour.get(folder_id, {"checked": 0, "rejected": 0, "first": 0})
+        first = f" first={stats['first']}" if stats.get('first') else ""
         parts.append(f"{folder_id} {name} {db.get_ai_pool_count(folder_id)}/"
-                     f"{settings['posts_per_day'] * POOL_TARGET_DAYS} +{stats['checked']} "
+                     f"{pool_target(settings)} +{stats['checked']}{first} "
                      f"rej={stats['rejected']} wait={db.count_unclassified_posts_for_autopilot(folder_id)}")
     _pool_hour.clear()
     count, seconds = take_latency()
