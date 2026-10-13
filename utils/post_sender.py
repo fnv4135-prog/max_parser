@@ -21,7 +21,7 @@ import os
 import time
 from typing import List, Union
 
-from max_api import MaxBot, attachment_image, attachment_video
+from max_api import MaxAPIError, MaxBot, attachment_image, attachment_video
 from utils import media_items
 from utils.message_text import render, signature_after, size
 
@@ -173,16 +173,28 @@ async def upload_all_timed(bot: MaxBot, media_urls: List, use_tokens: bool = Tru
     return [att for _, att, _, _ in results if att], timing
 
 
+def is_media_error(e: Exception) -> bool:
+    """MAX не смог скачать фото по ссылке: "[400] proto.payload: Failed to
+    upload image" (#112). Другой пост в тот же канал уйдёт. Видео, которое MAX
+    долго обрабатывает (attachment.not.ready), сюда не относится: оно не
+    сломано, а медленное."""
+    return (isinstance(e, MaxAPIError) and e.code == "proto.payload"
+            and (e.message or "").strip().rstrip(".").lower() == "failed to upload image")
+
+
 async def send_with_media(bot: MaxBot, media_urls: List, send, extra: list = (), uploaded: tuple = None) -> tuple:
     """Загружает медиа и вызывает send(attachments) - правку или отправку
     сообщения. Возвращает (то, что вернул send, timing).
 
-    Если MAX отказал, а среди вложений были токены, которые могли протухнуть,
-    всё грузится заново из исходников и send вызывается ещё раз (#48). Какую
-    ошибку MAX отдаёт на протухший токен, не задокументировано, поэтому повтор
-    на любую ошибку; строка [MEDIA_TOKEN_EXPIRED] с возрастом токенов покажет
-    их реальный срок жизни. Вторая ошибка уходит вызывающему - его запасной
-    вариант (показ без медиа) остаётся последним рубежом.
+    Если MAX отказал, всё грузится заново из исходников и send вызывается ещё
+    раз, один раз:
+    - среди вложений были токены, которые могли протухнуть (#48) - на любую
+      ошибку: какую ошибку MAX отдаёт на протухший токен, не задокументировано;
+      строка [MEDIA_TOKEN_EXPIRED] с возрастом токенов покажет их срок жизни;
+    - MAX не скачал фото по ссылке (is_media_error), а заново загрузить есть
+      откуда (#112): разовый сбой скачивания. Строка [MEDIA_RETRY].
+    Вторая ошибка уходит вызывающему - его запасной вариант (показ без медиа,
+    замена поста в слоте плана) остаётся последним рубежом.
 
     uploaded - уже готовый результат upload_all_timed, если вызывающему нужно
     загрузить медиа раньше, чем он будет готов отправлять."""
@@ -191,10 +203,13 @@ async def send_with_media(bot: MaxBot, media_urls: List, send, extra: list = (),
         return await send(attachments + list(extra)), timing
     except Exception as e:
         ages = timing.get("token_ages") or []
-        if not ages:
+        if ages:
+            log.warning(f"[MEDIA_TOKEN_EXPIRED] tokens={len(ages)} oldest={max(ages) / 3600:.1f}h "
+                        f"newest={min(ages) / 3600:.1f}h, retrying from sources: {type(e).__name__}: {e}")
+        elif is_media_error(e) and any(media_items.source_of(item) for item in media_urls[:10]):
+            log.warning(f"[MEDIA_RETRY] media={len(media_urls)}, retrying from sources: {e}")
+        else:
             raise
-        log.warning(f"[MEDIA_TOKEN_EXPIRED] tokens={len(ages)} oldest={max(ages) / 3600:.1f}h "
-                    f"newest={min(ages) / 3600:.1f}h, retrying from sources: {type(e).__name__}: {e}")
         attachments, retry_timing = await upload_all_timed(bot, media_urls, use_tokens=False)
         retry_timing["retried"] = True
         return await send(attachments + list(extra)), retry_timing
@@ -204,13 +219,14 @@ async def send_with_media(bot: MaxBot, media_urls: List, send, extra: list = (),
 # Главная функция публикации
 # ---------------------------------------------------------------------------
 
-async def send_post(
+async def try_send_post(
     bot: MaxBot,
     channel_id: int,
     post: dict,
     signature: str = None,
-) -> bool:
-    """Публикует пост в MAX-канал. Возвращает True при успехе."""
+) -> Exception | None:
+    """Публикует пост в MAX-канал. None - отправлен, иначе ошибка, из-за
+    которой не ушёл: по ней план решает, заменить ли пост (is_media_error, #112)."""
     media_urls = get_media_urls(post)
     text = post.get('text') or ''
     # Текст экранирован, форматирование админа применено, подпись целиком;
@@ -219,7 +235,7 @@ async def send_post(
         full_text = render(text, post.get('text_markup'), after=signature_after(signature))
     except ValueError as e:              # the signature alone does not fit: nothing sensible to send
         log.error(f"[SEND] post_id={post.get('id')}, channel={channel_id}: {e}")
-        return False
+        return e
 
     log.info(f"[SEND] post_id={post.get('id')}, channel={channel_id}, "
              f"text_len={len(text)}, full_len={size(full_text)}, media={len(media_urls)}")
@@ -228,7 +244,7 @@ async def send_post(
         if not media_urls:
             await bot.send_message(chat_id=channel_id, text=full_text,
                                    disable_link_preview=True)
-            return True
+            return None
 
         async def send(attachments):
             if not attachments:
@@ -239,7 +255,17 @@ async def send_post(
                                           attachments=attachments)
 
         await send_with_media(bot, media_urls, send)
-        return True
+        return None
     except Exception as e:
         log.error(f"[SEND] Ошибка отправки в {channel_id}: {e}")
-        return False
+        return e
+
+
+async def send_post(
+    bot: MaxBot,
+    channel_id: int,
+    post: dict,
+    signature: str = None,
+) -> bool:
+    """Публикует пост в MAX-канал. Возвращает True при успехе."""
+    return await try_send_post(bot, channel_id, post, signature) is None

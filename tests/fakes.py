@@ -9,7 +9,7 @@ handler swallowed the error (#36).
 """
 import asyncio
 
-from max_api import Markup, MaxBot, MaxDispatcher
+from max_api import Markup, MaxAPIError, MaxBot, MaxDispatcher
 from max_api.text import HTML_TAG
 
 ADMIN = 1
@@ -23,8 +23,11 @@ class FakeBot(MaxBot):
 
     instances: list = []
 
-    def __init__(self, fail_channels=()):
+    def __init__(self, fail_channels=(), broken_photos=None):
         self.calls = []
+        # photo URL -> how many more sends MAX refuses with it (#112); a large
+        # number - the photo never downloads
+        self.broken_photos = dict(broken_photos or {})
         self.denied = []
         self.plain_with_tags = []    # a str with HTML tags: MAX would show the tags (conftest fails the test)
         self.fail_channels = set(fail_channels)
@@ -52,6 +55,12 @@ class FakeBot(MaxBot):
         self._check_text(text)
         if chat_id in self.fail_channels:
             raise RuntimeError("channel is not available")
+        for att in attachments or []:
+            url = att.get("type") == "image" and att["payload"].get("url")
+            if self.broken_photos.get(url, 0) > 0:
+                self.broken_photos[url] -= 1
+                self.calls.append(("refused", chat_id, text, attachments))
+                raise MaxAPIError("proto.payload", "Failed to upload image", 400)
         mid = self._mid()
         self.own.add(mid)
         self.calls.append(("send", chat_id, text, attachments, mid))

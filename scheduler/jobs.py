@@ -24,7 +24,7 @@ from bot_instance import get_bot
 from max_api import Markup, message_id_of
 from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS, admin_notices_enabled
 from database import db
-from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
+from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, mark_hungry, run_autopilot_planner
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
@@ -435,10 +435,154 @@ async def _send_scheduled_ad(bot, channel_id: int, sch: dict) -> None:
     )
 
 
+# Сколько других постов города пробовать в слот, если пост не ушёл из-за
+# своего фото (#112).
+SCHED_REPLACE_TRIES = 3
+
+
+def _slot_post(sch: dict, post: dict | None) -> dict:
+    """Что публиковать в слоте: текст слота (его правил админ) вместе со своей
+    разметкой, иначе текст поста со своей - разметка относится только к своему
+    тексту."""
+    if sch.get('text'):
+        text, markup = sch['text'], sch.get('text_markup')
+    else:
+        text, markup = (post['text'], post.get('text_markup')) if post else ('', None)
+    return {
+        'id':         post['id'] if post else None,
+        'text':       text,
+        'text_markup': markup,
+        'title':      (post.get('title') if post else None)
+                      or (text.split('\n')[0][:100] if text else 'Новость'),
+        'author':     post.get('author', '') if post else '',
+        'image_url':  sch.get('image_url') or (post.get('image_url') if post else None),
+        'media_urls': sch.get('media_list') or (post.get('media_urls') if post else None),
+    }
+
+
+async def _send_to_channels(bot, sch: dict, publish: dict) -> tuple:
+    """Шлёт publish во все каналы слота: (каналы, куда дошло, ошибки остальных).
+    Учёт (опубликован, история) - _record_sent, отдельно: замене сначала нужно
+    удалить битые посты (_replace_broken_post)."""
+    from utils.post_sender import try_send_post
+
+    sent, errors = [], []
+    for channel_id in sch['channel_ids']:
+        try:
+            error = await try_send_post(bot, int(channel_id), publish, signature=sch.get('signature'))
+        except Exception as e:
+            error = e
+        if error is None:
+            sent.append(channel_id)
+        else:
+            errors.append(error)
+            log.error(f"[SCHED] Ошибка поста id={sch['id']} post_id={publish.get('id')} канал={channel_id}: {error}")
+    return sent, errors
+
+
+def _record_sent(sch: dict, post: dict | None, sent: list) -> None:
+    if sent and post:
+        db.mark_as_posted(post['id'])
+    for channel_id in sent:
+        db.add_to_history(post['id'] if post else sch.get('post_id'), channel_id)
+
+
+def _media_only_failure(publish: dict, sent: list, errors: list) -> bool:
+    """Пост не ушёл никуда, и все отказы - из-за его фото (#112). Частичная
+    доставка, пост без медиа, отказ канала - не повод менять пост."""
+    from utils.post_sender import get_media_urls, is_media_error
+    return (not sent and bool(errors) and bool(get_media_urls(publish))
+            and all(is_media_error(e) for e in errors))
+
+
+def _edited_by_admin(sch: dict, post: dict | None) -> bool:
+    """Текст слота правил админ: его работу на чужой пост не меняем. Свой
+    текст у слота без поста - тоже правка: сравнить не с чем."""
+    if not sch.get('text'):
+        return False
+    if not post:
+        return True
+    return (sch['text'] != post.get('text')
+            or (sch.get('text_markup') or None) != (post.get('text_markup') or None))
+
+
+def _photo_hosts(publish: dict) -> set:
+    """Хранилища фото поста: последние две части имени хоста ссылки
+    (sun9-12.userapi.com -> userapi.com)."""
+    from urllib.parse import urlsplit
+
+    from utils import media_items
+    from utils.post_sender import get_media_urls
+    hosts = set()
+    for item in get_media_urls(publish):
+        source = media_items.source_of(item)
+        if source and source.startswith(("http://", "https://")):
+            host = urlsplit(source).hostname or ""
+            hosts.add(".".join(host.split(".")[-2:]))
+    return hosts
+
+
+async def _replace_broken_post(bot, sch: dict, broken: dict) -> int:
+    """Пост слота не ушёл из-за фото (#112): в слот идёт следующий пост города -
+    тот же, что дала бы "Заменить" (в городе с ИИ-фильтром только одобренный:
+    проверить на лету здесь нельзя). До SCHED_REPLACE_TRIES постов; кандидат
+    каждый раз берётся заново, чтобы не отправить пост, который тем временем
+    опубликовал админ или отклонил ИИ.
+
+    Удаляется (broken_media) только тот не ушедший пост, фото которого лежит в
+    том же хранилище, что и фото ушедшего: значит, MAX оттуда скачивает, а
+    сломаны именно эти. Если не ушёл никто или ушёл пост из другого хранилища
+    (или без фото), скорее всего недоступно хранилище или сам MAX - тогда не
+    удаляется ничего, иначе сбой на полчаса стёр бы по четыре поста на слот.
+    broken - то, что слот пытался отправить ('id' поста или None).
+    Возвращает, в сколько каналов ушла замена."""
+    from utils.ai_filter import ENABLED_FOLDER_IDS
+
+    folder_id = sch.get('folder_id')     # None (слот без города) - кандидатов нет
+    failed = [broken]
+    for _ in range(SCHED_REPLACE_TRIES):
+        tried = {f['id'] for f in failed if f['id']}
+        candidate = next((c for c in db.get_posts_for_replacement(
+                              folder_id, limit=len(tried) + 1,
+                              checked_only=folder_id in ENABLED_FOLDER_IDS)
+                          if c['id'] not in tried), None)
+        if candidate is None:
+            break
+        publish = _slot_post({}, candidate)
+        sent, errors = await _send_to_channels(bot, sch, publish)
+        if sent:
+            proven = _photo_hosts(publish)
+            deleted = [f['id'] for f in failed if f['id'] and _photo_hosts(f) & proven]
+            # Пост уже в канале: учёт (_record_sent) должен пройти, даже если
+            # уборка упала, иначе его опубликуют ещё раз.
+            try:
+                db.update_scheduled_post(
+                    sch['id'], post_id=candidate['id'], text=candidate.get('text'),
+                    image_url=candidate.get('image_url'), media_list=candidate.get('media_urls'),
+                    text_markup=candidate.get('text_markup'))
+                for post_id in deleted:          # до mark_as_posted: тот отдаёт посты города в другие слоты
+                    db.delete_post(post_id, reason='broken_media')
+            except Exception as e:
+                log.error(f"[SCHED_REPLACE] слот id={sch['id']}: замена {candidate['id']} ушла, "
+                          f"но слот или удаление не записались: {e}")
+            _record_sent(sch, candidate, sent)
+            mark_hungry(folder_id)
+            log.warning(f"[SCHED_REPLACE] слот id={sch['id']} город={folder_id}: пост {broken['id']} "
+                        f"заменён на {candidate['id']}, каналов {len(sent)}/{len(sch['channel_ids'])}, "
+                        f"не ушли {[f['id'] for f in failed]}, удалены с битым фото {deleted}")
+            return len(sent)
+        if not _media_only_failure(publish, sent, errors):
+            log.error(f"[SCHED_REPLACE] слот id={sch['id']} город={folder_id}: "
+                      f"замена {candidate['id']} не ушла не из-за фото, дальше не пробуем")
+            return 0
+        failed.append(publish)
+    log.error(f"[SCHED_REPLACE] слот id={sch['id']} город={folder_id}: не ушла ни одна замена, "
+              f"посты {[f['id'] for f in failed]} не удалены - похоже на сбой хранилища фото или MAX")
+    return 0
+
+
 async def check_scheduled_posts() -> None:
     """Проверяет и отправляет посты, время которых наступило."""
-    from utils.post_sender import send_post
-
     bot = get_bot()
     if bot is None:
         log.error("Бот не инициализирован — отложенные посты не отправляются")
@@ -461,6 +605,7 @@ async def check_scheduled_posts() -> None:
         sent_ok = 0
 
         if sch.get('is_ad'):
+            # Реклама оплачена и согласована - её не заменяем никогда.
             for channel_id in channel_ids:
                 try:
                     await _send_scheduled_ad(bot, int(channel_id), sch)
@@ -470,42 +615,15 @@ async def check_scheduled_posts() -> None:
                     log.error(f"[SCHED] Ошибка рекламы id={sch['id']} канал={channel_id}: {e}")
         else:
             post = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
-
-            # Текст слота (его правил админ) вместе со своей разметкой, иначе
-            # текст поста со своей: разметка относится только к своему тексту.
-            if sch.get('text'):
-                text, markup = sch['text'], sch.get('text_markup')
-            else:
-                text, markup = (post['text'], post.get('text_markup')) if post else ('', None)
-            signature = sch.get('signature')
-            media_urls = sch.get('media_list') or (post.get('media_urls') if post else None)
-
-            fake_post = {
-                'id':         post['id'] if post else None,
-                'text':       text,
-                'text_markup': markup,
-                'title':      (post.get('title') if post else None)
-                              or (text.split('\n')[0][:100] if text else 'Новость'),
-                'author':     post.get('author', '') if post else '',
-                'image_url':  sch.get('image_url') or (post.get('image_url') if post else None),
-                'media_urls': media_urls,
-            }
-
-            for channel_id in channel_ids:
-                try:
-                    ok = await send_post(
-                        bot, int(channel_id), fake_post,
-                        signature=signature,
-                    )
-                    if ok:
-                        if post:
-                            db.mark_as_posted(post['id'])
-                        db.add_to_history(sch.get('post_id'), channel_id)
-                        sent_ok += 1
-                    else:
-                        log.error(f"[SCHED] send_post вернул False, id={sch['id']} канал={channel_id} - публикация не подтверждена")
-                except Exception as e:
-                    log.error(f"[SCHED] Ошибка поста id={sch['id']} канал={channel_id}: {e}")
+            publish = _slot_post(sch, post)
+            sent, errors = await _send_to_channels(bot, sch, publish)
+            _record_sent(sch, post, sent)
+            sent_ok = len(sent)
+            # 13.10 (#112): MAX не смог скачать фото поста - слот не теряется,
+            # в него идёт другой пост города. Текст, который правил админ, не трогаем.
+            if (channel_ids and _media_only_failure(publish, sent, errors)
+                    and not _edited_by_admin(sch, post)):
+                sent_ok = await _replace_broken_post(bot, sch, publish)
 
         if channel_ids and sent_ok == 0:
             log.error(f"[SCHED] пост id={sch['id']} НЕ ДОСТАВЛЕН ни в один из {len(channel_ids)} каналов - слот в плане потерян")
