@@ -532,9 +532,10 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
 
     Безопасна для вызова из любого async-кода бота - блокирующий HTTP-запрос
     уходит в executor через общую приоритетную очередь, не останавливает event
-    loop. При любой ошибке (недоступность ollama, таймаут, битый JSON) - fail
-    open: passed=True, reason="", публикация идёт как раньше, без AI-проверки
-    этого конкретного поста.
+    loop. При любой ошибке (недоступность ollama, таймаут, битый JSON) -
+    passed=True, reason="" без "model": вердикта нет. Что с этим делать, решает
+    вызывающий: план и "Заменить" пропускают пост без проверки (fail open),
+    срочные и доливка пула ждут.
     """
     if not text:
         return {"passed": True, "reason": ""}
@@ -589,7 +590,9 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
         log.info(f"[AI-фильтр] {pid}{label}: {verdict} ({elapsed:.1f}s, {model}) - {reason}")
         return {"passed": passed, "reason": reason, "model": model}
     except Exception as e:
-        log.warning(f"[AI-фильтр] {pid}{tag}недоступен, пропускаем без проверки ({label}): {e}")
+        # Что делать без вердикта, решает вызывающий: план и "Заменить" пропускают
+        # пост (и пишут об этом сами), срочные и доливка пула ждут (#81).
+        log.warning(f"[AI-фильтр] {pid}{tag}недоступен, вердикта нет ({label}): {e}")
         return {"passed": True, "reason": ""}
 
 

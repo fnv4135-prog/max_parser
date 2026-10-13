@@ -1986,6 +1986,19 @@ class Database:
             result = {row[0]: row[1] for row in cursor.fetchall()}
         return result
 
+    def claim_scheduled(self, scheduled_id: int) -> bool:
+        """Отправка плана забирает слот: pending -> done одной операцией.
+        False - слот уже не ждёт (отправлен или удалён) - не отправлять.
+        Список слотов check_scheduled_posts читает заранее, а шлёт по одному
+        с await между ними: за это время админ может нажать "Заменить" или
+        "Удалить" на ещё не отправленном слоте (13.10)."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE scheduled_posts SET status = 'done' WHERE id = ? AND status = 'pending'",
+                           (scheduled_id,))
+            conn.commit()
+            return cursor.rowcount == 1
+
     def mark_scheduled_done(self, scheduled_id: int):
         with self.connect() as conn:
             cursor = conn.cursor()
