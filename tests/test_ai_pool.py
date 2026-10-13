@@ -42,10 +42,11 @@ def model(monkeypatch):
     monkeypatch.setattr(aj, "classify_post", fake_classify)
     monkeypatch.setattr(aj, "_pool_cursor", None)
     monkeypatch.setattr(aj, "_pool_hour", {})
+    monkeypatch.setattr(aj, "_hungry", {})
     return state
 
 
-def city(folder_id, name, posts, per_day=1, approved=0):
+def city(folder_id, name, posts, per_day=2, approved=0):
     conn = sqlite3.connect(db.db_path)
     conn.execute("INSERT OR IGNORE INTO folders (id, name) VALUES (?, ?)", (folder_id, name))
     conn.commit()
@@ -95,16 +96,16 @@ def test_next_round_starts_after_the_last_city_served(model):
 
 
 def test_full_pool_is_left_alone(model):
-    city(EASY, "Челябинск", posts=5, per_day=1, approved=3)      # target 1 * 3 = 3, has 3
+    city(EASY, "Челябинск", posts=5, per_day=1, approved=2)      # target 1 * 2 = 2, has 2
     assert asyncio.run(aj.refill_round()) == 0
     assert model["calls"] == []
 
 
 def test_refill_stops_when_the_pool_is_full(model):
-    city(EASY, "Челябинск", posts=10, per_day=1)                 # target 3
+    city(EASY, "Челябинск", posts=10, per_day=2)                 # target 2 * 2 = 4
     asyncio.run(aj.refill_round())
     asyncio.run(aj.refill_round())
-    assert len(model["calls"]) == 3 and db.get_ai_pool_count(EASY) == 3
+    assert len(model["calls"]) == 4 and db.get_ai_pool_count(EASY) == 4
 
 
 def test_verdicts_are_saved(model):
@@ -174,8 +175,8 @@ def test_pool_line(model, monkeypatch):
     asyncio.run(aj.refill_round())
     monkeypatch.setattr(af, "_latency", {"count": 6, "seconds": 144.0})
     line = aj.ai_pool_line()
-    assert line == ("[AI_POOL] 1 Великий Новгород 0/3 +3 rej=3 wait=2; "
-                    "4 Челябинск 3/3 +2 rej=0 wait=3; avg=24s/6; api=0 fallback=0 cost=0.00RUB")
+    assert line == ("[AI_POOL] 1 Великий Новгород 0/4 +3 rej=3 wait=2; "
+                    "4 Челябинск 4/4 +3 rej=0 wait=2; avg=24s/6; api=0 fallback=0 cost=0.00RUB")
     assert aj._pool_hour == {} and af._latency == {"count": 0, "seconds": 0.0}     # the hour starts over
 
 

@@ -28,6 +28,14 @@ sqlite3.register_adapter(date, date.isoformat)
 # помнятся столько же. 14 дней -> 30 по решению владельца 07.10.
 POST_MEMORY_DAYS = 30
 POST_DELETIONS_DAYS = POST_MEMORY_DAYS
+# Пул проверенных постов для "Заменить" (13.10). В пул идут только новости,
+# опубликованные за последние POOL_FRESH_HOURS часов: за сутки пул полностью
+# обновляется. Раньше пул считал любой одобренный пост (непубликованный живёт
+# до 7 дней): в тихих городах пул был "полон" вчерашними и позавчерашними
+# постами (Рязань 13.10: 23 из 31 старше суток), доливка стояла, а "Заменить"
+# выдавал случайный из них - например, ДТП двухдневной давности.
+POOL_FRESH_HOURS = 24
+_FRESH = "COALESCE(published_at, parsed_at) >= datetime('now', ?)"
 VIDEO_RETRY_HOURS = 24      # видео не скачалось: ещё одна попытка через сутки, потом всё (#88)
 _CHUNK = 500    # номеров в одном IN (...) - с большим запасом до лимита SQLite
 
@@ -432,9 +440,14 @@ class Database:
             """, (post_id,))
             rows = cursor.fetchall()
 
+        # 13.10: в городе с ИИ-фильтром - только одобренные ИИ: здесь нельзя
+        # проверить пост на лету, а непроверенный мог уйти в канал рекламой.
+        # Свежих одобренных нет - слот удаляется, а не заполняется старой новостью.
+        from utils.ai_filter import ENABLED_FOLDER_IDS
         handled = 0
         for scheduled_id, folder_id in rows:
-            candidates = self.get_posts_for_replacement(folder_id, limit=20)
+            candidates = self.get_posts_for_replacement(
+                folder_id, limit=20, checked_only=folder_id in ENABLED_FOLDER_IDS)
             replacement = next((c for c in candidates if c.get('text')), None)
             if replacement:
                 self.update_scheduled_post(
@@ -494,7 +507,8 @@ class Database:
         """Посты, медиа которых админ увидит в автопилоте (#48): сначала стоящие
         в плане (по времени слота), затем пул замен - одобренные ИИ, не
         опубликованные, не в плане, в городах с включённым автопилотом (новые
-        первыми). Только посты с медиа; media_urls - как в базе, строкой: по ней
+        первыми; только свежие - старше окна пула "Заменить" их не предложит).
+        Только посты с медиа; media_urls - как в базе, строкой: по ней
         replace_post_media проверяет, что медиа не поменялись. folder_id - для
         переключателя фото по папкам (#60)."""
         with self.connect() as conn:
@@ -517,12 +531,13 @@ class Database:
                   AND p.ai_model IS NOT NULL
                   AND (p.ai_reject_reason IS NULL OR p.ai_reject_reason = '')
                   AND p.folder_id IN (SELECT folder_id FROM autopilot_settings WHERE is_enabled = 1)
+                  AND """ + _FRESH + """
                   AND p.id NOT IN (
                       SELECT post_id FROM scheduled_posts
                       WHERE status = 'pending' AND post_id IS NOT NULL
                   )
-                ORDER BY p.parsed_at DESC, p.id DESC
-            """)
+                ORDER BY COALESCE(p.published_at, p.parsed_at) DESC, p.id DESC
+            """, (f'-{POOL_FRESH_HOURS} hours',))
             pool = cursor.fetchall()
         return [{'id': row[0], 'media_urls': row[1], 'folder_id': row[2]} for row in planned + pool]
 
@@ -1445,8 +1460,8 @@ class Database:
 
     def get_ai_pool_count(self, folder_id: int) -> int:
         """Сколько уже проверенных ИИ-фильтром и одобренных постов доступно для
-        этого города прямо сейчас (не в плане, не отклонены) - размер готового
-        пула, из которого мгновенно берут "Заменить" и будущее переформирование."""
+        этого города прямо сейчас (свежие, не в плане, не отклонены) - размер
+        готового пула, из которого мгновенно берут "Заменить"."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -1454,31 +1469,34 @@ class Database:
                 WHERE folder_id = ? AND is_posted = 0
                   AND ai_model IS NOT NULL
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
+                  AND """ + _FRESH + """
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
                       WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
                   )
-            """, (folder_id, folder_id))
+            """, (folder_id, f'-{POOL_FRESH_HOURS} hours', folder_id))
             count = cursor.fetchone()[0]
         return count
 
-    # Посты города, которые ИИ-фильтр ещё не видел: кандидаты фоновой доливки пула
+    # Свежие посты города, которые ИИ-фильтр ещё не видел: кандидаты доливки пула.
+    # Старше окна пула их проверять незачем - в пул они уже не попадут.
     _UNCLASSIFIED_WHERE = """
                 WHERE folder_id = ? AND is_posted = 0
+                  AND """ + _FRESH + """
                   AND ai_model IS NULL
                   AND text IS NOT NULL
                   AND TRIM(text, ' ' || char(9) || char(10) || char(13)) <> ''
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
-                      WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+                      WHERE status = 'pending' AND post_id IS NOT NULL
                   )"""
 
     def count_unclassified_posts_for_autopilot(self, folder_id: int) -> int:
         """Сколько постов города ждёт проверки ИИ - для строки [AI_POOL]."""
         with self.connect() as conn:
             row = conn.execute("SELECT COUNT(*) FROM posts" + self._UNCLASSIFIED_WHERE,
-                               (folder_id, folder_id)).fetchone()
+                               (folder_id, f'-{POOL_FRESH_HOURS} hours')).fetchone()
         return row[0]
 
     def get_unclassified_posts_for_autopilot(self, folder_id: int, limit: int = 50) -> List[Dict]:
@@ -1489,7 +1507,8 @@ class Database:
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM posts" + self._UNCLASSIFIED_WHERE +
-                           " ORDER BY parsed_at DESC LIMIT ?", (folder_id, folder_id, limit))
+                           " ORDER BY COALESCE(published_at, parsed_at) DESC LIMIT ?",
+                           (folder_id, f'-{POOL_FRESH_HOURS} hours', limit))
             columns = [desc[0] for desc in cursor.description]
             rows = cursor.fetchall()
         result = []
@@ -1533,23 +1552,37 @@ class Database:
             result.append(item)
         return result
 
-    def get_posts_for_replacement(self, folder_id: int, limit: int = 100) -> List[Dict]:
+    def is_post_scheduled(self, post_id: int) -> bool:
+        """Пост стоит в ожидающем слоте плана."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT 1 FROM scheduled_posts WHERE post_id = ? AND status = 'pending' LIMIT 1",
+                               (post_id,)).fetchone()
+        return row is not None
+
+    def get_posts_for_replacement(self, folder_id: int, limit: int = 100,
+                                  checked_only: bool = False) -> List[Dict]:
+        """Кандидаты для "Заменить": свежие посты города (окно пула), сначала
+        уже проверенные и одобренные, внутри - самые новые первыми. 13.10:
+        раньше внутри был RANDOM() по всем непубликованным постам до 7 дней.
+        checked_only - только одобренные ИИ (где проверить на лету нельзя)."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT p.* FROM posts p
-                WHERE p.folder_id = ?
-                  AND p.is_posted = 0
-                  AND p.text IS NOT NULL
-                  AND TRIM(p.text, ' ' || char(9) || char(10) || char(13)) <> ''
-                  AND (p.ai_reject_reason IS NULL OR p.ai_reject_reason = '')
-                  AND p.id NOT IN (
+                SELECT * FROM posts
+                WHERE folder_id = ?
+                  AND is_posted = 0
+                  AND text IS NOT NULL
+                  AND TRIM(text, ' ' || char(9) || char(10) || char(13)) <> ''
+                  AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
+                  AND """ + _FRESH + """
+                  AND (? = 0 OR ai_model IS NOT NULL)
+                  AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
                       WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
                   )
-                ORDER BY (p.ai_model IS NULL) ASC, RANDOM()
+                ORDER BY (ai_model IS NULL) ASC, COALESCE(published_at, parsed_at) DESC
                 LIMIT ?
-            """, (folder_id, folder_id, limit))
+            """, (folder_id, f'-{POOL_FRESH_HOURS} hours', int(checked_only), folder_id, limit))
             columns = [desc[0] for desc in cursor.description]
             rows = cursor.fetchall()
         result = []

@@ -44,6 +44,11 @@ def clean_state_and_db():
     from utils import media_preload, post_sender
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
+    pool = sys.modules.get("scheduler.autopilot_jobs")
+    if pool is not None:                     # the AI pool queue: "Заменить" marks cities hungry
+        pool._hungry.clear()
+        pool._pool_hour.clear()
+        pool._pool_cursor = None
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
                   "circuit_breaker_state", "folders", "stop_words", "post_deletions", "tg_invite_peers", "urgent_city_rounds",
