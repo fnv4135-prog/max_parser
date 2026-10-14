@@ -14,13 +14,19 @@ from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
 log = logging.getLogger(__name__)
 
 _plan_summary_date: str = ""
-_plan_cities_count: int = 0
+_plan_cities: set = set()      # города, чей план вошёл в сводку за _plan_summary_date
 
 
 def _normalize_title(text: str) -> str:
     if not text:
         return ""
     return text.strip()[:50].lower()
+
+
+NO_VERDICT_LIMIT = 3            # постов без вердикта подряд - и план дальше без модели
+PLAN_RETRY_MINUTES = 30         # план не добран из-за моделей - новая попытка через столько
+_plan_short: set = set()        # папки, чей последний план не добран из-за моделей
+_ai_down_noticed: dict = {}     # папка -> МСК-дата, когда админу уже сказали "ИИ-проверка недоступна"
 
 
 async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name: str,
@@ -45,34 +51,66 @@ async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name
     candidates = db.get_posts_for_autopilot(folder_id, limit=needed * reserve_multiplier)
     seen = set()
     selected = []
+    # 14.10: без вердикта модели пост в план не идёт (раньше - fail open, и так
+    # в канал проходила реклама). Один пост без вердикта - ещё не сбой (модель
+    # могла споткнуться на нём); NO_VERDICT_LIMIT подряд - модели лежат, и
+    # каждый следующий пост ждал бы того же таймаута: дальше без модели.
+    no_verdict = 0          # непроверенные посты, которые не взяты
+    in_a_row = 0
     for post in candidates:
         if len(selected) >= needed:
             break
         norm = _normalize_title(post.get('text') or post.get('title') or '')
         if norm and norm in seen:
             continue
-        seen.add(norm)
 
         passed = True
         if folder_id in ENABLED_FOLDER_IDS:
             if post.get('ai_model'):
                 passed = True  # уже проверен ранее и прошёл
+            elif in_a_row >= NO_VERDICT_LIMIT:
+                no_verdict += 1
+                continue
             else:
                 background = False
                 if posts_per_day is not None and date_str is not None:
                     occupied_now = db.get_scheduled_slots_today(folder_id, target_date=date_str)
                     background = (len(occupied_now) + len(selected)) >= posts_per_day
                 result = await classify_post(post.get('text') or '', folder_id=folder_id, city=folder_name, source="автопилот", post_id=post['id'], background=background)
-                if result.get('model'):
-                    db.set_ai_model(post['id'], result['model'])
-                else:
-                    log.warning(f"[AI-фильтр] пост {post['id']}: вердикта нет, в план идёт без проверки (fail open)")
+                if not result.get('model'):
+                    no_verdict += 1
+                    in_a_row += 1
+                    continue     # заголовок не занят: дубль, у которого вердикт есть, ещё может пройти
+                in_a_row = 0
+                db.set_ai_model(post['id'], result['model'])
                 passed = result['passed']
                 if not passed:
                     db.set_ai_reject_reason(post['id'], result['reason'])
 
+        seen.add(norm)
         if passed:
             selected.append(post)
+
+    if no_verdict and len(selected) < needed:
+        # Самые свежие посты не проверены, а проверить их нечем: добираем
+        # одобренными из пула "Заменить" (свежие, не в плане) - их там
+        # posts_per_day * POOL_SIZE_FACTOR, и они ниже в списке кандидатов.
+        taken = {p['id'] for p in selected}
+        for post in db.get_posts_for_replacement(folder_id, limit=needed * 3, checked_only=True):
+            if len(selected) >= needed:
+                break
+            norm = _normalize_title(post.get('text') or post.get('title') or '')
+            if post['id'] in taken or (norm and norm in seen):
+                continue
+            seen.add(norm)
+            selected.append(post)
+    if no_verdict:
+        log.warning(f"[AI-фильтр] план [{folder_name}]: модели не ответили, {no_verdict} "
+                    f"непроверенных постов не взяты, в плане {len(selected)} из {needed}")
+        # Повтор и "ИИ-проверка недоступна" - только когда модели лежат, а не
+        # когда споткнулись на паре постов в городе, где постов просто мало.
+        if in_a_row >= NO_VERDICT_LIMIT and len(selected) < needed:
+            _plan_short.add(folder_id)
     return selected
 
 
@@ -93,6 +131,7 @@ def _slots_to_datetimes(slots: List[str], now_utc: datetime,
 
 
 async def build_autopilot_plan(folder_id: int):
+    _plan_short.discard(folder_id)       # флаг - про эту сборку, не про прошлую
     folder = db.get_folder_by_id(folder_id)
     folder_name = folder['name'] if folder else f"Город #{folder_id}"
 
@@ -151,7 +190,15 @@ async def build_autopilot_plan(folder_id: int):
 
         if not posts:
             log.warning(f"Автопилот [{folder_name}] {date_str}: нет постов")
-            if target_date == today_date:
+            models_down = folder_id in _plan_short
+            reason = ("ИИ-проверка сейчас недоступна, план доберётся при следующей попытке"
+                      if models_down else f"Нет постов для плана на {date_str}.")
+            # Пока модели лежат, план повторяется каждые PLAN_RETRY_MINUTES -
+            # сообщение об этом одно на город в день.
+            already_told = models_down and _ai_down_noticed.get(folder_id) == today_str
+            if models_down:
+                _ai_down_noticed[folder_id] = today_str
+            if target_date == today_date and not already_told:
                 bot = get_bot()
                 if bot:
                     chat_id = db.get_admin_chat(ADMIN_IDS[0]) if ADMIN_IDS else None
@@ -159,7 +206,7 @@ async def build_autopilot_plan(folder_id: int):
                         try:
                             await bot.send_message(
                                 chat_id=chat_id,
-                                text=f"Автопилот — {folder_name}\n\nНет постов для плана на {date_str}."
+                                text=f"Автопилот — {folder_name}\n\n{reason}"
                             )
                         except Exception as e:
                             log.error(f"Ошибка уведомления: {e}")
@@ -204,7 +251,7 @@ async def build_autopilot_plan(folder_id: int):
 
 async def send_morning_report(folder_id: int):
     """Обновляет единую сводку плана для всех городов."""
-    global _plan_summary_date, _plan_cities_count
+    global _plan_summary_date
     if not admin_notices_enabled():
         return
 
@@ -224,9 +271,11 @@ async def send_morning_report(folder_id: int):
 
     if _plan_summary_date != today:
         _plan_summary_date = today
-        _plan_cities_count = 0
+        _plan_cities.clear()
 
-    _plan_cities_count += 1
+    # Множество, не счётчик: повторная сборка того же города (кнопки,
+    # повтор недобранного плана, 14.10) не должна увеличивать "Городов".
+    _plan_cities.add(folder_id)
 
     all_settings = db.get_all_autopilot_settings()
     total_posts = sum(
@@ -236,7 +285,7 @@ async def send_morning_report(folder_id: int):
 
     from max_api import btn_callback, inline_keyboard
     text = Markup("<b>План на сегодня</b>\n\nГородов: {}\nВсего постов: {}").format(
-        _plan_cities_count, total_posts)
+        len(_plan_cities), total_posts)
     kb = inline_keyboard([[btn_callback("Подробнее", "menu_today")]])
 
     for user_id in ADMIN_IDS:
@@ -261,6 +310,7 @@ async def send_morning_report(folder_id: int):
 
 
 _last_planned_date: dict = {}  # folder_id -> "YYYY-MM-DD" - за какой день план уже пытались строить
+_plan_retry_at: dict = {}      # folder_id -> МСК-время, раньше которого не повторять недобранный план
 
 
 async def run_autopilot_planner():
@@ -288,11 +338,22 @@ async def run_autopilot_planner():
             continue
         if _last_planned_date.get(folder_id) == today_str:
             continue
+        if _plan_retry_at.get(folder_id, now_msk) > now_msk:
+            continue
         _last_planned_date[folder_id] = today_str
         try:
             await build_autopilot_plan(folder_id)
         except Exception as e:
             log.error(f"Ошибка планировщика для папки {folder_id}: {e}")
+        if folder_id in _plan_short:
+            # 14.10: модели не ответили, план не добран. Строится заново через
+            # PLAN_RETRY_MINUTES - достраиваются только свободные слоты.
+            _last_planned_date.pop(folder_id, None)
+            _plan_retry_at[folder_id] = now_msk + timedelta(minutes=PLAN_RETRY_MINUTES)
+            log.warning(f"Автопилот папки {folder_id}: план не добран из-за ИИ-проверки, "
+                        f"новая попытка через {PLAN_RETRY_MINUTES} мин")
+        else:
+            _plan_retry_at.pop(folder_id, None)
 
 
 # --- Фоновая доливка пула проверенных постов (#23, 05.10) ---------------------
@@ -377,7 +438,7 @@ async def _refill_batch(settings: dict, *, first: bool = False) -> tuple:
             log.error(f"Пул ИИ-фильтра [{folder_name}]: ошибка классификации поста {post['id']}: {e}")
             continue
         if not result.get('model'):
-            # Вердикта нет (модель недоступна, fail open) - сохранять нечего;
+            # Вердикта нет (модели недоступны) - сохранять нечего;
             # пост останется непроверенным и придёт в следующий раз.
             continue
         current = db.get_post_by_id(post['id'])

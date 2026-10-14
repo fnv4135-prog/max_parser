@@ -48,6 +48,10 @@ def clean_state_and_db():
     if pool is not None:                     # the AI pool queue: "Заменить" marks cities hungry
         pool._hungry.clear()
         pool._pool_hour.clear()
+        pool._plan_short.clear()
+        pool._ai_down_noticed.clear()
+        pool._plan_retry_at.clear()
+        pool._last_planned_date.clear()
         pool._pool_cursor = None
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",

@@ -337,6 +337,7 @@ async def cmd_today_cb(update: Update, bot) -> None:
 
 
 SLOT_GONE = "Этого поста уже нет в плане: он отправлен или удалён"
+AI_UNAVAILABLE = "Проверенных постов для замены нет, а проверка ИИ сейчас недоступна. Попробуйте через несколько минут"
 
 
 def _slot_waiting(scheduled_id: int) -> bool:
@@ -643,7 +644,7 @@ def register(dp: MaxDispatcher) -> None:
         await bot.answer_callback(cb_id, "Пересформирую план...")
         db.delete_pending_scheduled(folder_id)
         from scheduler.autopilot_jobs import build_autopilot_plan
-        result = await build_autopilot_plan(folder_id)
+        scheduled, _ = await build_autopilot_plan(folder_id)
         msg_mid = update.message_id
         folder  = db.get_folder_by_id(folder_id)
         fname   = folder['name'] if folder else f"Город #{folder_id}"
@@ -653,7 +654,9 @@ def register(dp: MaxDispatcher) -> None:
                     msg_mid, _city_text(folder_id, fname),
                     attachments=[inline_keyboard(_city_kb(folder_id))], )
             except Exception: pass
-        note = f"План пересформирован: {len(result)} постов" if result else "Не удалось сформировать план"
+        # 14.10: build_autopilot_plan отдаёт (слоты, город) - раньше здесь
+        # считалась длина пары, и админ всегда видел "2 постов".
+        note = f"План пересформирован: {len(scheduled)} постов" if scheduled else "Не удалось сформировать план"
         await bot.answer_callback(cb_id, note)
 
     @dp.on_callback("ap_run_now|")
@@ -665,9 +668,9 @@ def register(dp: MaxDispatcher) -> None:
         folder_id = int(payload.split("|")[1])
         await bot.answer_callback(cb_id, "Строю план...")
         from scheduler.autopilot_jobs import build_autopilot_plan
-        result = await build_autopilot_plan(folder_id)
+        scheduled, _ = await build_autopilot_plan(folder_id)
         chat_id = update.chat_id or user_id
-        text = f"Запланировано {len(result)} постов" if result else "Не удалось построить план"
+        text = f"Запланировано {len(scheduled)} постов" if scheduled else "Не удалось построить план"
         await bot.send_message(chat_id=chat_id, text=text)
 
     @dp.on_callback("ap_plan|")
@@ -741,6 +744,7 @@ def register(dp: MaxDispatcher) -> None:
         candidates   = db.get_posts_for_replacement(folder_id, limit=100)
         from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
         replacement  = None
+        no_verdict   = False
         if folder_id in ENABLED_FOLDER_IDS:
             folder = db.get_folder_by_id(folder_id)
             folder_name = folder['name'] if folder else ''
@@ -748,6 +752,9 @@ def register(dp: MaxDispatcher) -> None:
             # первыми, самые новые впереди - в обычном случае первый же кандидат
             # такой, обращения к модели не будет. Проверенные кончились - самый
             # свежий непроверенный проверяется прямо сейчас.
+            # 14.10: без вердикта модели пост не ставится (раньше - fail open,
+            # и так в канал проходила реклама). Модели не ответили - дальше не
+            # пробуем: следующий пост ждал бы тот же таймаут.
             for c in candidates:
                 if not c.get('text'):
                     continue
@@ -755,10 +762,11 @@ def register(dp: MaxDispatcher) -> None:
                     replacement = c
                     break
                 result = await classify_post(c['text'], folder_id=folder_id, city=folder_name, source="замена", post_id=c['id'])
-                if result.get('model'):
-                    db.set_ai_model(c['id'], result['model'])
-                else:
-                    log.warning(f"[AI-фильтр] пост {c['id']}: вердикта нет, замена идёт без проверки (fail open)")
+                if not result.get('model'):
+                    no_verdict = True
+                    log.warning(f"[AI-фильтр] пост {c['id']}: вердикта нет, на замену не ставится")
+                    break
+                db.set_ai_model(c['id'], result['model'])
                 if result['passed']:
                     replacement = c
                     break
@@ -770,6 +778,11 @@ def register(dp: MaxDispatcher) -> None:
             mark_hungry(folder_id)
         else:
             replacement = next((c for c in candidates if c.get('text')), None)
+        if not replacement and no_verdict:
+            # Проверенных нет, а проверить новый сейчас нечем: слот остаётся
+            # как есть, удалять его админу не предлагаем.
+            await bot.answer_callback(cb_id, AI_UNAVAILABLE)
+            return
         if not replacement:
             msg_mid = update.message_id
             if msg_mid:
