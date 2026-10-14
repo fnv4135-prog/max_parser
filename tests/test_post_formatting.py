@@ -181,6 +181,29 @@ def _edit_from_the_list(admin):
     return post
 
 
+def test_post_list_edit_prompt_is_the_text_only(admin):
+    """/posts -> "Редактировать текст": only the text, as in the plan, so the
+    admin copies it whole; long texts are not cut at 2000 (14.10)."""
+    from state import user_current_post
+    text = "Абзац новости. " * 200                                 # 3000 characters
+    post = _post(text.strip())
+    user_current_post[ADMIN] = dict(db.get_post_by_id(post["id"]))
+    admin.press(f"edit_post_text|{post['id']}")
+
+    shown, buttons = admin.bot.last_screen()
+    assert str(shown) == text.strip()
+    assert [b["text"] for row in buttons for b in row] == ["❌ Отмена"]
+
+
+def test_post_list_edit_prompt_shows_the_admins_formatting(admin):
+    from state import user_current_post
+    post = _post(TEXT)
+    user_current_post[ADMIN] = {**post, "text_markup": json.dumps(BOLD)}
+    admin.press(f"edit_post_text|{post['id']}")
+    shown, _ = admin.bot.last_screen()
+    assert str(shown) == FORMATTED
+
+
 def test_post_list_edit_publish_now_keeps_formatting(admin):
     post = _edit_from_the_list(admin)
     admin.press(f"publish_now|{post['id']}")
@@ -313,8 +336,8 @@ def test_no_screen_shows_a_posts_text_unescaped(admin):
     admin.press(f"edit_post_text|{post['id']}")            # list edit prompt
 
     screens = [t for t in _screens_text(admin.bot) if "ама" in t]
-    for marker in ("СРОЧНАЯ", "Город</b> — пост", "Отложенный пост", "Предпросмотр поста", "Введите новый текст"):
+    for marker in ("СРОЧНАЯ", "Город</b> — пост", "Отложенный пост", "Предпросмотр поста"):
         assert any(marker in t for t in screens), (marker, screens)       # each kind of screen was shown
-    assert sum(t.startswith(SHOWN) for t in screens) >= 2                 # the two edit prompts (plan, urgent)
+    assert sum(t.startswith(SHOWN) for t in screens) >= 3                 # the three edit prompts (plan, urgent, list)
     assert all(SHOWN in t and RAW not in t for t in screens), screens
 
