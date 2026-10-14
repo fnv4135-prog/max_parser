@@ -181,9 +181,14 @@ def test_pool_line(model, monkeypatch):
 
 
 def test_pool_line_shows_which_model_answered_and_the_cost(monkeypatch):
-    monkeypatch.setattr(af, "_models", {"api": 40, "fallback": 2, "cost_rub": 1.976})
-    assert aj.ai_pool_line().endswith("; api=40 fallback=2 cost=1.98RUB")
-    assert af._models == {"api": 0, "fallback": 0, "cost_rub": 0.0}
+    monkeypatch.setattr(af, "_models", {"api": 40, "fallback": 2, "cost_rub": 1.976, "api_seconds": 126.0})
+    assert aj.ai_pool_line().endswith("; api=40 api_avg=3.1s fallback=2 cost=1.98RUB")   # 126 s / 40
+    assert af._models == {"api": 0, "fallback": 0, "cost_rub": 0.0, "api_seconds": 0.0}
+
+
+def test_pool_line_without_api_answers_has_no_average(monkeypatch):
+    monkeypatch.setattr(af, "_models", {"api": 0, "fallback": 3, "cost_rub": 0.0, "api_seconds": 0.0})
+    assert aj.ai_pool_line().endswith("; api=0 fallback=3 cost=0.00RUB")
 
 
 def test_model_checks_are_timed_for_the_line(monkeypatch):

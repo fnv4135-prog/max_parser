@@ -521,7 +521,8 @@ def ai_pool_line() -> str:
     очереди, после "Заменить"), сколько свежих постов ждёт проверки;
     avg - среднее время проверки моделью (с ожиданием в очереди) и их число за
     час по всем источникам; api/fallback - ответы внешней модели и запасной
-    вместо неё, cost - рубли за ответы внешней (#53). Обнуляет счётчики часа."""
+    вместо неё, api_avg - среднее время ответа внешней без очереди (14.10),
+    cost - рубли за ответы внешней (#53). Обнуляет счётчики часа."""
     from utils.ai_filter import FOLDER_CITIES, take_latency, take_model_stats
     parts = []
     for settings in sorted(db.get_all_autopilot_settings(), key=lambda s: s['folder_id']):
@@ -539,8 +540,9 @@ def ai_pool_line() -> str:
     count, seconds = take_latency()
     avg = f"{seconds / count:.0f}s/{count}" if count else "-/0"
     models = take_model_stats()
+    api_avg = f" api_avg={models['api_seconds'] / models['api']:.1f}s" if models['api'] else ""
     return ("[AI_POOL] " + "; ".join(parts) + f"; avg={avg}; "
-            f"api={models['api']} fallback={models['fallback']} cost={models['cost_rub']:.2f}RUB")
+            f"api={models['api']}{api_avg} fallback={models['fallback']} cost={models['cost_rub']:.2f}RUB")
 
 
 def log_ai_pool() -> None:
