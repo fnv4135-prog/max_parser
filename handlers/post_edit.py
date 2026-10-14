@@ -65,6 +65,11 @@ def _validate_post_id(callback_data: str, current_post: dict) -> bool:
     return current_post is not None and current_post.get('id') == btn_post_id
 
 
+# Сколько символов текста показать в приглашении к правке - как в плане
+# автопилота (handlers/autopilot.py, cb_edit).
+EDIT_PROMPT_LIMIT = 3500
+
+
 def _post_screen(post: dict, before: str | Markup, after: str | Markup = "", limit: int = 500) -> Markup:
     """Экран с текстом поста: экранирован, с форматированием админа, первые
     limit символов (#91, #92)."""
@@ -101,7 +106,9 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    _post_screen(post, "✍️ Введите новый текст поста.\n\nТекущий текст:\n", limit=2000),
+                    # Только текст, как в плане автопилота: админ копирует его
+                    # целиком и правит, без шапки, которую пришлось бы вырезать.
+                    _post_screen(post, "", limit=EDIT_PROMPT_LIMIT),
                     attachments=[inline_keyboard(
                         [[btn_callback("❌ Отмена", f"cancel_edit_text|{post['id']}")]]
                     )],
