@@ -23,8 +23,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from utils import llm_api
 
@@ -388,12 +390,27 @@ def take_latency() -> tuple:
 
 # Кто отвечал за час - для строки [AI_POOL]: внешняя модель, запасная вместо неё
 # (сбой или пауза предохранителя), и сколько рублей стоили ответы внешней.
-_models = {"api": 0, "fallback": 0, "cost_rub": 0.0}
+# api_seconds - время ответов внешней модели без ожидания в очереди (14.10).
+_models = {"api": 0, "fallback": 0, "cost_rub": 0.0, "api_seconds": 0.0}
+
+
+# С 14.10 внешнюю модель спрашивают несколько потоков сразу: предохранитель
+# (прочитать состояние - записать в базу) меняется под _api_lock, счётчики
+# часа - под своей: её берёт и event loop, а он не должен ждать базу.
+_api_lock = threading.Lock()
+_stats_lock = threading.Lock()
+
+
+def _count(**add) -> None:
+    with _stats_lock:
+        for key, value in add.items():
+            _models[key] = _models.get(key, 0) + value
 
 
 def take_model_stats() -> dict:
-    stats = dict(_models)
-    _models.update(api=0, fallback=0, cost_rub=0.0)
+    with _stats_lock:
+        stats = {"api_seconds": 0.0, **_models}
+        _models.update(api=0, fallback=0, cost_rub=0.0, api_seconds=0.0)
     return stats
 
 
@@ -427,7 +444,8 @@ def _breaker_call(method, *args, **kwargs):
     """Предохранитель пишет в базу. Его сбой (например, "database is locked") не
     должен лишать пост проверки: считаем предохранитель закрытым и идём дальше."""
     try:
-        return method(*args, **kwargs)
+        with _api_lock:
+            return method(*args, **kwargs)
     except Exception as e:
         log.warning(f"[AI_FALLBACK] предохранитель {API_BREAKER} недоступен: {type(e).__name__}: {e}")
         return False
@@ -437,8 +455,9 @@ def _ask_api(prompt: str, schema: dict):
     """Ответ внешней модели или None - тогда пост проверяет локальная."""
     breaker = _api_breaker()
     if _breaker_call(breaker.is_open, API_BREAKER, quiet=True):
-        _models["fallback"] += 1
+        _count(fallback=1)
         return None
+    started = time.monotonic()
     try:
         reply = llm_api.complete_json(prompt, schema, model=API_MODEL, api_key=_api_key(),
                                       timeout=API_TIMEOUT_SECONDS)
@@ -447,12 +466,12 @@ def _ask_api(prompt: str, schema: dict):
         # запроса, например ключ (ValueError заголовка HTTP)
         why = str(e) if isinstance(e, llm_api.LlmApiError) else type(e).__name__
         _breaker_call(breaker.record_error, API_BREAKER)
-        _models["fallback"] += 1
-        log.warning(f"[AI_FALLBACK] {API_MODEL}: {why}; проверяет {MODEL}")
+        _count(fallback=1)
+        log.warning(f"[AI_FALLBACK] {API_MODEL}: {why} ({time.monotonic() - started:.1f}s); проверяет {MODEL}")
         return None
+    took = time.monotonic() - started              # ответ модели, без учёта предохранителя
     _breaker_call(breaker.record_success, API_BREAKER)
-    _models["api"] += 1
-    _models["cost_rub"] += reply.cost_rub or 0.0
+    _count(api=1, cost_rub=reply.cost_rub or 0.0, api_seconds=took)
     return reply.data
 
 
@@ -493,16 +512,52 @@ async def _queue_worker():
             _QUEUE.task_done()
 
 
+# 14.10: внешняя модель - мимо очереди локальной. Очередь одна и исполнитель
+# один, а локальная тратит на пост около 30 с: запрос к внешней ждал за пачкой
+# срочных (до 50 с в логе при ответе за 3-5 с). Теперь до API_PARALLEL запросов
+# к внешней идут сразу и параллельно; не ответила - пост встаёт в очередь
+# локальной со своим приоритетом, как раньше.
+API_PARALLEL = 4
+_api_slots: dict = {}       # event loop -> его семафор (у тестов свой loop на каждый asyncio.run)
+# Свои потоки: медленный ответ (таймаут urllib - на каждое чтение, не на весь
+# запрос) не займёт общий пул, где работают база и локальная модель.
+_api_pool = ThreadPoolExecutor(max_workers=API_PARALLEL, thread_name_prefix="ai-api")
+
+
+def _api_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    if loop not in _api_slots:
+        _api_slots.clear()
+        _api_slots[loop] = asyncio.Semaphore(API_PARALLEL)
+    return _api_slots[loop]
+
+
+async def _ask_api_parallel(prompt: str, schema: dict):
+    """_ask_api в потоке, не больше API_PARALLEL одновременно. None - пусть
+    проверит локальная (непредвиденная ошибка - тоже)."""
+    async with _api_semaphore():
+        try:
+            return await asyncio.get_running_loop().run_in_executor(_api_pool, _ask_api, prompt, schema)
+        except Exception as e:
+            _count(fallback=1)
+            log.warning(f"[AI_FALLBACK] {API_MODEL}: {type(e).__name__}; проверяет {MODEL}")
+            return None
+
+
 async def _enqueue(prompt: str, schema: dict, source: str, background: bool,
                    use_api: bool) -> tuple:
     """(ответ, модель, которая ответила)."""
     global _worker_task
+    if use_api:
+        data = await _ask_api_parallel(prompt, schema)
+        if data is not None:
+            return data, API_MODEL
     if _worker_task is None or _worker_task.done():
         _worker_task = asyncio.create_task(_queue_worker())
     priority = _priority_for(source, background)
     loop = asyncio.get_running_loop()
     future = loop.create_future()
-    await _QUEUE.put((priority, next(_counter), prompt, schema, use_api, future))
+    await _QUEUE.put((priority, next(_counter), prompt, schema, False, future))
     return await future
 
 
@@ -531,9 +586,9 @@ async def classify_post(text: str, *, folder_id: int, city: str = "", source: st
     post_id - необязательный id поста, попадает только в лог, для быстрого поиска
     (grep по конкретному посту вместо сопоставления по времени и тексту).
 
-    Безопасна для вызова из любого async-кода бота - блокирующий HTTP-запрос
-    уходит в executor через общую приоритетную очередь, не останавливает event
-    loop. При любой ошибке (недоступность ollama, таймаут, битый JSON) -
+    Безопасна для вызова из любого async-кода бота - блокирующие запросы идут
+    в executor и не останавливают event loop: к внешней модели - сразу, до
+    API_PARALLEL одновременно, к локальной - через общую приоритетную очередь. При любой ошибке (недоступность ollama, таймаут, битый JSON) -
     passed=True, reason="" без "model": вердикта нет. Без "model" пост не
     публикуется нигде: план и "Заменить" его не берут, срочные и доливка
     пула ждут.

@@ -35,10 +35,15 @@ def models(monkeypatch):
 
     monkeypatch.setattr(af.llm_api, "complete_json", fake_api)
     monkeypatch.setattr(af, "_classify_sync", fake_local)
-    monkeypatch.setattr(af, "_models", {"api": 0, "fallback": 0, "cost_rub": 0.0})
+    monkeypatch.setattr(af, "_models", {"api": 0, "fallback": 0, "cost_rub": 0.0, "api_seconds": 0.0})
     monkeypatch.setenv(af.API_KEY_ENV, "sk-test")
     monkeypatch.setenv(af.API_SWITCH, "4")
     return state
+
+
+def counts(stats):
+    """The stats without the time, which is not the same twice."""
+    return {k: v for k, v in stats.items() if k != "api_seconds"}
 
 
 # --- the switch ----------------------------------------------------------------------------------
@@ -70,15 +75,15 @@ def test_empty_switch_is_the_stop_tap(models, monkeypatch):
 def test_without_api_only_the_local_model_answers(models):
     assert af._classify_chain("p", af.RESPONSE_SCHEMA_CITY, False) == (LOCAL_ANSWER, af.MODEL)
     assert models["api_calls"] == 0
-    assert af.take_model_stats() == {"api": 0, "fallback": 0, "cost_rub": 0.0}
+    assert counts(af.take_model_stats()) == {"api": 0, "fallback": 0, "cost_rub": 0.0}
 
 
 def test_api_answers_and_its_cost_is_counted(models):
     assert af._classify_chain("p", af.RESPONSE_SCHEMA_CITY, True) == (ANSWER, af.API_MODEL)
     assert models["local_calls"] == 0
     assert models["timeouts"] == [af.API_TIMEOUT_SECONDS]
-    assert af.take_model_stats() == {"api": 1, "fallback": 0, "cost_rub": 0.05}
-    assert af.take_model_stats() == {"api": 0, "fallback": 0, "cost_rub": 0.0}     # the hour starts over
+    assert counts(af.take_model_stats()) == {"api": 1, "fallback": 0, "cost_rub": 0.05}
+    assert af.take_model_stats() == {"api": 0, "fallback": 0, "cost_rub": 0.0, "api_seconds": 0.0}  # the hour starts over
 
 
 def test_api_failure_falls_back_to_the_local_model(models, caplog):
@@ -124,7 +129,8 @@ def classify(folder_id, monkeypatch, source="замена"):
         try:
             return await af.classify_post("Пост", folder_id=folder_id, city="Город", source=source, post_id=7)
         finally:
-            af._worker_task.cancel()
+            if af._worker_task:                  # no local check, no worker
+                af._worker_task.cancel()
     return asyncio.run(go())
 
 
@@ -220,3 +226,161 @@ def test_empty_switch_never_touches_the_breaker(models, monkeypatch):
     classify(4, monkeypatch)
     assert af._breaker is None and models["api_calls"] == 0
     assert db.get_circuit_breaker_state(af.API_BREAKER)["state"] == "closed"
+
+
+# --- the external model does not wait for the local one (14.10) -----------------------------
+#
+# One queue and one worker: an API check waited behind urgent checks on the
+# local model (~30 s each) - up to 50 s in the log for a 3-5 s answer, and the
+# hour's checks went to the spare model. Now up to API_PARALLEL API checks go at
+# once, outside the queue; one the API does not answer joins the local queue
+# with its own priority.
+
+import re  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+def run_checks(monkeypatch, *checks):
+    """classify_post for each (folder_id, source) at once, through the real
+    queue; returns the results in the same order and the order they finished."""
+    finished = []
+
+    async def go():
+        monkeypatch.setattr(af, "_QUEUE", asyncio.PriorityQueue())
+        monkeypatch.setattr(af, "_worker_task", None)
+
+        async def one(i, folder_id, source):
+            r = await af.classify_post(f"Пост {i}", folder_id=folder_id, city="Город", source=source, post_id=i)
+            finished.append(i)
+            return r
+        try:
+            return await asyncio.gather(*(one(i, f, s) for i, (f, s) in enumerate(checks)))
+        finally:
+            if af._worker_task:
+                af._worker_task.cancel()
+    return asyncio.run(go()), finished
+
+
+def test_api_check_does_not_wait_for_a_busy_local_model(models, monkeypatch):
+    local_free = threading.Event()
+
+    def slow_local(prompt, schema):
+        local_free.wait(5)
+        models["local_calls"] += 1
+        return LOCAL_ANSWER
+    monkeypatch.setattr(af, "_classify_sync", slow_local)
+
+    async def scenario():
+        monkeypatch.setattr(af, "_QUEUE", asyncio.PriorityQueue())
+        monkeypatch.setattr(af, "_worker_task", None)
+        try:
+            urgent = asyncio.create_task(af.classify_post("Срочный", folder_id=7, city="Г", source="срочные"))
+            await asyncio.sleep(0.05)                    # the local model is busy with it
+            replace = await asyncio.wait_for(
+                af.classify_post("Замена", folder_id=4, city="Г", source="замена"), timeout=2)
+            busy = not urgent.done()
+            local_free.set()
+            return replace, busy, await urgent
+        finally:
+            local_free.set()
+            if af._worker_task:
+                af._worker_task.cancel()
+
+    replace, local_was_busy, urgent = asyncio.run(scenario())
+    assert replace["model"] == af.API_MODEL and local_was_busy
+    assert urgent["model"] == af.MODEL
+
+
+def test_check_the_api_did_not_answer_keeps_its_priority_in_the_local_queue(models, monkeypatch):
+    models["api"] = llm_api.LlmApiError("no answer: TimeoutError")
+    gate = threading.Event()
+    order = []
+
+    def local(prompt, schema):
+        order.append(prompt)
+        if len(order) == 1:
+            gate.wait(5)                         # the first check holds the model
+        return LOCAL_ANSWER
+    monkeypatch.setattr(af, "_classify_sync", local)
+
+    async def scenario():
+        monkeypatch.setattr(af, "_QUEUE", asyncio.PriorityQueue())
+        monkeypatch.setattr(af, "_worker_task", None)
+        try:
+            first = asyncio.create_task(af.classify_post("Первый", folder_id=7, city="Г", source="срочные"))
+            await asyncio.sleep(0.05)
+            urgent = asyncio.create_task(af.classify_post("Срочный", folder_id=7, city="Г", source="срочные"))
+            await asyncio.sleep(0.05)
+            replace = asyncio.create_task(af.classify_post("Замена", folder_id=4, city="Г", source="замена"))
+            for _ in range(200):                 # until the API failed and "Заменить" is in the queue
+                if af._QUEUE.qsize() == 2:
+                    break
+                await asyncio.sleep(0.01)
+            gate.set()
+            return await asyncio.gather(first, urgent, replace)
+        finally:
+            if af._worker_task:
+                af._worker_task.cancel()
+
+    results = asyncio.run(scenario())
+    assert all(r["model"] == af.MODEL for r in results)
+    assert ["Первый" in p for p in order] == [True, False, False]
+    assert "Замена" in order[1] and "Срочный" in order[2]      # "Заменить" (0) before urgent (2)
+
+
+def test_at_most_api_parallel_checks_at_once(models, monkeypatch):
+    lock = threading.Lock()
+    now = {"in": 0, "max": 0}
+
+    all_in = threading.Barrier(af.API_PARALLEL, timeout=5)
+
+    def slow_api(prompt, schema, *, model, api_key, timeout):
+        with lock:
+            now["in"] += 1
+            now["max"] = max(now["max"], now["in"])
+        if now["max"] < af.API_PARALLEL or all_in.n_waiting:
+            try:
+                all_in.wait()                    # the first API_PARALLEL meet here: they run at once
+            except threading.BrokenBarrierError:
+                pass
+        time.sleep(0.05)
+        with lock:
+            now["in"] -= 1
+        return llm_api.Reply(data=ANSWER, cost_rub=0.05)
+    monkeypatch.setattr(af.llm_api, "complete_json", slow_api)
+
+    results, _ = run_checks(monkeypatch, *[(4, "автопилот")] * (af.API_PARALLEL + 2))
+
+    assert all(r["model"] == af.API_MODEL for r in results)
+    assert now["max"] == af.API_PARALLEL == 4               # in parallel, but not all at once
+
+
+def test_api_time_is_counted_without_the_queue(models, monkeypatch):
+    def api_in_a_while(prompt, schema, *, model, api_key, timeout):
+        time.sleep(0.05)
+        return llm_api.Reply(data=ANSWER, cost_rub=0.05)
+    monkeypatch.setattr(af.llm_api, "complete_json", api_in_a_while)
+
+    run_checks(monkeypatch, (4, "замена"))
+
+    stats = af.take_model_stats()
+    assert stats["api"] == 1 and 0.05 <= stats["api_seconds"] < 1
+
+
+def test_fallback_line_says_how_long_the_api_took(models, monkeypatch, caplog):
+    models["api"] = llm_api.LlmApiError("no answer: TimeoutError: The read operation timed out")
+    run_checks(monkeypatch, (4, "замена"))
+    [line] = [r.getMessage() for r in caplog.records if "[AI_FALLBACK]" in r.getMessage()]
+    assert re.search(r"timed out \(\d+\.\ds\); проверяет", line)
+
+
+def test_unexpected_error_around_the_api_goes_to_the_local_model(models, monkeypatch):
+    def broken(prompt, schema):
+        raise RuntimeError("executor is gone")
+    monkeypatch.setattr(af, "_ask_api", broken)
+
+    results, _ = run_checks(monkeypatch, (4, "замена"))
+
+    assert results[0]["model"] == af.MODEL and models["local_calls"] == 1
+    assert af.take_model_stats()["fallback"] == 1               # counted in [AI_POOL] too
