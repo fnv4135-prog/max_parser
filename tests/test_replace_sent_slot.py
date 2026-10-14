@@ -13,8 +13,8 @@ first and sends them one by one, so it claims each slot (pending -> done in
 one statement) and reads it again right before sending it.
 
 Also #81: the AI filter without a verdict no longer logs "пропускаем без
-проверки" for every caller - urgent posts and the pool refill wait. The plan
-and "Заменить", which do let the post through, say so themselves.
+проверки" for every caller (what the plan and "Заменить" do then:
+test_fail_closed.py).
 """
 import asyncio
 import sqlite3
@@ -320,26 +320,3 @@ def test_filter_without_a_verdict_does_not_promise_to_let_the_post_through(monke
     assert "model" not in result
     [line] = [r.getMessage() for r in caplog.records if "[AI-фильтр]" in r.getMessage()]
     assert "вердикта нет" in line and "без проверки" not in line
-
-
-def test_replace_says_it_goes_without_a_check(admin, model, caplog):
-    sid = slot(post(CHELYABINSK, "planned"))
-    unchecked = post(CHELYABINSK, "unchecked", approved=False)
-    model["down"] = True
-
-    admin.press(f"ap_replace|{CHELYABINSK}|{sid}|0|{DAY}")
-
-    assert db.get_scheduled_by_id(sid)["post_id"] == unchecked
-    assert any(f"пост {unchecked}: вердикта нет, замена идёт без проверки" in r.getMessage()
-               for r in caplog.records)
-
-
-def test_plan_says_it_goes_without_a_check(model, caplog):
-    unchecked = post(CHELYABINSK, "unchecked", approved=False)
-    model["down"] = True
-
-    selected = asyncio.run(aj._build_plan(CHELYABINSK, 1, ["10:00"], "Челябинск"))
-
-    assert [p["id"] for p in selected] == [unchecked]
-    assert any(f"пост {unchecked}: вердикта нет, в план идёт без проверки" in r.getMessage()
-               for r in caplog.records)
