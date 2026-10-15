@@ -34,7 +34,7 @@ from handlers.autopilot import AI_UNAVAILABLE  # noqa: E402
 from scheduler import autopilot_jobs as aj  # noqa: E402
 from utils import ai_filter as af  # noqa: E402
 
-CHELYABINSK, KALININGRAD = 4, 28          # 28 has no AI filter
+CHELYABINSK, NO_FILTER = 4, 17     # 17 has no AI filter
 DAY = "2030-01-01"
 
 
@@ -46,7 +46,7 @@ def _now():
 def cities():
     conn = sqlite3.connect(db.db_path)
     conn.executemany("INSERT OR IGNORE INTO folders (id, name) VALUES (?, ?)",
-                     [(CHELYABINSK, "Челябинск"), (KALININGRAD, "Калининград")])
+                     [(CHELYABINSK, "Челябинск"), (NO_FILTER, "Город без фильтра")])
     conn.commit()
     conn.close()
 
@@ -75,7 +75,7 @@ def admin():
 
 
 def post(folder_id, key, hours_ago=1, *, approved=False):
-    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города",
+    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города — подробности о том, что произошло сегодня в городе",
                 url="u", author="a", folder_id=folder_id, published_at=_now() - timedelta(hours=hours_ago))
     row = db.get_post_by_source_id(key)
     if approved:
@@ -147,7 +147,8 @@ def test_top_up_skips_a_duplicate_title(model):
     for i in range(1, 4):
         post(CHELYABINSK, f"u{i}", i)
     a = post(CHELYABINSK, "a", 5, approved=True)
-    db.add_post(post_id="dup", source="tg", title="t", text=db.get_post_by_id(a)["text"], url="u", author="a",
+    db.add_post(post_id="dup", source="tg", title="t", text=db.get_post_by_id(a)["text"] + " (другой источник)",
+                url="u", author="a",
                 folder_id=CHELYABINSK, published_at=_now() - timedelta(hours=6))
     db.set_ai_model(db.get_post_by_source_id("dup")["id"], "m")
 
@@ -156,7 +157,8 @@ def test_top_up_skips_a_duplicate_title(model):
 
 def test_a_post_without_a_verdict_does_not_take_the_title_of_a_checked_duplicate(model):
     unchecked = post(CHELYABINSK, "same", 1)
-    db.add_post(post_id="same2", source="tg", title="t", text=db.get_post_by_id(unchecked)["text"], url="u",
+    db.add_post(post_id="same2", source="tg", title="t", text=db.get_post_by_id(unchecked)["text"] + " (другой источник)",
+                url="u",
                 author="a", folder_id=CHELYABINSK, published_at=_now() - timedelta(hours=2))
     checked = db.get_post_by_source_id("same2")["id"]
     db.set_ai_model(checked, "m")
@@ -174,9 +176,9 @@ def test_plan_with_the_model_up_is_unchanged(model):
 
 
 def test_city_without_the_filter_does_not_need_a_verdict(model):
-    unchecked = post(KALININGRAD, "unchecked")
+    unchecked = post(NO_FILTER, "unchecked")
 
-    assert plan(KALININGRAD, 1) == [unchecked]
+    assert plan(NO_FILTER, 1) == [unchecked]
     assert model["calls"] == []
 
 

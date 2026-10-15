@@ -152,7 +152,7 @@ def _autopilot_city(posts=7):
                                plan_time="10:00")
     db.add_publish_channel(1, "-501", "Канал")
     for i in range(posts):
-        db.add_post(post_id=f"vk_-1_{i}", source="vk", title="t", text=f"Новость номер {i}", url="u",
+        db.add_post(post_id=f"vk_-1_{i}", source="vk", title="t", text=f"Новость номер {i} — подробности о том, что произошло сегодня в городе", url="u",
                     author="a", folder_id=1)
         db.set_ai_model(db.get_post_by_source_id(f"vk_-1_{i}")["id"], "m")    # already approved
 

@@ -34,7 +34,7 @@ from fakes import Admin, FakeBot  # noqa: E402
 from scheduler import autopilot_jobs as aj  # noqa: E402
 from utils import ai_filter as af  # noqa: E402
 
-CHELYABINSK, KALININGRAD = 4, 28          # 28 has no AI filter
+CHELYABINSK, NO_FILTER = 4, 17     # 17 has no AI filter
 DAY = "2030-01-01"
 
 
@@ -46,7 +46,7 @@ def _now():
 def cities():
     conn = sqlite3.connect(db.db_path)
     conn.executemany("INSERT OR IGNORE INTO folders (id, name) VALUES (?, ?)",
-                     [(CHELYABINSK, "Челябинск"), (KALININGRAD, "Калининград")])
+                     [(CHELYABINSK, "Челябинск"), (NO_FILTER, "Город без фильтра")])
     conn.commit()
     conn.close()
 
@@ -75,7 +75,7 @@ def model(monkeypatch):
 
 
 def post(folder_id, key, hours_ago=1, *, approved=True):
-    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города",
+    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города — подробности о том, что произошло сегодня в городе",
                 url="u", author="a", folder_id=folder_id, published_at=_now() - timedelta(hours=hours_ago))
     row = db.get_post_by_source_id(key)
     if approved:
@@ -96,7 +96,7 @@ def sent_out(sid):
 
 # --- the slot went out before the press -------------------------------------------------------
 
-@pytest.mark.parametrize("folder_id", [CHELYABINSK, KALININGRAD])
+@pytest.mark.parametrize("folder_id", [CHELYABINSK, NO_FILTER])
 def test_replace_on_a_sent_slot_keeps_the_published_post(admin, model, folder_id):
     published = post(folder_id, "published")
     spare = post(folder_id, "spare")

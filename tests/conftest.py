@@ -55,7 +55,7 @@ def clean_state_and_db():
         pool._pool_cursor = None
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
-                  "circuit_breaker_state", "folders", "stop_words", "post_deletions", "tg_invite_peers", "urgent_city_rounds",
+                  "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers", "urgent_city_rounds",
                   "rejected_posts", "post_fingerprints"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")

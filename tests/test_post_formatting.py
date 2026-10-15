@@ -30,6 +30,8 @@ from utils import post_sender  # noqa: E402
 TEXT = "Перекрыли мост на Ленина"
 BOLD = [{"type": "strong", "from": 0, "length": 9}]                     # "Перекрыли"
 FORMATTED = "<b>Перекрыли</b> мост на Ленина"
+# Пост для плана и "Заменить": короче MIN_POST_CHARS туда не берётся (15.10)
+LONG_TEXT = TEXT + " с утра и до вечера, объезд по соседним улицам"
 
 
 @pytest.fixture
@@ -251,8 +253,8 @@ def test_ad_keeps_formatting_scheduled_and_sent(admin, monkeypatch):
 def test_plan_copies_the_formatting_with_the_text(monkeypatch):
     from scheduler import autopilot_jobs as aj
     db.save_autopilot_settings(1, is_enabled=1, posts_per_day=1, slots=["12:00"], plan_time="10:00")
-    post = _post(TEXT)
-    db.update_post_text(post["id"], TEXT, json.dumps(BOLD))
+    post = _post(LONG_TEXT)
+    db.update_post_text(post["id"], LONG_TEXT, json.dumps(BOLD))
     db.set_ai_model(post["id"], "m")
     monkeypatch.setattr(aj, "get_bot", lambda: FakeBot())
     monkeypatch.setattr(aj, "_last_planned_date", {})
@@ -281,19 +283,19 @@ def test_replace_button_takes_the_new_posts_formatting(admin, monkeypatch):
     old = _post("Старая новость", key="vk_-1_1")
     sid = _slot(old)
     db.update_scheduled_text(sid, "Правка старой", json.dumps([{"type": "underline", "from": 0, "length": 6}]))
-    new = _post(TEXT, key="vk_-1_2")
-    db.update_post_text(new["id"], TEXT, json.dumps(BOLD))
+    new = _post(LONG_TEXT, key="vk_-1_2")
+    db.update_post_text(new["id"], LONG_TEXT, json.dumps(BOLD))
     admin.press(f"ap_replace|1|{sid}|0|2026-10-07")
     slot = db.get_scheduled_by_id(sid)
     assert slot["post_id"] == new["id"]
-    assert (slot["text"], json.loads(slot["text_markup"])) == (TEXT, BOLD)
+    assert (slot["text"], json.loads(slot["text_markup"])) == (LONG_TEXT, BOLD)
 
 
 def test_published_post_freed_slot_gets_the_replacements_formatting():
     taken = _post("Опубликованная", key="vk_-1_1")
-    spare = _post(TEXT, key="vk_-1_2")
+    spare = _post(LONG_TEXT, key="vk_-1_2")
     db.set_ai_model(spare["id"], "m")                     # a city with the AI filter takes only approved posts
-    db.update_post_text(spare["id"], TEXT, json.dumps(BOLD))
+    db.update_post_text(spare["id"], LONG_TEXT, json.dumps(BOLD))
     sid = _slot(taken, when=datetime(2030, 1, 1))
     db.replace_scheduled_by_post(taken["id"])
     slot = db.get_scheduled_by_id(sid)

@@ -31,7 +31,7 @@ from fakes import FakeBot  # noqa: E402
 from max_api import MaxAPIError, MaxNetworkError  # noqa: E402
 from utils import post_sender  # noqa: E402
 
-KRASNOYARSK, KALININGRAD = 3, 28      # 28 has no AI filter
+KRASNOYARSK, NO_FILTER = 3, 17     # 17 has no AI filter
 CHANNEL, OTHER_CHANNEL = -501, -502
 BROKEN = 10 ** 6                      # MAX never downloads the photo
 
@@ -45,7 +45,7 @@ def photo_url(key):
 
 
 def post(folder_id, key, hours_ago=1, *, approved=True, media=True):
-    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города",
+    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города — подробности о том, что произошло сегодня в городе",
                 url="u", author="a", folder_id=folder_id,
                 published_at=_now() - timedelta(hours=hours_ago),
                 media_urls=[photo_url(key)] if media else None)
@@ -94,7 +94,7 @@ def slot_post_id(slot_id):
 def cities():
     conn = sqlite3.connect(db.db_path)
     conn.executemany("INSERT OR IGNORE INTO folders (id, name) VALUES (?, ?)",
-                     [(KRASNOYARSK, "Красноярск"), (KALININGRAD, "Калининград")])
+                     [(KRASNOYARSK, "Красноярск"), (NO_FILTER, "Город без фильтра")])
     conn.commit()
     conn.close()
 
@@ -235,9 +235,9 @@ def test_ai_city_never_gets_an_unchecked_post(monkeypatch):
 
 
 def test_city_without_the_filter_gets_the_newest_post(monkeypatch):
-    broken = post(KALININGRAD, "broken", approved=False)
-    unchecked = post(KALININGRAD, "unchecked", approved=False)
-    slot(broken, folder_id=KALININGRAD)
+    broken = post(NO_FILTER, "broken", approved=False)
+    unchecked = post(NO_FILTER, "unchecked", approved=False)
+    slot(broken, folder_id=NO_FILTER)
     bot = FakeBot(broken_photos={photo_url("broken"): BROKEN})
 
     run_due(monkeypatch, bot)

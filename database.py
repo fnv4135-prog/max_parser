@@ -36,6 +36,16 @@ POST_DELETIONS_DAYS = POST_MEMORY_DAYS
 # выдавал случайный из них - например, ДТП двухдневной давности.
 POOL_FRESH_HOURS = 24
 _FRESH = "COALESCE(published_at, parsed_at) >= datetime('now', ?)"
+# Короче этого пост в план и в "Заменить" не идёт и пулом не проверяется
+# (15.10, решение владельца): в плане были тексты по 12-20 символов. Сам пост
+# остаётся в базе - админ видит его в /posts.
+MIN_POST_CHARS = 50
+_LONG_ENOUGH = f"LENGTH(TRIM(text, ' ' || char(9) || char(10) || char(13))) >= {MIN_POST_CHARS}"
+# Посты, которые убрал админ ("Заменить", "Удалить слот"), - с текстом и
+# вердиктом ИИ, чтобы разбирать, что фильтр пропустил (15.10). Сам пост
+# удаляется, как раньше; копия хранится REMOVED_BY_ADMIN_DAYS.
+REMOVED_BY_ADMIN_DAYS = 14
+ADMIN_REMOVAL_REASONS = ("replace", "slot_deleted")
 VIDEO_RETRY_HOURS = 24      # видео не скачалось: ещё одна попытка через сутки, потом всё (#88)
 _CHUNK = 500    # номеров в одном IN (...) - с большим запасом до лимита SQLite
 
@@ -231,6 +241,7 @@ class Database:
             self._migrate_text_markup(cursor)
             self._migrate_dedup(cursor)
             self._migrate_post_deletions(cursor)   # до склейки дублей: она удаляет посты
+            self._migrate_removed_by_admin(cursor)
             self._migrate_rejected_posts(cursor)
             self._migrate_posts_fingerprint(cursor)
             self._migrate_channel_cleanup(cursor)
@@ -532,6 +543,7 @@ class Database:
                   AND (p.ai_reject_reason IS NULL OR p.ai_reject_reason = '')
                   AND p.folder_id IN (SELECT folder_id FROM autopilot_settings WHERE is_enabled = 1)
                   AND """ + _FRESH + """
+                  AND """ + _LONG_ENOUGH + """
                   AND p.id NOT IN (
                       SELECT post_id FROM scheduled_posts
                       WHERE status = 'pending' AND post_id IS NOT NULL
@@ -675,6 +687,10 @@ class Database:
                 "DELETE FROM post_deletions WHERE deleted_at < datetime('now', ?)",
                 (f'-{POST_DELETIONS_DAYS} days',),
             )
+            cursor.execute(
+                "DELETE FROM removed_by_admin WHERE removed_at < datetime('now', ?)",
+                (f'-{REMOVED_BY_ADMIN_DAYS} days',),
+            )
 
             conn.commit()
         for line in deleted_lines:
@@ -814,6 +830,25 @@ class Database:
                 INSERT INTO post_deletions (post_id, source_key, folder_id, source, was_posted)
                 VALUES (OLD.id, OLD.post_id, OLD.folder_id, OLD.source, OLD.is_posted);
             END
+        """)
+
+    def _migrate_removed_by_admin(self, cursor):
+        """Копии постов, которые убрал админ (REMOVED_BY_ADMIN_DAYS вверху файла).
+        Идемпотентно."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS removed_by_admin (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL,
+                source_key TEXT,
+                url TEXT,
+                folder_id INTEGER,
+                source_name TEXT,
+                text TEXT,
+                ai_model TEXT,
+                ai_reject_reason TEXT,
+                reason TEXT NOT NULL,
+                removed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
         """)
 
     def _migrate_rejected_posts(self, cursor):
@@ -1470,6 +1505,7 @@ class Database:
                   AND ai_model IS NOT NULL
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
                   AND """ + _FRESH + """
+                  AND """ + _LONG_ENOUGH + """
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
                       WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
@@ -1485,7 +1521,7 @@ class Database:
                   AND """ + _FRESH + """
                   AND ai_model IS NULL
                   AND text IS NOT NULL
-                  AND TRIM(text, ' ' || char(9) || char(10) || char(13)) <> ''
+                  AND """ + _LONG_ENOUGH + """
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
@@ -1530,7 +1566,7 @@ class Database:
                 SELECT * FROM posts
                 WHERE folder_id = ? AND is_posted = 0
                   AND text IS NOT NULL
-                  AND TRIM(text, ' ' || char(9) || char(10) || char(13)) <> ''
+                  AND """ + _LONG_ENOUGH + """
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
@@ -1572,7 +1608,7 @@ class Database:
                 WHERE folder_id = ?
                   AND is_posted = 0
                   AND text IS NOT NULL
-                  AND TRIM(text, ' ' || char(9) || char(10) || char(13)) <> ''
+                  AND """ + _LONG_ENOUGH + """
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
                   AND """ + _FRESH + """
                   AND (? = 0 OR ai_model IS NOT NULL)
@@ -2028,8 +2064,16 @@ class Database:
         import os
         with self.connect() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT folder_id, text, media_urls FROM posts WHERE id = ?", (post_id,))
+            cursor.execute("SELECT folder_id, text, media_urls, source_name, ai_model, ai_reject_reason, "
+                           "post_id, url FROM posts WHERE id = ?", (post_id,))
             row = cursor.fetchone()
+            if row and reason in ADMIN_REMOVAL_REASONS:
+                # Текст - тот, что видел ИИ-фильтр; post_id источника и ссылка -
+                # чтобы найти, откуда пришёл пост.
+                cursor.execute(
+                    "INSERT INTO removed_by_admin (post_id, source_key, url, folder_id, source_name, text, "
+                    "ai_model, ai_reject_reason, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (post_id, row[6], row[7], row[0], row[3], row[1], row[4], row[5], reason))
             if row and row[2]:
                 try:
                     media_urls = json.loads(row[2]) if isinstance(row[2], str) else row[2]
