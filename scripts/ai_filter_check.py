@@ -7,9 +7,14 @@
 по-прежнему отсекаться. Каждое изменение промпта или модели проверяется этим
 прогоном: до правки и после.
 
-Что проверяется. Только вердикт по рекламе (is_ad): промпт тот же, что у бота
-(ai_filter.city_prompt), но регион здесь не смотрим, иначе реклама, отклонённая
-за чужой регион, засчиталась бы как пойманная.
+Что проверяется. Только вердикт по рекламе: промпт тот же, что у бота
+(ai_filter.ad_check), но регион здесь не смотрим, иначе реклама, отклонённая
+за чужой регион, засчиталась бы как пойманная. Два прохода (15.10):
+- "город" - каждый городской пост своим промптом;
+- "ИЗБА" - промпт агрегатора (папки без региона): посты ИЗБЫ из набора и все
+  городские тоже - реклама и новость не зависят от канала, а у ИЗБЫ своих
+  размеченных постов пока мало.
+Определение рекламы у обоих промптов общее (ai_filter.AD_DEFINITION).
 
 Какая модель.
 - Без параметров - локальная модель бота (ollama, ai_filter._classify_sync):
@@ -52,19 +57,29 @@ def load_cases() -> list:
     return json.loads(CASES.read_text(encoding="utf-8"))
 
 
-def ollama_classify(prompt: str) -> llm_api.Reply:
+def ollama_classify(prompt: str, schema: dict) -> llm_api.Reply:
     """Локальная модель бота, ровно тот вызов, что делает бот. Ответ проверяется
     по той же схеме, что у внешней модели: обе судятся одним правилом."""
-    data = af._classify_sync(prompt, af.RESPONSE_SCHEMA_CITY)
-    llm_api.check_schema(data, af.RESPONSE_SCHEMA_CITY)
+    data = af._classify_sync(prompt, schema)
+    llm_api.check_schema(data, schema)
     return llm_api.Reply(data=data)
 
 
 def api_classifier(model: str, api_key: str):
     """Внешняя модель: тот же промпт и та же схема ответа, что у бота."""
-    def classify(prompt: str) -> llm_api.Reply:
-        return llm_api.complete_json(prompt, af.RESPONSE_SCHEMA_CITY, model=model, api_key=api_key)
+    def classify(prompt: str, schema: dict) -> llm_api.Reply:
+        return llm_api.complete_json(prompt, schema, model=model, api_key=api_key)
     return classify
+
+
+AGGREGATOR = min(af.AD_ONLY_FOLDER_IDS)          # ИЗБА
+
+
+def passes(cases: list) -> list:
+    """[(название прохода, [(пост, папка, чьим промптом проверять)])] - пары."""
+    city = [(c, c["folder_id"]) for c in cases if c["folder_id"] not in af.AD_ONLY_FOLDER_IDS]
+    aggregator = [(c, AGGREGATOR) for c in cases]
+    return [("город", city), ("ИЗБА", aggregator)]
 
 
 def describe(e: Exception) -> str:
@@ -81,13 +96,15 @@ def valid_key(key: str) -> bool:
     return bool(key) and key.isascii() and key.isprintable() and " " not in key
 
 
-def run(cases: list, classify, out=print) -> int:
+def run_pass(checks: list, classify, out) -> tuple:
+    """Один проход: (утекла реклама, нет ответа, ответы)."""
     caught, passed, leaked, no_answer = 0, 0, [], []
     seconds, replies = [], []
-    for case in cases:
+    for case, folder_id in checks:
+        prompt, schema = af.ad_check(case["text"], folder_id)
         started = time.monotonic()
         try:
-            reply = classify(af.city_prompt(case["text"], case["folder_id"]))
+            reply = classify(prompt, schema)
         except Exception as e:  # любой сбой одного поста не должен обрывать прогон
             no_answer.append(case["id"])
             out(f"ERR  #{case['id']} want={case['expected']:6s} "
@@ -97,7 +114,7 @@ def run(cases: list, classify, out=print) -> int:
         took = time.monotonic() - started
         seconds.append(took)
         replies.append(reply)
-        is_ad = bool(reply.data.get("is_ad"))
+        is_ad = af.answer_is_ad(reply.data, folder_id)
         want_ad = case["expected"] == "ad"
         ok = is_ad == want_ad
         if want_ad:
@@ -110,18 +127,29 @@ def run(cases: list, classify, out=print) -> int:
         got = "ad" if is_ad else "news"
         out(f"{mark} #{case['id']} want={case['expected']:6s} got={got:4s} {took:4.1f}s  {case['note']}")
         if not ok:
-            out(f"       model: {reply.data.get('ad_reason') or ''}")
+            out(f"       model: {reply.data.get('ad_reason') or reply.data.get('reason') or ''}")
 
-    ads = sum(c["expected"] == "ad" for c in cases)
-    news = len(cases) - ads
-    out("")
+    ads = sum(c["expected"] == "ad" for c, _ in checks)
+    news = len(checks) - ads
     out(f"ads caught: {caught}/{ads}   news passed: {passed}/{news}   no answer: {len(no_answer)}")
     if seconds:
         out(f"time per answer: avg {sum(seconds) / len(seconds):.1f}s, max {max(seconds):.1f}s")
+    return leaked, no_answer, replies
+
+
+def run(cases: list, classify, out=print) -> int:
+    leaked, no_answer, replies = [], [], []
+    for name, checks in passes(cases):
+        out(f"== {name}: {len(checks)}")
+        p_leaked, p_none, p_replies = run_pass(checks, classify, out)
+        out("")
+        leaked += [f"{name} {i}" for i in p_leaked]
+        no_answer += [f"{name} {i}" for i in p_none]
+        replies += p_replies
     costs = [r.cost_rub for r in replies if r.cost_rub is not None]
     if costs:
         total = sum(costs)
-        out(f"cost: {total:.2f} RUB for {len(costs)} answers, {total / len(costs):.4f} RUB per check")
+        out(f"cost: {total:.2f} RUB for {len(costs)} answers, {total / len(costs):.4f} RUB per answer")
         out("tokens: prompt {} completion {} reasoning {}".format(
             sum(r.prompt_tokens for r in replies), sum(r.completion_tokens for r in replies),
             sum(r.reasoning_tokens for r in replies)))

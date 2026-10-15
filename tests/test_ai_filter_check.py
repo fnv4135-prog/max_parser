@@ -27,14 +27,16 @@ def verdict(is_ad, reason="r"):
 
 
 def classifier(answers, cost=None):
-    """answers: text marker -> True/False (is_ad) or an exception to raise."""
-    def classify(prompt):
+    """answers: text marker -> True/False (is_ad) or an exception to raise.
+    Answers in the shape of the prompt's schema: city or aggregator."""
+    def classify(prompt, schema):
         for marker, answer in answers.items():
             if marker in prompt:
                 if isinstance(answer, Exception):
                     raise answer
-                return llm_api.Reply(data=verdict(answer), cost_rub=cost,
-                                     prompt_tokens=100, completion_tokens=10)
+                data = (verdict(answer) if schema is check.af.RESPONSE_SCHEMA_CITY
+                        else {"reason": "r", "passed": not answer})
+                return llm_api.Reply(data=data, cost_rub=cost, prompt_tokens=100, completion_tokens=10)
         raise AssertionError("unknown post")
     return classify
 
@@ -55,7 +57,7 @@ def test_leaked_ad_exits_1():
     code, text = run({"ROBOTS": False, "SHOW": False, "PARK": False})
     assert code == 1
     assert "ads caught: 0/1" in text
-    assert "FAIL: ads leaked: [2]" in text
+    assert "FAIL: ads leaked: ['город 2', 'ИЗБА 2']" in text
 
 
 def test_news_taken_as_ad_is_counted_and_shown():
@@ -71,13 +73,13 @@ def test_failed_post_does_not_stop_the_run():
     assert "ERR  #1" in text and "TimeoutError: timed out" in text
     assert "ok   #3" in text                     # the run went on after the failure
     assert "news passed: 1/2   no answer: 1" in text
-    assert "FAIL: no answer for: [1]" in text
+    assert "FAIL: no answer for: ['город 1', 'ИЗБА 1']" in text
 
 
 def test_cost_is_summed_when_the_provider_reports_it():
     _, text = run({"ROBOTS": False, "SHOW": True, "PARK": False}, cost=0.05)
-    assert "cost: 0.15 RUB for 3 answers, 0.0500 RUB per check" in text
-    assert "tokens: prompt 300 completion 30 reasoning 0" in text
+    assert "cost: 0.30 RUB for 6 answers, 0.0500 RUB per answer" in text      # two passes
+    assert "tokens: prompt 600 completion 60 reasoning 0" in text
 
 
 def test_no_cost_line_for_the_local_model():
@@ -85,17 +87,35 @@ def test_no_cost_line_for_the_local_model():
     assert "cost:" not in text
 
 
-def test_the_prompt_is_the_bot_prompt():
+def test_the_prompts_are_the_bot_prompts():
+    """A city post goes through its city's prompt and through the aggregator's."""
     seen = []
-    check.run(CASES[:1], lambda p: seen.append(p) or llm_api.Reply(data=verdict(False)), out=lambda s: None)
-    assert seen == [check.af.city_prompt("ROBOTS", 7)]
+    check.run(CASES[:1], lambda p, schema: seen.append((p, schema)) or llm_api.Reply(
+        data=verdict(False) if schema is check.af.RESPONSE_SCHEMA_CITY else {"reason": "r", "passed": True}),
+        out=lambda s: None)
+    assert seen == [(check.af.city_prompt("ROBOTS", 7), check.af.RESPONSE_SCHEMA_CITY),
+                    (check.af.aggregator_prompt("ROBOTS"), check.af.RESPONSE_SCHEMA_AGGREGATOR)]
+
+
+def test_an_aggregator_post_goes_only_through_the_aggregator_prompt():
+    case = {"id": 9, "folder_id": 14, "expected": "ad", "note": "casino", "text": "CASINO"}
+    lines = []
+    code = check.run([case], classifier({"CASINO": True}), out=lines.append)
+    text = "\n".join(lines)
+    assert code == 0
+    assert "== город: 0" in text and "== ИЗБА: 1" in text and "ok   #9" in text
+
+
+def test_aggregator_verdict_passed_false_is_an_ad():
+    code, text = run({"ROBOTS": False, "SHOW": True, "PARK": False})
+    assert text.count("ads caught: 1/1   news passed: 2/2") == 2         # both passes
 
 
 def test_api_classifier_sends_the_bot_schema(monkeypatch):
     calls = []
     monkeypatch.setattr(check.llm_api, "complete_json",
                         lambda prompt, schema, **kw: calls.append((prompt, schema, kw)) or llm_api.Reply(data={}))
-    check.api_classifier("deepseek/deepseek-chat-v3.1", "sk-1")("P")
+    check.api_classifier("deepseek/deepseek-chat-v3.1", "sk-1")("P", check.af.RESPONSE_SCHEMA_CITY)
     assert calls == [("P", check.af.RESPONSE_SCHEMA_CITY,
                       {"model": "deepseek/deepseek-chat-v3.1", "api_key": "sk-1"})]
 
@@ -141,7 +161,7 @@ def test_without_model_the_local_model_is_used(monkeypatch, no_run):
 def test_local_model_answer_is_checked_by_the_same_schema(monkeypatch):
     monkeypatch.setattr(check.af, "_classify_sync", lambda prompt, schema: {"ad_reason": "r"})
     with pytest.raises(llm_api.LlmApiError, match="no field"):
-        check.ollama_classify("P")
+        check.ollama_classify("P", check.af.RESPONSE_SCHEMA_CITY)
 
 
 def test_local_model_broken_answer_is_err_not_a_crash(monkeypatch):

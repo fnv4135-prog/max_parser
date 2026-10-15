@@ -164,7 +164,7 @@ def test_both_models_failing_still_lets_the_post_through(models, monkeypatch):
 
 def test_film_and_music_selections_are_ads_in_the_prompt():
     prompt = af.city_prompt("текст", 4)
-    assert "фильмов, сериалов, музыки и концертов" in prompt
+    assert "подборки фильмов, сериалов, музыки, концертов" in " ".join(prompt.split())   # owner's rule (#84)
 
 
 # --- review findings -----------------------------------------------------------------------------
