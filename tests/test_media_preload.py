@@ -125,7 +125,7 @@ def _autopilot(folder_id=1):
 
 
 def _post(source_id, media, approved=True, rejected=False, posted=False, folder_id=1):
-    db.add_post(post_id=source_id, source="vk", title="t", text=f"Новость {source_id}", url="u",
+    db.add_post(post_id=source_id, source="vk", title="t", text=f"Новость {source_id} — подробности о том, что произошло сегодня в городе", url="u",
                 author="a", folder_id=folder_id, media_urls=media)
     post = db.get_post_by_source_id(source_id)
     _sql("UPDATE posts SET ai_model = ?, ai_reject_reason = ?, is_posted = ? WHERE id = ?",

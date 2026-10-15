@@ -11,6 +11,7 @@ table post_history channel_id:TEXT,id:INTEGER,message_id:INTEGER,post_id:INTEGER
 table posts ai_model:TEXT,ai_reject_reason:TEXT,author:TEXT,fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_posted:INTEGER,is_urgent:TEXT,media_urls:TEXT,parsed_at:TIMESTAMP,post_id:TEXT,published_at:TIMESTAMP,source:TEXT,source_name:TEXT,telegraph_url:TEXT,text:TEXT,text_markup:TEXT,text_raw:TEXT,title:TEXT,urgent_status:TEXT,urgent_word:TEXT,url:TEXT
 table publish_channels channel_id:TEXT,channel_name:TEXT,channel_username:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,signature:TEXT
 table rejected_posts attempts:INTEGER,final:INTEGER,folder_id:INTEGER,reason:TEXT,rejected_at:TIMESTAMP,source_key:TEXT
+table removed_by_admin ai_model:TEXT,ai_reject_reason:TEXT,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,removed_at:TIMESTAMP,source_key:TEXT,source_name:TEXT,text:TEXT,url:TEXT
 table scheduled_posts channel_ids:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_ad:INTEGER,media_list:TEXT,post_id:INTEGER,scheduled_at:TIMESTAMP,signature:TEXT,status:TEXT,text:TEXT,text_markup:TEXT,video_url:TEXT
 table sources created_at:TIMESTAMP,error_count:INTEGER,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,name:TEXT,type:TEXT,value:TEXT
 table stop_words id:INTEGER,word:TEXT

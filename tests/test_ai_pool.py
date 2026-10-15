@@ -54,11 +54,11 @@ def city(folder_id, name, posts, per_day=2, approved=0):
     db.save_autopilot_settings(folder_id, is_enabled=1, posts_per_day=per_day, slots=["10:00"])
     for i in range(posts):
         db.add_post(post_id=f"vk_-{folder_id}_{i}", source="vk", title="t",
-                    text=f"Новость {folder_id} номер {i} про жизнь города", url="u", author="a",
+                    text=f"Новость {folder_id} номер {i} про жизнь города — подробности о том, что произошло сегодня в городе", url="u", author="a",
                     folder_id=folder_id)
     for i in range(approved):
         key = f"vk_-{folder_id}_ok{i}"
-        db.add_post(post_id=key, source="vk", title="t", text=f"Готовая {folder_id} {i} новость",
+        db.add_post(post_id=key, source="vk", title="t", text=f"Готовая {folder_id} {i} новость — подробности о том, что произошло сегодня в городе",
                     url="u", author="a", folder_id=folder_id)
         db.set_ai_model(db.get_post_by_source_id(key)["id"], "m")
 

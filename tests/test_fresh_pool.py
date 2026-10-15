@@ -30,7 +30,7 @@ from fakes import Admin, FakeBot  # noqa: E402
 from scheduler import autopilot_jobs as aj  # noqa: E402
 from utils import ai_filter as af  # noqa: E402
 
-KRASNOYARSK, CHELYABINSK, KALININGRAD = 3, 4, 28     # 28 has no AI filter
+KRASNOYARSK, CHELYABINSK, NO_FILTER = 3, 4, 17     # 17 has no AI filter
 
 
 def _now():
@@ -71,7 +71,7 @@ def post(folder_id, key, hours_ago, *, approved=False, rejected=False, published
     """A post published hours_ago; published=False - no publication time, and
     the collection time is hours_ago instead."""
     when = _now() - timedelta(hours=hours_ago)
-    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города",
+    db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города — подробности о том, что произошло сегодня в городе",
                 url="u", author="a", folder_id=folder_id, published_at=when if published else None,
                 media_urls=media)
     row = db.get_post_by_source_id(key)
@@ -161,10 +161,10 @@ def test_freed_slot_never_gets_an_unchecked_post_in_an_ai_city():
 
 
 def test_freed_slot_in_a_city_without_the_filter_gets_the_newest_post():
-    taken = post(KALININGRAD, "taken", 1)
-    post(KALININGRAD, "older", 3)
-    newest = post(KALININGRAD, "newest", 0.5)
-    assert _published_elsewhere(KALININGRAD, taken) == newest
+    taken = post(NO_FILTER, "taken", 1)
+    post(NO_FILTER, "older", 3)
+    newest = post(NO_FILTER, "newest", 0.5)
+    assert _published_elsewhere(NO_FILTER, taken) == newest
 
 
 def test_media_preload_skips_posts_replace_will_never_offer():
@@ -340,7 +340,7 @@ def test_full_hungry_city_costs_no_check(model):
 
 
 def test_city_without_the_ai_filter_is_never_hungry(model):
-    aj.mark_hungry(KALININGRAD)
+    aj.mark_hungry(NO_FILTER)
     assert aj._hungry == {}
 
 
