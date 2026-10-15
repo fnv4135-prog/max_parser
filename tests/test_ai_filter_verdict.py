@@ -82,10 +82,12 @@ def test_model_failure_lets_the_post_through(model):
 def test_the_bot_sends_the_same_prompt_as_the_check_script(model):
     model["answer"] = city_answer()
     run(af.classify_post("Пост про мост", folder_id=4, city="Челябинск"))
-    assert model["prompts"] == [af.city_prompt("Пост про мост", 4, "Челябинск")]
+    assert model["prompts"] == [af.ad_check("Пост про мост", 4)[0]]          # what the script sends
 
 
 def test_prompt_keeps_native_ads_and_drops_price_as_a_sign():
     prompt = af.city_prompt("Пост", 4)
-    assert "нативная реклама" in prompt
-    assert "цена, контакты, адрес магазина/компании" not in prompt
+    assert "— нативная:" in prompt
+    kinds = af.AD_DEFINITION[af.AD_DEFINITION.index("Виды рекламы"):af.AD_DEFINITION.index("Не реклама")]
+    for word in ("цен", "контакт", "адрес"):                # not signs of an ad (#65)
+        assert word not in kinds, word

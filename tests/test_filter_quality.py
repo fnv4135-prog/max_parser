@@ -7,8 +7,8 @@
 - A post an admin removed ("Заменить", "Удалить слот") is kept with its text
   and the AI verdict for REMOVED_BY_ADMIN_DAYS: a casino ad in ИЗБА was
   replaced and gone before anyone could see who let it through.
-- Both prompts name casinos, betting, giveaways and promo codes as ads, and the
-  aggregator prompt (ИЗБА) knows native ads at all.
+- Both prompts share one definition of an ad (AD_DEFINITION): a deciding
+  question and a check instead of a list of cases.
 """
 import sqlite3
 import sys
@@ -186,22 +186,52 @@ def test_copies_are_kept_for_two_weeks():
 
 
 # --- the prompts --------------------------------------------------------------------------------
+# One definition of an ad for both prompts (15.10): the city and ИЗБА texts had
+# drifted apart, and ИЗБА did not know native ads at all.
 
-@pytest.mark.parametrize("prompt", [af.PROMPT_TEMPLATE_CITY, af.PROMPT_TEMPLATE_AGGREGATOR])
-def test_both_prompts_call_gambling_and_giveaways_ads(prompt):
-    for word in ("казино", "ставки на спорт", "розыгрыши призов", "промокоды", "бесплатные спины",
-                 "мне выпал подарок"):
-        assert word in prompt, word
+@pytest.mark.parametrize("prompt", [af.city_prompt("П", CHELYABINSK), af.aggregator_prompt("П")],
+                         ids=["city", "aggregator"])
+def test_both_prompts_carry_the_one_definition(prompt):
+    assert af.AD_DEFINITION in prompt
 
 
-@pytest.mark.parametrize("prompt", [af.PROMPT_TEMPLATE_CITY, af.PROMPT_TEMPLATE_AGGREGATOR])
-def test_news_about_rates_and_gambling_stays_news(prompt):
-    """"ставки" is also the key rate; a raid on a casino or a lottery law is news."""
-    not_ad = prompt[prompt.index("НЕ реклама"):]
-    for words in ("ключевая", "ставки по кредитам и вкладам", "как о факте", "облавы", "законы"):
+def test_the_definition_is_a_test_not_a_list_of_cases():
+    d = " ".join(af.AD_DEFINITION.split())
+    assert "Главный вопрос: зачем существует этот пост?" in d
+    assert "замени название продвигаемой стороны" in d
+    assert "Пост без продвигаемой стороны — не реклама" in d            # the default
+    assert "решай по главному герою" in d                               # the tie-break
+
+
+@pytest.mark.parametrize("kind", ["прямая", "нативная", "самопродвижение источника",
+                                  "приглашение сыграть или получить выгоду", "вакансии"])
+def test_the_kinds_of_ads(kind):
+    assert "— " + kind in " ".join(af.AD_DEFINITION.split())
+
+
+def test_news_about_rates_and_gambling_stays_news():
+    not_ad = " ".join(af.AD_DEFINITION[af.AD_DEFINITION.index("Не реклама"):].split())   # lines are wrapped
+    for words in ("новости о компаниях, где компания — участник события", "ключевая ставка", "как о факте",
+                  "предупреждения о мошенниках", "итоги официальных конкурсов", "просьбы о помощи",
+                  "ссылка на источник новости", "бесплатные мероприятия"):
         assert words in not_ad, words
 
 
-def test_aggregator_prompt_knows_native_ads():
-    assert "нативная" in af.PROMPT_TEMPLATE_AGGREGATOR
-    assert "целиком представляет собой рекламу" not in af.PROMPT_TEMPLATE_AGGREGATOR
+def test_aggregator_checks_only_ads():
+    assert "проверяй только рекламу" in af.aggregator_prompt("П")
+    assert "ЧУЖОЙ РЕГИОН" not in af.aggregator_prompt("П")
+
+
+def test_the_bot_checks_izba_with_the_aggregator_prompt(monkeypatch):
+    import asyncio
+    seen = []
+
+    async def fake_enqueue(prompt, schema, source, background, use_api):
+        seen.append((prompt, schema))
+        return {"reason": "реклама казино", "passed": False}, "m"
+
+    monkeypatch.setattr(af, "_enqueue", fake_enqueue)
+    result = asyncio.run(af.classify_post("Бонус за спин", folder_id=14, source="автопилот"))
+
+    assert seen == [(af.aggregator_prompt("Бонус за спин"), af.RESPONSE_SCHEMA_AGGREGATOR)]
+    assert result["passed"] is False

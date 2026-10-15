@@ -2,8 +2,8 @@
 
 The check itself runs on the server against the real model
 (scripts/ai_filter_check.py); there is no model in CI. Here CI makes sure the
-set stays usable: every case has a known answer, a city folder and a prompt
-that builds, and both kinds of cases are present.
+set stays usable: every case has a known answer, a folder with the filter and a prompt
+that builds (a city's or the aggregator's), and both kinds of cases are present.
 """
 import json
 import pathlib
@@ -31,10 +31,19 @@ def test_ids_are_unique():
 @pytest.mark.parametrize("case", CASES, ids=lambda c: str(c["id"]))
 def test_case_is_complete_and_its_prompt_builds(case):
     assert case["expected"] in ("ad", "news")
-    assert case["folder_id"] in CITY_FOLDERS
+    assert case["folder_id"] in af.ENABLED_FOLDER_IDS
     assert case["note"].strip() and case["text"].strip()
-    prompt = af.city_prompt(case["text"], case["folder_id"])
-    assert case["text"] in prompt and af.FOLDER_CITIES[case["folder_id"]] in prompt
+    prompt, schema = af.ad_check(case["text"], case["folder_id"])
+    assert case["text"] in prompt
+    if case["folder_id"] in CITY_FOLDERS:
+        assert af.FOLDER_CITIES[case["folder_id"]] in prompt and schema is af.RESPONSE_SCHEMA_CITY
+    else:
+        assert schema is af.RESPONSE_SCHEMA_AGGREGATOR
+
+
+def test_aggregator_cases_are_present():
+    """ИЗБА has its own prompt: the set has ads posted there (15.10)."""
+    assert sum(c["folder_id"] in af.AD_ONLY_FOLDER_IDS and c["expected"] == "ad" for c in CASES) >= 2
 
 
 def test_check_script_reads_the_same_set():
