@@ -15,21 +15,16 @@
 - `tests/test_bots_core.py` проверяет, что установлена именно эта версия:
   если на сервере сделали `git pull`, но не `pip install`, тест это покажет.
 
-## Доступ: два ключа только на чтение
+## Доступ
 
-У GitHub один deploy-ключ нельзя добавить в два репозитория, поэтому у
-bots-core свои ключи, отдельно для сервера и для CI. Оба - в bots-core,
-Settings -> Deploy keys, **без** «Allow write access».
+Ключи развёртывания (сервер и CI каждого бота, только чтение) общие для ботов
+и описаны в README ядра, раздел «Доступ: ключи развёртывания только на чтение» (`bots-core/README.md`). У
+max_parser:
 
-| Где | Ключ | Как git его находит |
-|---|---|---|
-| Сервер | `/root/.ssh/bots_core_deploy` | алиас `github-bots-core` в `/root/.ssh/config` + `url.insteadOf` в `git config --global` |
-| CI max_parser | секрет `BOTS_CORE_DEPLOY_KEY` | `GIT_SSH_COMMAND` в шаге CI |
-
-Адрес в `requirements.txt` обычный (`github.com`), чтобы строка была одна для
-сервера и CI. На сервере `insteadOf` подменяет его на алиас: без этого ssh
-предложил бы GitHub ключ max_parser (`github-max`), и доступ к bots-core был бы
-закрыт.
+- сервер: ключ `/root/.ssh/bots_core_deploy`, алиас `github-bots-core`
+  (алиас самого max_parser - `github-max`);
+- CI: секрет `BOTS_CORE_DEPLOY_KEY` в этом репозитории, используется в
+  `.github/workflows/ci.yml`.
 
 ## Обновление ядра
 
