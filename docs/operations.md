@@ -113,6 +113,22 @@
 `cd /root/bots/max_parser && (set -a; . ./.env; set +a; venv/bin/python scripts/ai_filter_check.py --model google/gemini-2.5-flash) 2>&1 | grep -vE "^ok "`.
 Перезапуск - если не хуже прошлого прогона по рекламе и новостям (#123).
 
+## Выгрузка сырых текстов постов
+
+Для замера очистителя перед выпуском (`bots-core/scripts/cleaner_diff.py`) и
+ежемесячной проверки подписей (`bots-core/docs/maintenance.md`). Только чтение
+базы; в файле тексты постов - удалить после разбора:
+
+```
+cd /root/bots/max_parser && venv/bin/python -c "import sqlite3,json,gzip;c=sqlite3.connect('file:data/news.db?mode=ro',uri=True);f=gzip.open('/tmp/max_raw.jsonl.gz','wt',encoding='utf-8');n=0
+for i,pid,fid,src,name,t in c.execute(\"SELECT id,post_id,folder_id,source,source_name,text_raw FROM posts WHERE text_raw<>''\"):
+ f.write(json.dumps({'id':i,'post_id':pid,'folder_id':fid,'source':src,'source_name':name,'text':t},ensure_ascii=False)+'\n');n+=1
+f.close();print(n)"
+```
+
+Источник поста скрипты ядра берут из `post_id` (`tg_<канал>_<номер>`,
+`vk_<группа>_<номер>`) и `source_name`.
+
 ## MAX: ограничения, которые надо знать
 
 - Не больше 30 запросов в секунду (бот держит 28, `max_api/transport.py`).

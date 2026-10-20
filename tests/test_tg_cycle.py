@@ -395,3 +395,15 @@ def test_repeats_are_counted_not_logged_one_by_one(identity, monkeypatch, caplog
     assert not [line for line in lines if "[DEDUP]" in line]
     [summary] = [line for line in lines if line.startswith("Telegram готово.")]
     assert summary == "Telegram готово. добавлено=0 повторы=2 длинные=1"     # a long post is not a repeat
+
+
+# --- the channel is the cleaner's source (bots-core v0.4.0) ---------------------------------
+
+def test_cleaner_knows_the_channel_title_and_its_own_posts():
+    """A line that is the channel's own title (two words or more) and a digest
+    of the channel's own posts are cut."""
+    digest = "\n".join(f"🔘Новость дня номер {i} [читать](https://t.me/chan/{100 + i})" for i in range(3))
+    parser, _ = parser_with([Msg(1, text=f"Пожар на улице Ленина потушили за час.\n\n{digest}\n\nНовости канала")])
+    posts = asyncio.run(parser._collect_posts(object(), "Новости канала", "chan", 10))
+    assert [p.text for p in posts] == ["Пожар на улице Ленина потушили за час."]
+    assert "Новости канала" in posts[0].text_raw and "t.me/chan/100" in posts[0].text_raw

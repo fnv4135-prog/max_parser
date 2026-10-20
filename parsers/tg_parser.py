@@ -320,14 +320,16 @@ class TelegramParser:
             attached.append({'type': 'video', 'path': path})
         return attached
 
-    def _admitted_text(self, post_id: str, text: str) -> Optional[str]:
+    def _admitted_text(self, post_id: str, text: str, channel_username: str, channel_name: str) -> Optional[str]:
         """Cleaned text of a post that passed every text check, or None (#88).
-        Runs before any media: a post dropped here costs no download."""
-        from utils.text_cleaner import clean_text, is_ad_post
+        Runs before any media: a post dropped here costs no download. The
+        channel is the cleaner's source: its own posts and its title
+        (bots-core v0.4.0)."""
+        from utils.text_cleaner import Source, clean_text, is_ad_post
         if is_ad_post(text):
             self.intake.reject(post_id, "ad")
             return None
-        text = clean_text(text)
+        text = clean_text(text, Source(channel_username, channel_name))
         return text if self.intake.admit_text(post_id, text) else None
 
     async def _message_to_post(self, message: Message, channel_name: str, channel_username: str) -> Optional[TGPost]:
@@ -338,7 +340,7 @@ class TelegramParser:
             text = message.text or message.message or ""
             post_id = f"tg_{channel_username}_{message.id}"
             text_raw = text
-            text = self._admitted_text(post_id, text)
+            text = self._admitted_text(post_id, text, channel_username, channel_name)
             if text is None:
                 return None
             title = text.split("\n")[0][:100] if text else "Медиа"
@@ -400,7 +402,7 @@ class TelegramParser:
                     break
             post_id = f"tg_{channel_username}_{first.id}"
             text_raw = text
-            text = self._admitted_text(post_id, text)
+            text = self._admitted_text(post_id, text, channel_username, channel_name)
             if text is None:
                 return None
             title = text.split("\n")[0][:100] if text else "Альбом"
