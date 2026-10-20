@@ -141,6 +141,18 @@ def test_wall_posts_are_returned():
     assert posts[0].author == "Новости города"
 
 
+def test_cleaner_knows_the_group():
+    """bots-core v0.4.0: the group is the cleaner's source - its title as a
+    signature line and a digest of its own wall posts are cut."""
+    digest = "\n".join(f"Ранее мы писали про это вот тут: https://vk.ru/wall-42_{i}" for i in range(3))
+    text = f"Пожар на улице Ленина потушили за час.\n\n{digest}\n\nНовости города"
+    wall = {"count": 1, "items": [{"id": 7, "owner_id": -42, "date": 1759300000, "text": text}]}
+    vk = FakeVK(groups_getById=[ok([GROUP])], wall_get=[ok(wall)])
+    posts, _ = run(parser_with(vk).get_wall_posts("https://vk.com/club42"))
+    assert posts[0].text == "Пожар на улице Ленина потушили за час."
+    assert posts[0].text_raw == text
+
+
 @pytest.mark.parametrize("code", [15, 100])
 def test_unavailable_group_stops_before_reading_the_wall(code):
     vk = FakeVK(groups_getById=[vk_error(code)], wall_get=[ok(WALL)])

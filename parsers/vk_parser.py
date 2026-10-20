@@ -204,11 +204,13 @@ class VKParser:
                 first = media_urls[0]
                 image_url = first.get('path') if isinstance(first, dict) else first
 
-            from utils.text_cleaner import clean_text, is_ad_post
+            from utils.text_cleaner import Source, clean_text, is_ad_post
             if is_ad_post(text):
                 return None
             text_raw = text
-            text = clean_text(text)
+            # Источник: по номеру группы очиститель узнаёт подборку ссылок на её
+            # посты, по названию - строку-подпись с ним (bots-core v0.4.0).
+            text = clean_text(text, Source(str(item['owner_id']), group_name))
             if not text and not media_urls and not video:
                 return None
 
