@@ -8,7 +8,7 @@
 
 Строка в `requirements.txt` с меткой версии:
 
-    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.4.0
+    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.4.1
 
 - `utils/text_cleaner.py` - только старый путь импорта; правила и их тесты
   меняются в bots-core.
