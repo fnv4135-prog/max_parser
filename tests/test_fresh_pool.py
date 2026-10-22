@@ -141,7 +141,7 @@ def _published_elsewhere(folder_id, taken):
                                 text="t", folder_id=folder_id)
     db.replace_scheduled_by_post(taken)
     slot = db.get_scheduled_by_id(sid)
-    return slot["post_id"] if slot else None
+    return slot["post_id"] if slot["status"] == "pending" else None      # cancelled: nothing to send
 
 
 def test_published_post_frees_its_slot_with_a_fresh_approved_one():
@@ -157,7 +157,7 @@ def test_freed_slot_never_gets_an_unchecked_post_in_an_ai_city():
     taken = post(CHELYABINSK, "taken", 1, approved=True)
     post(CHELYABINSK, "unchecked", 0.5)
     post(CHELYABINSK, "stale", 30, approved=True)
-    assert _published_elsewhere(CHELYABINSK, taken) is None        # the slot is removed
+    assert _published_elsewhere(CHELYABINSK, taken) is None        # the slot is cancelled
 
 
 def test_freed_slot_in_a_city_without_the_filter_gets_the_newest_post():

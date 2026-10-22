@@ -231,21 +231,21 @@ def register(dp: MaxDispatcher) -> None:
 
         _urgent_processing.add(user_id)
         try:
-            from utils.post_sender import send_post
-            success = 0
-            for ch in channels:
-                try:
-                    ok = await send_post(bot, int(ch['channel_id']), post, signature=ch.get('signature'))
-                    if ok:
-                        success += 1
-                        db.mark_as_posted(post_id)
-                        db.add_to_history(post_id, ch['channel_id'])
-                except Exception as e:
-                    log.error(f"[URGENT] Ошибка публикации: {e}")
-
+            from scheduler.delivery import publish_now
+            # Та же доставка, что у плана: сверка, повторы, итог в базе (#81).
+            result = await publish_now(bot, post, [(ch['channel_id'], ch.get('signature')) for ch in channels],
+                                       folder_id=post['folder_id'])
+            if not (result["sent"] or result["retrying"]):
+                log.error(f"[URGENT] пост {post_id} не опубликован ни в один канал - остаётся в очереди")
+                await bot.answer_callback(cb_id, "Не удалось опубликовать, пост остался в очереди")
+                return
             db.set_urgent_status(post_id, 'published')
             dismissed = db.dismiss_duplicate_urgent(post_id)
-            notice = f"Опубликовано в {success} канал(ов)"
+            notice = f"Опубликовано в {len(result['sent'])} канал(ов)"
+            if result["retrying"]:
+                notice += f", ещё {len(result['retrying'])} - повтор в ближайшие минуты"
+            if result["failed"]:
+                notice += f", не удалось: {len(result['failed'])}"
             if dismissed:
                 notice += f", ещё {dismissed} дублей снято из очереди"
             await bot.answer_callback(cb_id, notice)

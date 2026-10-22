@@ -257,7 +257,6 @@ def test_plan_copies_the_formatting_with_the_text(monkeypatch):
     db.update_post_text(post["id"], LONG_TEXT, json.dumps(BOLD))
     db.set_ai_model(post["id"], "m")
     monkeypatch.setattr(aj, "get_bot", lambda: FakeBot())
-    monkeypatch.setattr(aj, "_last_planned_date", {})
     set_msk_now(monkeypatch, datetime(2026, 10, 7, 10, 30))
     asyncio.run(aj.run_autopilot_planner())
     slots = db.get_scheduled_by_folder(1)

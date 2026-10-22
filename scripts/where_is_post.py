@@ -34,7 +34,7 @@ def find_post(db_path, key: str) -> dict | None:
             SELECT p.id, p.post_id AS source_key, p.folder_id, p.source, p.parsed_at,
                    p.is_posted, p.ai_model, {reject} AS ai_reject_reason,
                    (SELECT MIN(s.scheduled_at) FROM scheduled_posts s
-                     WHERE s.post_id = p.id AND s.status = 'pending') AS slot
+                     WHERE s.post_id = p.id AND s.status IN ('pending', 'sending')) AS slot
             FROM posts p WHERE {'p.id' if by_id else 'p.post_id'} = ?""", (value,)).fetchone()
         if row:
             return {"where": "posts", **dict(row)}

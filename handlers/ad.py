@@ -39,7 +39,7 @@ import calendar
 import logging
 from datetime import date, datetime, timedelta
 
-from database import db
+from database import ORIGIN_ADMIN, ORIGIN_NOW, db
 from handlers._kb import CITY_COLUMNS, grid, is_admin, open_menu, short_city_name, show_main
 from max_api import (
     Markup,
@@ -436,38 +436,43 @@ async def _ask_hour(bot, chat_id: int, user_id: int) -> None:
 # ---------------------------------------------------------------------------
 
 async def _publish_now(bot, data: dict) -> tuple:
+    """Реклама "сейчас" - через ту же доставку, что у плана (#81): слот на
+    канал, повторы, сверка с каналом, итог в базе."""
+    from scheduler.delivery import deliver_new
     published, failed = [], []
-    attachments = ad_media.to_attachments(data["media"])
     for channel_id in data["channels"]:
         name = _channel_name(channel_id)
-        try:
-            await bot.send_message(
-                chat_id=int(channel_id),
-                text=compose_text(data["text"], data.get("markup"), _channel_signature(data, channel_id)),
-                attachments=attachments or None,
-            )
+        outcome = await deliver_new(bot, _add_ad_slot(data, channel_id, clock.utc_now(), ORIGIN_NOW))
+        if outcome["sent"]:
             published.append(name)
-        except Exception as e:
-            log.error(f"[AD] publish to {channel_id} ({name}) failed: {e}")
-            failed.append(f"{name} ({str(e)[:80]})")
+        elif outcome["status"] == "pending":
+            failed.append(f"{name} (не дошло, повтор в ближайшие минуты)")
+        else:
+            error = next(iter(outcome["errors"].values()), "")
+            log.error(f"[AD] publish to {channel_id} ({name}) failed: {error}")
+            failed.append(f"{name} ({str(error)[:80]})")
     return published, failed
 
 
+def _add_ad_slot(data: dict, channel_id, at_utc: datetime, origin: str) -> int:
+    return db.add_scheduled_post(
+        post_id=-1,                       # -1 = реклама, записи в posts нет
+        channel_ids=[channel_id],
+        scheduled_at=at_utc,
+        text=data["text"],
+        text_markup=dump_markup(data.get("markup")),
+        image_url=None,
+        signature=_channel_signature(data, channel_id),   # HTML подписи, собирается при отправке
+        is_ad=1,
+        folder_id=_channel_folder(channel_id),  # город самого канала: запись на канал
+        media_list=ad_media.dump(data["media"]),
+        origin=origin,
+    )
+
+
 def _schedule(data: dict, moment_msk: datetime) -> int:
-    media_json = ad_media.dump(data["media"])
     for channel_id in data["channels"]:
-        db.add_scheduled_post(
-            post_id=-1,                       # -1 = реклама, записи в posts нет
-            channel_ids=[channel_id],
-            scheduled_at=clock.msk_to_utc(moment_msk),
-            text=data["text"],
-            text_markup=dump_markup(data.get("markup")),
-            image_url=None,
-            signature=_channel_signature(data, channel_id),   # HTML подписи, собирается при отправке
-            is_ad=1,
-            folder_id=_channel_folder(channel_id),  # город самого канала: запись на канал
-            media_list=media_json,
-        )
+        _add_ad_slot(data, channel_id, clock.msk_to_utc(moment_msk), ORIGIN_ADMIN)
     return len(data["channels"])
 
 

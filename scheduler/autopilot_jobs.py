@@ -13,9 +13,6 @@ from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
 
 log = logging.getLogger(__name__)
 
-_plan_summary_date: str = ""
-_plan_cities: set = set()      # города, чей план вошёл в сводку за _plan_summary_date
-
 
 def _normalize_title(text: str) -> str:
     if not text:
@@ -25,8 +22,11 @@ def _normalize_title(text: str) -> str:
 
 NO_VERDICT_LIMIT = 3            # постов без вердикта подряд - и план дальше без модели
 PLAN_RETRY_MINUTES = 30         # план не добран из-за моделей - новая попытка через столько
-_plan_short: set = set()        # папки, чей последний план не добран из-за моделей
-_ai_down_noticed: dict = {}     # папка -> МСК-дата, когда админу уже сказали "ИИ-проверка недоступна"
+_RETRY_FORMAT = "%Y-%m-%d %H:%M"  # plan_state.retry_at - МСК, строкой: сравнивается как строка
+# Папки, чья текущая сборка плана не добрана из-за моделей. Живёт одну сборку
+# (build_autopilot_plan сбрасывает, run_autopilot_planner читает сразу после);
+# всё, что нужно между сборками и после перезапуска, - в базе (plan_state, #81).
+_plan_short: set = set()
 
 
 async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name: str,
@@ -194,10 +194,10 @@ async def build_autopilot_plan(folder_id: int):
             reason = ("ИИ-проверка сейчас недоступна, план доберётся при следующей попытке"
                       if models_down else f"Нет постов для плана на {date_str}.")
             # Пока модели лежат, план повторяется каждые PLAN_RETRY_MINUTES -
-            # сообщение об этом одно на город в день.
-            already_told = models_down and _ai_down_noticed.get(folder_id) == today_str
+            # сообщение об этом одно на город в день, и после перезапуска тоже.
+            already_told = models_down and db.get_plan_state(folder_id)["ai_down_told"] == today_str
             if models_down:
-                _ai_down_noticed[folder_id] = today_str
+                db.set_plan_state(folder_id, ai_down_told=today_str)
             if target_date == today_date and not already_told:
                 bot = get_bot()
                 if bot:
@@ -250,8 +250,9 @@ async def build_autopilot_plan(folder_id: int):
 
 
 async def send_morning_report(folder_id: int):
-    """Обновляет единую сводку плана для всех городов."""
-    global _plan_summary_date
+    """Обновляет единую сводку плана для всех городов. Города и посты
+    считаются по базе: ждущие слоты плана включённых городов. Раньше города
+    копились в памяти, и после перезапуска сводка показывала меньше (#81)."""
     if not admin_notices_enabled():
         return
 
@@ -267,25 +268,13 @@ async def send_morning_report(folder_id: int):
     if not bot:
         return
 
-    today = clock.msk_now().strftime("%Y-%m-%d")
-
-    if _plan_summary_date != today:
-        _plan_summary_date = today
-        _plan_cities.clear()
-
-    # Множество, не счётчик: повторная сборка того же города (кнопки,
-    # повтор недобранного плана, 14.10) не должна увеличивать "Городов".
-    _plan_cities.add(folder_id)
-
-    all_settings = db.get_all_autopilot_settings()
-    total_posts = sum(
-        len(db.get_scheduled_by_folder(s['folder_id']))
-        for s in all_settings if s['is_enabled']
-    )
+    enabled = {s['folder_id'] for s in db.get_all_autopilot_settings() if s['is_enabled']}
+    waiting = {fid: cnt for fid, cnt in db.get_scheduled_count_by_folder().items() if fid in enabled}
+    total_posts = sum(waiting.values())
 
     from max_api import btn_callback, inline_keyboard
     text = Markup("<b>План на сегодня</b>\n\nГородов: {}\nВсего постов: {}").format(
-        len(_plan_cities), total_posts)
+        len(waiting), total_posts)
     kb = inline_keyboard([[btn_callback("Подробнее", "menu_today")]])
 
     for user_id in ADMIN_IDS:
@@ -309,10 +298,6 @@ async def send_morning_report(folder_id: int):
             log.error(f"Ошибка сводки user={user_id}: {e}")
 
 
-_last_planned_date: dict = {}  # folder_id -> "YYYY-MM-DD" - за какой день план уже пытались строить
-_plan_retry_at: dict = {}      # folder_id -> МСК-время, раньше которого не повторять недобранный план
-
-
 async def run_autopilot_planner():
     """
     Джоба — каждую минуту проверяет время плана.
@@ -323,8 +308,14 @@ async def run_autopilot_planner():
     момент был занят долгой доклассификацией резерва, минута утекала и город
     оставался без плана до следующего дня, равенство больше не срабатывало.
     Теперь: current_time >= plan_time (наступило время или уже прошло) плюс
-    _last_planned_date не даёт пытаться строить план повторно в тот же день -
+    отметка "план за этот день уже строился" не даёт строить его повторно -
     попытка происходит один раз, но не обязательно ровно в нужную минуту.
+
+    22.10 (#81): отметка и время повтора недобранного плана - в базе
+    (plan_state), а не в памяти. Раньше перезапуск днём строил план всех
+    городов заново, а повтор недобранного наступал сразу. Отметка ставится
+    после сборки: процесс, остановленный посреди сборки, достроит план после
+    перезапуска (сборка заполняет только свободные слоты).
     """
     now_msk = clock.msk_now()
     current_time = now_msk.strftime("%H:%M")
@@ -336,11 +327,11 @@ async def run_autopilot_planner():
         plan_time = settings.get('plan_time')
         if not plan_time or current_time < plan_time:
             continue
-        if _last_planned_date.get(folder_id) == today_str:
+        state = db.get_plan_state(folder_id)
+        if state["attempted_date"] == today_str:
             continue
-        if _plan_retry_at.get(folder_id, now_msk) > now_msk:
+        if state["retry_at"] and state["retry_at"] > now_msk.strftime(_RETRY_FORMAT):
             continue
-        _last_planned_date[folder_id] = today_str
         try:
             await build_autopilot_plan(folder_id)
         except Exception as e:
@@ -348,12 +339,12 @@ async def run_autopilot_planner():
         if folder_id in _plan_short:
             # 14.10: модели не ответили, план не добран. Строится заново через
             # PLAN_RETRY_MINUTES - достраиваются только свободные слоты.
-            _last_planned_date.pop(folder_id, None)
-            _plan_retry_at[folder_id] = now_msk + timedelta(minutes=PLAN_RETRY_MINUTES)
+            retry_at = now_msk + timedelta(minutes=PLAN_RETRY_MINUTES)
+            db.set_plan_state(folder_id, attempted_date=None, retry_at=retry_at.strftime(_RETRY_FORMAT), short=1)
             log.warning(f"Автопилот папки {folder_id}: план не добран из-за ИИ-проверки, "
                         f"новая попытка через {PLAN_RETRY_MINUTES} мин")
         else:
-            _plan_retry_at.pop(folder_id, None)
+            db.set_plan_state(folder_id, attempted_date=today_str, retry_at=None, short=0)
 
 
 # --- Фоновая доливка пула проверенных постов (#23, 05.10) ---------------------

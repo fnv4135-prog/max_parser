@@ -180,55 +180,6 @@ def _log_review_timing(folder_id: int, slot_id, timing: dict, db_s: float, show_
 
 # ---------------------------------------------------------------------------
 
-async def _show_review_new(bot, chat_id: int, folder_id: int, index: int, date_str: str, cb_prefix: str = "ap") -> None:
-    """Отправляет новое сообщение с постом плана (используется после редактирования)."""
-    started = time.monotonic()
-    folder  = db.get_folder_by_id(folder_id)
-    fname   = folder['name'] if folder else f"Город #{folder_id}"
-    scheduled = db.get_scheduled_by_folder(folder_id, target_date=date_str)
-    if not scheduled:
-        await bot.send_message(
-            chat_id=chat_id,
-            text=f"{fname} — нет запланированных постов на эту дату.",
-            attachments=[inline_keyboard(_empty_kb(folder_id, cb_prefix))],
-        )
-        return
-    total = len(scheduled)
-    index = max(0, min(index, total - 1))
-    sch   = scheduled[index]
-
-    sched_time = sch['scheduled_at']
-    if isinstance(sched_time, str):
-        sched_time = datetime.strptime(sched_time[:16], "%Y-%m-%d %H:%M")
-    sched_msk = clock.to_msk(sched_time)
-    time_str  = sched_msk.strftime("%H:%M")
-
-    nav_text = _review_text(sch, fname, index, total, time_str)
-
-    post       = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
-    media_urls = []
-    if post:
-        from utils.post_sender import get_media_urls
-        media_urls = get_media_urls(post) or []
-
-    db_s = time.monotonic() - started
-    from utils.post_sender import send_with_media, upload_all_timed
-    kb_att = inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix))
-    uploaded = await upload_all_timed(bot, media_urls)
-
-    async def send(attachments):
-        return await bot.send_message(chat_id=chat_id, text=nav_text, attachments=attachments)
-
-    shown = time.monotonic()
-    resp, timing = await send_with_media(bot, media_urls, send, extra=[kb_att], uploaded=uploaded)
-    _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, False,
-                       time.monotonic() - started)
-    from state import user_main_msg_id
-    new_mid = message_id_of(resp)
-    if new_mid:
-        user_main_msg_id[chat_id] = new_mid
-
-
 def _review_text(sch: dict, fname: str, index: int, total: int, time_str: str) -> Markup:
     """Экран слота плана: текст слота с форматированием админа, первые 800
     символов, экранирован (#91, #92)."""
@@ -237,21 +188,38 @@ def _review_text(sch: dict, fname: str, index: int, total: int, time_str: str) -
                   max_visible=REVIEW_PREVIEW_CHARS)
 
 
-async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: str, cb_prefix: str = "ap") -> None:
+async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, date_str: str,
+                       cb_prefix: str = "ap", chat_id: int | None = None) -> None:
+    """Экран поста плана: правкой сообщения msg_mid или, если его нет (после
+    правки текста), новым сообщением в chat_id.
+
+    MAX не принял показ с медиа - пост показывается без них (fallback=yes в
+    [REVIEW_TIMING], #48). 22.10 (#81): раньше новое сообщение показывал
+    отдельный _show_review_new без этого запасного пути, и админ после правки
+    текста получал "Произошла ошибка" вместо плана."""
     started = time.monotonic()
     folder  = db.get_folder_by_id(folder_id)
     fname   = folder['name'] if folder else f"Город #{folder_id}"
 
+    async def show(text, attachments):
+        if msg_mid:
+            return await bot.edit_message(msg_mid, text, attachments=attachments)
+        resp = await bot.send_message(chat_id=chat_id, text=text, attachments=attachments)
+        new_mid = message_id_of(resp)
+        if new_mid:
+            from state import user_main_msg_id
+            user_main_msg_id[chat_id] = new_mid
+        return resp
+
+    if not msg_mid and not chat_id:
+        return
     scheduled = db.get_scheduled_by_folder(folder_id, target_date=date_str)
     if not scheduled:
-        if msg_mid:
-            try:
-                await bot.edit_message(
-                    msg_mid,
-                    f"{fname} — нет запланированных постов на эту дату.",
-                    attachments=[inline_keyboard(_empty_kb(folder_id, cb_prefix))],
-                )
-            except Exception: pass
+        try:
+            await show(f"{fname} — нет запланированных постов на эту дату.",
+                       [inline_keyboard(_empty_kb(folder_id, cb_prefix))])
+        except Exception as e:
+            log.warning(f"[REVIEW] экран пустого плана не показан: {e}")
         return
 
     total = len(scheduled)
@@ -278,21 +246,19 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str, date_str: 
     uploaded = await upload_all_timed(bot, media_urls)
     timing = uploaded[1]
 
-    async def edit(attachments):
-        return await bot.edit_message(msg_mid, nav_text, attachments=attachments)
+    async def with_media(attachments):
+        return await show(nav_text, attachments)
 
     shown, fallback = time.monotonic(), False
-    if msg_mid:
+    try:
+        _, timing = await send_with_media(bot, media_urls, with_media, extra=[kb_att], uploaded=uploaded)
+    except Exception as e:
+        fallback = True
+        log.warning(f"[REVIEW] показ с медиа не прошёл, показываю без них: {e}")
         try:
-            _, timing = await send_with_media(bot, media_urls, edit, extra=[kb_att], uploaded=uploaded)
-        except Exception as e:
-            # MAX не принял правку с медиа - показываем пост без них. Раньше это
-            # было молча, теперь видно в [REVIEW_TIMING] как fallback=yes (#48).
-            fallback = True
-            log.warning(f"[REVIEW] правка с медиа не прошла, показываю без них: {e}")
-            try:
-                await bot.edit_message(msg_mid, nav_text, attachments=[kb_att])
-            except Exception: pass
+            await show(nav_text, [kb_att])
+        except Exception as e2:
+            log.error(f"[REVIEW] план не показан и без медиа: {e2}")
     _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, fallback,
                        time.monotonic() - started)
 
@@ -342,7 +308,9 @@ AI_UNAVAILABLE = "Проверенных постов для замены нет
 
 def _slot_waiting(scheduled_id: int) -> bool:
     sch = db.get_scheduled_by_id(scheduled_id)
-    return bool(sch) and sch.get('status') == 'pending'
+    # Слот, ждущий повтора (attempts > 0), уже отправляется: пост мог дойти в
+    # часть каналов, менять и убирать его нельзя (#81).
+    return bool(sch) and sch.get('status') == 'pending' and not sch.get('attempts')
 
 
 async def _slot_already_sent(bot, cb_id, scheduled_id: int, folder_id: int, index: int,
@@ -828,8 +796,10 @@ def register(dp: MaxDispatcher) -> None:
         доступен только из ветки cb_replace 'нет кандидата', после явного
         подтверждения. 01.09: удаляет и сам пост через delete_post (тот же
         отпечаток на будущее, что и при обычной 'Заменить'), не только
-        освобождает слот - раньше mark_scheduled_done ничего не удалял из
-        posts, и текст мог тихо прийти повторно от другого источника."""
+        освобождает слот - раньше слот только помечался, а пост оставался в
+        posts, и текст мог тихо прийти повторно от другого источника.
+        22.10 (#81): слот убирается (cancelled) до удаления поста и только если
+        ещё ждёт; строка остаётся, чтобы план не занял это время снова."""
         user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         cb_id   = update.callback_id
@@ -844,12 +814,15 @@ def register(dp: MaxDispatcher) -> None:
             return
         old_scheduled = db.get_scheduled_by_id(scheduled_id)
         old_post_id = old_scheduled.get('post_id') if old_scheduled else None
+        if not db.cancel_scheduled(scheduled_id, reason="admin: deleted without replacement"):
+            await _slot_already_sent(bot, cb_id, scheduled_id, folder_id, index, update.message_id,
+                                     date_str, cb_prefix)
+            return
         if old_post_id:
             try:
                 db.delete_post(old_post_id, reason="slot_deleted")
             except Exception as e:
                 log.warning(f"cb_confirm_del_slot: не удалось удалить старый пост {old_post_id}: {e}")
-        db.mark_scheduled_done(scheduled_id)
         msg_mid = update.message_id
         await bot.answer_callback(cb_id, "Удалён")
         await _show_review(bot, folder_id, max(0, index - 1), msg_mid, date_str, cb_prefix)
@@ -1026,8 +999,5 @@ def register(dp: MaxDispatcher) -> None:
         if folder_id is not None:
             chat_id = update.chat_id or user_id
             date_str = data.get('date') or clock.msk_now().strftime("%Y-%m-%d")
-            try:
-                await _show_review_new(bot, chat_id, folder_id, index, date_str, cb_prefix)
-            except Exception as e:
-                log.error(f"[AP_FSM] Ошибка _show_review_new: {e}")
+            await _show_review(bot, folder_id, index, None, date_str, cb_prefix, chat_id=chat_id)
         return True

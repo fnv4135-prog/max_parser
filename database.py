@@ -49,6 +49,33 @@ ADMIN_REMOVAL_REASONS = ("replace", "slot_deleted")
 VIDEO_RETRY_HOURS = 24      # видео не скачалось: ещё одна попытка через сутки, потом всё (#88)
 _CHUNK = 500    # номеров в одном IN (...) - с большим запасом до лимита SQLite
 
+# Слот - публикация с жизненным циклом (#81, 22.10; принцип 8 ядра, bots-core
+# docs/architecture.md). Раньше было два состояния, и "отправлен" ставилось до
+# отправки: сбой MAX или перезапуск посреди отправки терял слот без следа.
+#   pending   - ждёт своего времени или повтора (next_try_at)
+#   sending   - отправляется сейчас (sending_at); найденный после перезапуска -
+#               сверяется с каналом (scheduler/delivery.py)
+#   sent      - дошёл (outcome: 'partial ...', если не во все каналы; 'replaced' -
+#               ушёл другой пост города, #112; 'found in channel' - найден сверкой)
+#   failed    - не дошёл: ошибка, которую повтор не исправит, или кончились попытки
+#   missed    - не отправлялся: опоздал дольше delivery.LATE_MINUTES (простой бота)
+#   cancelled - убран админом или освобождён (пост вышел в другом месте, замены
+#               нет); строка остаётся, чтобы план не занял это время снова
+SLOT_PENDING, SLOT_SENDING, SLOT_SENT = 'pending', 'sending', 'sent'
+SLOT_FAILED, SLOT_MISSED, SLOT_CANCELLED = 'failed', 'missed', 'cancelled'
+# Слот держит свой пост: пост не предлагается в "Заменить" и план, не чистится
+_HELD = "status IN ('pending', 'sending')"
+# origin - кто поставил слот:
+#   'plan'  - автопилот: план его пересобирает, битое фото меняет на другой
+#             пост города (#112);
+#   'admin' - админ на время: отложенный пост, реклама. План не трогает, но
+#             время занято. До #81 их не отличали, и "Пересобрать план"
+#             удалял отложенную рекламу города (ревью 22.10);
+#   'now'   - "Опубликовать" (срочные, /posts, реклама "сейчас"): уходит сразу,
+#             в план не входит.
+ORIGIN_PLAN, ORIGIN_ADMIN, ORIGIN_NOW = 'plan', 'admin', 'now'
+_TIMED = "origin IN ('plan', 'admin')"     # слот занимает время в плане города
+
 
 def _as_dt(value) -> datetime:
     """Время из базы (строка 'YYYY-MM-DD HH:MM:SS' или datetime) -> datetime UTC."""
@@ -289,6 +316,33 @@ class Database:
                 "ALTER TABLE scheduled_posts ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL")
         if 'media_list' not in columns:
             cursor.execute("ALTER TABLE scheduled_posts ADD COLUMN media_list TEXT")
+        # Жизненный цикл слота (#81, 22.10)
+        for column, ddl in (("origin", "TEXT DEFAULT 'plan'"), ("attempts", "INTEGER DEFAULT 0"),
+                            ("next_try_at", "TIMESTAMP"), ("sending_at", "TIMESTAMP"),
+                            ("sent_channels", "TEXT DEFAULT '[]'"), ("unknown_channels", "TEXT DEFAULT '[]'"),
+                            ("finished_at", "TIMESTAMP"), ("outcome", "TEXT")):
+            if column not in columns:
+                cursor.execute(f"ALTER TABLE scheduled_posts ADD COLUMN {column} {ddl}")
+        cursor.execute("UPDATE scheduled_posts SET status = 'sent' WHERE status = 'done'")
+        # Реклама - всегда слот админа. Старые отложенные посты от слотов
+        # автопилота не отличить: они остаются 'plan' (выкатка #81).
+        cursor.execute("UPDATE scheduled_posts SET origin = 'admin' WHERE is_ad = 1 AND origin = 'plan'")
+        # Состояние плана города - в базе, не в памяти процесса (#81, 22.10):
+        # перезапуск днём не строит план заново и не повторяет сообщения.
+        #   attempted_date - МСК-дата, за которую план уже пытались строить
+        #   retry_at       - МСК-время "YYYY-MM-DD HH:MM:SS", раньше которого не
+        #                    повторять недобранный план
+        #   short          - последняя сборка не добрана: модели не ответили
+        #   ai_down_told   - МСК-дата, когда админу сказали "ИИ-проверка недоступна"
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS plan_state (
+                folder_id INTEGER PRIMARY KEY,
+                attempted_date TEXT,
+                retry_at TEXT,
+                short INTEGER DEFAULT 0,
+                ai_down_told TEXT
+            )
+        """)
 
     def _migrate_initial_data(self, cursor):
         """Перенос существующих источников и каналов из config.py (если есть)"""
@@ -441,13 +495,17 @@ class Database:
         """Пост опубликован (откуда угодно -- Срочные, /posts, автопилот) -- если
         он висел в чьём-то будущем pending-слоте, освобождаем слот и подставляем
         туда другого кандидата того же города. Если замены не нашлось -- слот
-        удаляется целиком, не остаётся мёртвой записью с уже использованным
-        постом. Возвращает число обработанных слотов."""
+        убирается (cancelled), не остаётся ждущей записью с уже использованным
+        постом. Возвращает число обработанных слотов.
+        Только слоты автопилота, ещё не отправлявшиеся (#81): отложенный пост и
+        рекламу ставил админ - их пост и текст не меняются (иначе отложенный на
+        два канала пост после первого канала уходил во второй другим постом);
+        слот, ждущий повтора, мог уже дойти в часть каналов."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT id, folder_id FROM scheduled_posts
-                WHERE post_id = ? AND status = 'pending'
+                WHERE post_id = ? AND status = 'pending' AND origin = 'plan' AND attempts = 0
             """, (post_id,))
             rows = cursor.fetchall()
 
@@ -470,11 +528,9 @@ class Database:
                     text_markup=replacement.get('text_markup'),
                 )
             else:
-                with self.connect() as conn2:
-                    conn2.execute("DELETE FROM scheduled_posts WHERE id = ?", (scheduled_id,))
-                    conn2.commit()
+                self.cancel_scheduled(scheduled_id, reason="post published elsewhere, no replacement")
                 log.warning(f"[AUTOPILOT] Слот {scheduled_id} города {folder_id}: "
-                            f"пост {post_id} опубликован, замены не нашлось, слот удалён")
+                            f"пост {post_id} опубликован, замены не нашлось, слот убран")
             handled += 1
         return handled
 
@@ -528,7 +584,7 @@ class Database:
                 SELECT p.id, p.media_urls, p.folder_id FROM posts p
                 JOIN (
                     SELECT post_id, MIN(scheduled_at) AS slot FROM scheduled_posts
-                    WHERE status = 'pending' AND post_id IS NOT NULL AND COALESCE(is_ad, 0) = 0
+                    WHERE """ + _HELD + """ AND post_id IS NOT NULL AND COALESCE(is_ad, 0) = 0
                     GROUP BY post_id
                 ) s ON s.post_id = p.id
                 WHERE p.media_urls IS NOT NULL AND p.media_urls <> ''
@@ -546,7 +602,7 @@ class Database:
                   AND """ + _LONG_ENOUGH + """
                   AND p.id NOT IN (
                       SELECT post_id FROM scheduled_posts
-                      WHERE status = 'pending' AND post_id IS NOT NULL
+                      WHERE """ + _HELD + """ AND post_id IS NOT NULL
                   )
                 ORDER BY COALESCE(p.published_at, p.parsed_at) DESC, p.id DESC
             """, (f'-{POOL_FRESH_HOURS} hours',))
@@ -623,7 +679,7 @@ class Database:
                 WHERE is_posted = 0 AND parsed_at < datetime('now', '-7 days')
                 AND id NOT IN (
                     SELECT post_id FROM scheduled_posts
-                    WHERE status = 'pending' AND post_id IS NOT NULL
+                    WHERE """ + _HELD + """ AND post_id IS NOT NULL
                 )
                 RETURNING id, folder_id
             """).fetchall()
@@ -631,10 +687,10 @@ class Database:
             deleted_unread = len(rows)
             deleted_posts = deleted_posted + deleted_unread
 
-            # Удаляем завершённые scheduled_posts старше N дней
+            # Удаляем завершённые слоты старше N дней (ждущие и отправляющиеся - нет)
             cursor.execute("""
                 DELETE FROM scheduled_posts
-                WHERE status != 'pending'
+                WHERE status NOT IN ('pending', 'sending')
                 AND created_at < datetime('now', ?)
             """, (f'-{days} days',))
             deleted_scheduled = cursor.rowcount
@@ -662,7 +718,7 @@ class Database:
                     )
                     AND id NOT IN (
                         SELECT post_id FROM scheduled_posts
-                        WHERE status = 'pending' AND post_id IS NOT NULL
+                        WHERE """ + _HELD + """ AND post_id IS NOT NULL
                     )
                     RETURNING id, folder_id
                 """, (folder_id, source, folder_id, source)).fetchall()
@@ -709,7 +765,7 @@ class Database:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT image_url FROM scheduled_posts
-                WHERE status = 'pending'
+                WHERE """ + _HELD + """
                 AND image_url IS NOT NULL AND image_url != ''
             """)
             paths = {row[0] for row in cursor.fetchall()}
@@ -960,7 +1016,7 @@ class Database:
             placeholders = ','.join('?' * len(ids))
             cursor.execute(
                 f"SELECT DISTINCT post_id FROM scheduled_posts "
-                f"WHERE status='pending' AND post_id IN ({placeholders})",
+                f"WHERE {_HELD} AND post_id IN ({placeholders})",
                 ids
             )
             protected = {row[0] for row in cursor.fetchall()}
@@ -1508,7 +1564,7 @@ class Database:
                   AND """ + _LONG_ENOUGH + """
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
-                      WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+                      WHERE """ + _HELD + """ AND post_id IS NOT NULL AND folder_id = ?
                   )
             """, (folder_id, f'-{POOL_FRESH_HOURS} hours', folder_id))
             count = cursor.fetchone()[0]
@@ -1525,7 +1581,7 @@ class Database:
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
-                      WHERE status = 'pending' AND post_id IS NOT NULL
+                      WHERE """ + _HELD + """ AND post_id IS NOT NULL
                   )"""
 
     def count_unclassified_posts_for_autopilot(self, folder_id: int) -> int:
@@ -1570,7 +1626,7 @@ class Database:
                   AND (ai_reject_reason IS NULL OR ai_reject_reason = '')
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
-                      WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+                      WHERE """ + _HELD + """ AND post_id IS NOT NULL AND folder_id = ?
                   )
                 ORDER BY parsed_at DESC
                 LIMIT ?
@@ -1589,9 +1645,9 @@ class Database:
         return result
 
     def is_post_scheduled(self, post_id: int) -> bool:
-        """Пост стоит в ожидающем слоте плана."""
+        """Пост держит слот: ждёт отправки или отправляется."""
         with self.connect() as conn:
-            row = conn.execute("SELECT 1 FROM scheduled_posts WHERE post_id = ? AND status = 'pending' LIMIT 1",
+            row = conn.execute("SELECT 1 FROM scheduled_posts WHERE post_id = ? AND " + _HELD + " LIMIT 1",
                                (post_id,)).fetchone()
         return row is not None
 
@@ -1614,7 +1670,7 @@ class Database:
                   AND (? = 0 OR ai_model IS NOT NULL)
                   AND id NOT IN (
                       SELECT post_id FROM scheduled_posts
-                      WHERE status = 'pending' AND post_id IS NOT NULL AND folder_id = ?
+                      WHERE """ + _HELD + """ AND post_id IS NOT NULL AND folder_id = ?
                   )
                 ORDER BY (ai_model IS NULL) ASC, COALESCE(published_at, parsed_at) DESC
                 LIMIT ?
@@ -1634,7 +1690,9 @@ class Database:
 
     def update_scheduled_post(self, scheduled_id: int, post_id: int,
                                text: str, image_url: str, media_list, text_markup: str = None):
-        """Другой пост в слоте плана: текст и его разметка (#92) - вместе."""
+        """Другой пост в слоте плана: текст и его разметка (#92) - вместе.
+        Состояние не проверяется: зовут "Заменить" (после проверки, что слот
+        ждёт) и замена битого фото при отправке (#112, слот в sending)."""
         import json as _json
         with self.connect() as conn:
             cursor = conn.cursor()
@@ -1660,12 +1718,16 @@ class Database:
         return clock.msk_day_bounds_utc(day)
 
     def get_scheduled_slots_today(self, folder_id: int, target_date: str = None) -> List[str]:
-        """Возвращает занятые слоты (МСК) для города на указанную дату (или сегодня)."""
+        """Занятые слоты (МСК) города на дату (по умолчанию сегодня). Занят любой
+        слот плана этого дня, в каком бы состоянии он ни был: отправленный,
+        убранный админом, пропущенный (#81, 22.10). Раньше считались только
+        ждущие, и после перезапуска днём план заполнял снова и отправленные, и
+        удалённые админом слоты."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT scheduled_at FROM scheduled_posts
-                WHERE folder_id = ? AND status = 'pending'
+                WHERE folder_id = ? AND """ + _TIMED + """
                 AND datetime(scheduled_at) >= ? AND datetime(scheduled_at) < ?
             """, (folder_id, *self._msk_day(target_date)))
             rows = cursor.fetchall()
@@ -1679,12 +1741,13 @@ class Database:
         return slots
 
     def get_scheduled_times_today(self, folder_id: int, target_date: str = None) -> list:
-        """Полные datetime UTC уже занятых pending-постов для города на указанную дату."""
+        """Полные datetime UTC занятых слотов плана города на дату (как
+        get_scheduled_slots_today: любое состояние)."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT scheduled_at FROM scheduled_posts
-                WHERE folder_id = ? AND status = 'pending'
+                WHERE folder_id = ? AND """ + _TIMED + """
                 AND datetime(scheduled_at) >= ? AND datetime(scheduled_at) < ?
             """, (folder_id, *self._msk_day(target_date)))
             rows = cursor.fetchall()
@@ -1929,122 +1992,193 @@ class Database:
                 channel = None
         return channel
 
-    # ==================== ОТЛОЖЕННЫЕ ПОСТЫ ====================
+    # ==================== ОТЛОЖЕННЫЕ ПОСТЫ (слоты) ====================
     def add_scheduled_post(self, post_id: int, channel_ids: List[str],
                            scheduled_at: datetime, text: str = None,
                            image_url: str = None, video_url: str = None,
                            signature: str = None, is_ad: int = 0,
                            folder_id: int = None, media_list: str = None,
-                           text_markup: str = None) -> int:
+                           text_markup: str = None, origin: str = ORIGIN_PLAN) -> int:
         """text - простой текст, text_markup - разметка MAX к нему (JSON) или
-        None; HTML собирается при отправке (utils/message_text.py, #92)."""
+        None; HTML собирается при отправке (utils/message_text.py, #92).
+        origin - см. ORIGIN_PLAN / ORIGIN_NOW."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT INTO scheduled_posts
                 (post_id, channel_ids, scheduled_at, text, image_url, video_url, signature, is_ad, folder_id,
-                 media_list, text_markup)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (post_id, json.dumps(channel_ids), scheduled_at, text, image_url, video_url, signature, is_ad, folder_id,
-                  media_list, text_markup))
+                 media_list, text_markup, origin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (post_id, json.dumps(channel_ids), scheduled_at, text, image_url, video_url, signature, is_ad,
+                  folder_id, media_list, text_markup, origin))
             scheduled_id = cursor.lastrowid
             conn.commit()
         return scheduled_id
 
-    def get_pending_scheduled(self) -> List[Dict]:
-        """Получить посты, время которых уже наступило (для отправки)"""
+    @staticmethod
+    def _slot_rows(cursor) -> List[Dict]:
+        columns = [desc[0] for desc in cursor.description]
+        slots = []
+        for row in cursor.fetchall():
+            slot = dict(zip(columns, row))
+            slot['channel_ids'] = json.loads(slot['channel_ids'])
+            for key in ('sent_channels', 'unknown_channels'):
+                if key in slot:
+                    slot[key] = json.loads(slot[key] or '[]')
+            slots.append(slot)
+        return slots
+
+    def get_due_slots(self, now: datetime) -> List[Dict]:
+        """Слоты, которым пора уходить: время наступило, повтор (next_try_at) тоже."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                SELECT * FROM scheduled_posts 
+                SELECT * FROM scheduled_posts
                 WHERE status = 'pending' AND scheduled_at <= ?
-            ''', (clock.utc_now(),))
-            columns = [desc[0] for desc in cursor.description]
-            posts = []
-            for row in cursor.fetchall():
-                post = dict(zip(columns, row))
-                post['channel_ids'] = json.loads(post['channel_ids'])
-                posts.append(post)
-        return posts
+                  AND (next_try_at IS NULL OR next_try_at <= ?)
+                ORDER BY scheduled_at ASC, id ASC
+            ''', (now, now))
+            return self._slot_rows(cursor)
+
+    def get_sending_slots(self) -> List[Dict]:
+        """Слоты в состоянии "отправляется" (в том числе брошенные прошлым процессом)."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM scheduled_posts WHERE status = 'sending' ORDER BY id")
+            return self._slot_rows(cursor)
+
+    def claim_slot(self, scheduled_id: int, now: datetime) -> bool:
+        """Слот забирается на отправку одной операцией: pending -> sending.
+        False - слот уже не ждёт (отправляется, отправлен или убран): не слать.
+        Список слотов доставка читает заранее, а шлёт по одному с await между
+        ними: за это время админ может нажать "Заменить" или "Удалить" (13.10)."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE scheduled_posts SET status = 'sending', sending_at = ? "
+                           "WHERE id = ? AND status = 'pending'", (now, scheduled_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def mark_slot_channel(self, scheduled_id: int, channel_id: str) -> None:
+        """Пост дошёл в канал слота: повтор пойдёт только в остальные."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            row = cursor.execute("SELECT sent_channels FROM scheduled_posts WHERE id = ?",
+                                 (scheduled_id,)).fetchone()
+            sent = json.loads(row[0] or '[]') if row else []
+            if str(channel_id) not in sent:
+                sent.append(str(channel_id))
+            cursor.execute("UPDATE scheduled_posts SET sent_channels = ? WHERE id = ?",
+                           (json.dumps(sent), scheduled_id))
+            conn.commit()
+
+    def finish_slot(self, scheduled_id: int, status: str, outcome: str = "") -> bool:
+        """sending -> sent / failed: итог отправки."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE scheduled_posts SET status = ?, outcome = ?, finished_at = ? "
+                           "WHERE id = ? AND status = 'sending'",
+                           (status, outcome or None, clock.utc_now(), scheduled_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def retry_slot(self, scheduled_id: int, next_try_at: datetime, outcome: str,
+                   unknown_channels: list = ()) -> bool:
+        """sending -> pending: попытка не удалась, следующая - в next_try_at.
+        unknown_channels - каналы, где исход неизвестен (срок, обрыв, 5xx: MAX
+        мог создать сообщение) - перед повтором их сверяют с каналом."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE scheduled_posts SET status = 'pending', attempts = attempts + 1, "
+                           "next_try_at = ?, outcome = ?, unknown_channels = ? WHERE id = ? AND status = 'sending'",
+                           (next_try_at, outcome, json.dumps([str(c) for c in unknown_channels]), scheduled_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def miss_slot(self, scheduled_id: int, outcome: str) -> bool:
+        """pending -> missed: слот опоздал (простой бота) и не отправляется."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE scheduled_posts SET status = 'missed', outcome = ?, finished_at = ? "
+                           "WHERE id = ? AND status = 'pending'", (outcome, clock.utc_now(), scheduled_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def cancel_scheduled(self, scheduled_id: int, reason: str = "admin") -> bool:
+        """pending -> cancelled: слот убран. Строка остаётся - план не займёт это
+        время снова (#81, 22.10). False - слот уже не ждёт: отправляется, ушёл
+        или ждёт повтора (attempts > 0: пост мог уже дойти в часть каналов)."""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE scheduled_posts SET status = 'cancelled', outcome = ?, finished_at = ? "
+                           "WHERE id = ? AND status = 'pending' AND attempts = 0",
+                           (reason, clock.utc_now(), scheduled_id))
+            conn.commit()
+            return cursor.rowcount == 1
 
     def get_all_scheduled(self) -> List[Dict]:
-        """Получить ВСЕ запланированные посты (для показа пользователю)"""
+        """Ждущие слоты плана всех городов (для показа админу)."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                SELECT * FROM scheduled_posts 
-                WHERE status = 'pending'
+                SELECT * FROM scheduled_posts
+                WHERE status = 'pending' AND ''' + _TIMED + '''
                 ORDER BY scheduled_at ASC
             ''')
-            columns = [desc[0] for desc in cursor.description]
-            posts = []
-            for row in cursor.fetchall():
-                post = dict(zip(columns, row))
-                post['channel_ids'] = json.loads(post['channel_ids'])
-                posts.append(post)
-        return posts
+            return self._slot_rows(cursor)
 
     def get_scheduled_by_folder(self, folder_id: int, target_date: str = None) -> List[Dict]:
-        """Получить запланированные посты для конкретного города, опционально за дату (МСК)."""
+        """Ждущие слоты плана города, опционально за дату (МСК)."""
         with self.connect() as conn:
             cursor = conn.cursor()
             if target_date:
                 cursor.execute('''
                     SELECT * FROM scheduled_posts
-                    WHERE status = 'pending' AND folder_id = ?
+                    WHERE status = 'pending' AND ''' + _TIMED + ''' AND folder_id = ?
                     AND datetime(scheduled_at) >= ? AND datetime(scheduled_at) < ?
                     ORDER BY scheduled_at ASC
                 ''', (folder_id, *self._msk_day(target_date)))
             else:
                 cursor.execute('''
                     SELECT * FROM scheduled_posts
-                    WHERE status = 'pending' AND folder_id = ?
+                    WHERE status = 'pending' AND ''' + _TIMED + ''' AND folder_id = ?
                     ORDER BY scheduled_at ASC
                 ''', (folder_id,))
-            columns = [desc[0] for desc in cursor.description]
-            posts = []
-            for row in cursor.fetchall():
-                post = dict(zip(columns, row))
-                post['channel_ids'] = json.loads(post['channel_ids'])
-                posts.append(post)
-        return posts
+            return self._slot_rows(cursor)
 
     def get_scheduled_count_by_folder(self) -> Dict[int, int]:
-        """Получить количество запланированных постов по городам"""
+        """Сколько ждущих слотов плана у каждого города."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                SELECT folder_id, COUNT(*) as cnt 
-                FROM scheduled_posts 
-                WHERE status = 'pending'
+                SELECT folder_id, COUNT(*) as cnt
+                FROM scheduled_posts
+                WHERE status = 'pending' AND ''' + _TIMED + '''
                 GROUP BY folder_id
             ''')
             result = {row[0]: row[1] for row in cursor.fetchall()}
         return result
 
-    def claim_scheduled(self, scheduled_id: int) -> bool:
-        """Отправка плана забирает слот: pending -> done одной операцией.
-        False - слот уже не ждёт (отправлен или удалён) - не отправлять.
-        Список слотов check_scheduled_posts читает заранее, а шлёт по одному
-        с await между ними: за это время админ может нажать "Заменить" или
-        "Удалить" на ещё не отправленном слоте (13.10)."""
+    # ==================== СОСТОЯНИЕ ПЛАНА ====================
+    def get_plan_state(self, folder_id: int) -> Dict:
+        """Состояние плана города (см. _migrate_scheduled_posts, plan_state)."""
         with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("UPDATE scheduled_posts SET status = 'done' WHERE id = ? AND status = 'pending'",
-                           (scheduled_id,))
-            conn.commit()
-            return cursor.rowcount == 1
+            row = conn.execute("SELECT attempted_date, retry_at, short, ai_down_told FROM plan_state "
+                               "WHERE folder_id = ?", (folder_id,)).fetchone()
+        keys = ("attempted_date", "retry_at", "short", "ai_down_told")
+        return dict(zip(keys, row)) if row else dict.fromkeys(keys)
 
-    def mark_scheduled_done(self, scheduled_id: int):
+    def set_plan_state(self, folder_id: int, **fields) -> None:
+        """Пишет переданные поля состояния плана города (None стирает поле)."""
+        allowed = {"attempted_date", "retry_at", "short", "ai_down_told"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"plan_state: нет полей {sorted(unknown)}")
         with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("UPDATE scheduled_posts SET status = 'done' WHERE id = ?", (scheduled_id,))
-            conn.commit()
-
-    def cancel_scheduled(self, scheduled_id: int):
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM scheduled_posts WHERE id = ?", (scheduled_id,))
+            conn.execute("INSERT OR IGNORE INTO plan_state (folder_id) VALUES (?)", (folder_id,))
+            for name, value in fields.items():
+                conn.execute(f"UPDATE plan_state SET {name} = ? WHERE folder_id = ?", (value, folder_id))
             conn.commit()
 
     def delete_post(self, post_id: int, *, reason: str) -> None:
@@ -2106,18 +2240,22 @@ class Database:
             columns = [desc[0] for desc in cursor.description]
             post = dict(zip(columns, row))
             post['channel_ids'] = json.loads(post['channel_ids'])
+            post['sent_channels'] = json.loads(post.get('sent_channels') or '[]')
+            post['unknown_channels'] = json.loads(post.get('unknown_channels') or '[]')
             return post
         return None
 
-    def update_scheduled_time(self, scheduled_id: int, new_time: datetime):
-        """Обновить время отложенного поста"""
+    def update_scheduled_time(self, scheduled_id: int, new_time: datetime) -> bool:
+        """Новое время отложенного поста. Только у ждущего: у отправляющегося по
+        времени слота сверка ищет пост в канале (#81). False - слот уже не ждёт."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "UPDATE scheduled_posts SET scheduled_at = ? WHERE id = ?",
+                "UPDATE scheduled_posts SET scheduled_at = ? WHERE id = ? AND status = 'pending' AND attempts = 0",
                 (new_time, scheduled_id)
             )
             conn.commit()
+            return cursor.rowcount == 1
 
     # ==================== ИСТОРИЯ ====================
     def add_to_history(self, post_id: int, channel_id: str, message_id: int = None):
@@ -2289,9 +2427,15 @@ class Database:
     # db.get_conn() мимо слоя базы). Перенесены сюда без изменений SQL (#19).
 
     def delete_pending_scheduled(self, folder_id: int) -> None:
-        """Удаляет ещё не опубликованные слоты плана города (пересборка плана)."""
+        """Пересборка плана: удаляет ждущие слоты автопилота города и его будущие
+        убранные - админ просит новый план, и время, которое он раньше убрал,
+        снова свободно. Не трогаются: слоты админа (отложенные, реклама),
+        отправляющиеся, ждущие повтора (пост мог дойти в часть каналов) и
+        прошедшие."""
         with self.connect() as conn:
-            conn.execute("DELETE FROM scheduled_posts WHERE folder_id=? AND status='pending'", (folder_id,))
+            conn.execute("DELETE FROM scheduled_posts WHERE folder_id = ? AND origin = 'plan' AND "
+                         "((status = 'pending' AND attempts = 0) OR (status = 'cancelled' AND scheduled_at > ?))",
+                         (folder_id, clock.utc_now()))
             conn.commit()
 
     def referenced_media_files(self) -> set:
@@ -2317,7 +2461,7 @@ class Database:
 
         with self.connect() as conn:
             for query in ("SELECT image_url, media_urls FROM posts",
-                          "SELECT image_url, media_list FROM scheduled_posts WHERE status = 'pending'"):
+                          "SELECT image_url, media_list FROM scheduled_posts WHERE " + _HELD):
                 for row in conn.execute(query):
                     for value in row:
                         collect(value)

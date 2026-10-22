@@ -26,6 +26,7 @@ import pytest
 sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import scheduler.jobs as jobs  # noqa: E402
+import scheduler.delivery as delivery  # noqa: E402
 from database import db  # noqa: E402
 from fakes import FakeBot  # noqa: E402
 from max_api import MaxAPIError, MaxNetworkError  # noqa: E402
@@ -129,7 +130,7 @@ def test_one_off_download_failure_is_retried_and_the_post_stays(monkeypatch, cap
 
     assert sent_posts(bot) == ["first"]
     assert db.get_post_by_id(first)["is_posted"] == 1
-    assert slot_post_id(sid) == (first, "done")
+    assert slot_post_id(sid) == (first, "sent")
     assert not db.get_post_by_id(spare)["is_posted"]
     assert any("[MEDIA_RETRY]" in r.getMessage() for r in caplog.records)
 
@@ -162,7 +163,7 @@ def test_post_with_a_broken_photo_is_replaced_by_the_next_post_of_the_city(monke
     run_due(monkeypatch, bot)
 
     assert sent_posts(bot) == ["newest"]                    # the one "Заменить" would give
-    assert slot_post_id(sid) == (newest, "done")
+    assert slot_post_id(sid) == (newest, "sent")
     assert db.get_post_by_id(newest)["is_posted"] == 1
     assert not exists(broken) and deletion_reason(broken) == "broken_media"
     assert not db.get_post_by_id(older)["is_posted"]
@@ -203,8 +204,8 @@ def test_three_broken_replacements_and_nothing_is_deleted(monkeypatch, caplog):
         assert exists(ids[k]) and not db.get_post_by_id(ids[k])["is_posted"]
     refused = [c[2].split()[1] for c in bot.calls if c[0] == "refused"]
     assert refused == ["broken", "broken", "r1", "r1", "r2", "r2", "r3", "r3"]   # each retried once, r4 not tried
-    assert slot_post_id(sid) == (ids["broken"], "done")
-    assert any("слот в плане потерян" in r.getMessage() for r in caplog.records)
+    assert slot_post_id(sid) == (ids["broken"], "failed")
+    assert any("НЕ ДОСТАВЛЕН" in r.getMessage() for r in caplog.records)
 
 
 def test_broken_posts_are_deleted_once_another_post_went_through(monkeypatch):
@@ -217,7 +218,7 @@ def test_broken_posts_are_deleted_once_another_post_went_through(monkeypatch):
     run_due(monkeypatch, bot)
 
     assert sent_posts(bot) == ["r2"]
-    assert slot_post_id(sid) == (r2, "done")
+    assert slot_post_id(sid) == (r2, "sent")
     assert deletion_reason(broken) == "broken_media"
     assert deletion_reason(r1) == "broken_media"
 
@@ -333,13 +334,13 @@ def test_ad_is_never_replaced(monkeypatch):
     async def refuse(*a, **k):
         raise MaxAPIError("proto.payload", "Failed to upload image", 400)
 
-    monkeypatch.setattr(jobs, "_send_scheduled_ad", refuse)
+    monkeypatch.setattr(delivery, "_send_scheduled_ad", refuse)
     bot = FakeBot()
     run_due(monkeypatch, bot)
 
     assert bot.sends_to(CHANNEL) == []
     assert not db.get_post_by_id(spare)["is_posted"]
-    assert slot_post_id(sid) == (None, "done")
+    assert slot_post_id(sid) == (None, "failed")
 
 
 def test_slot_keeps_the_formatting_of_the_replacement(monkeypatch):
@@ -517,7 +518,7 @@ def test_broken_post_is_gone_before_the_replacement_frees_other_slots(monkeypatc
     monkeypatch.setattr(db, "get_posts_for_replacement", fetched_before_the_admin)
     run_due(monkeypatch, FakeBot(broken_photos={photo_url("broken"): BROKEN}))
 
-    assert slot_post_id(sid) == (spare, "done")
+    assert slot_post_id(sid) == (spare, "sent")
     assert deletion_reason(broken) == "broken_media"
     assert slot_post_id(later) is None or slot_post_id(later)[0] != broken
 

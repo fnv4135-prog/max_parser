@@ -300,11 +300,14 @@ def register(dp: MaxDispatcher) -> None:
         sched_id = int(payload.split("|")[1])
         msg_mid  = update.message_id
 
-        db.cancel_scheduled(sched_id)
+        removed = db.cancel_scheduled(sched_id)
         user_editing_scheduled_id.pop(user_id, None)
 
         if msg_mid:
-            try: await bot.edit_message(msg_mid, "✅ Пост удалён из расписания.")
+            # Слот мог уйти, пока админ подтверждал: тогда пост уже в канале (#81).
+            text = ("✅ Пост удалён из расписания." if removed
+                    else "⚠️ Пост уже отправлен или отправляется - из расписания не удалён.")
+            try: await bot.edit_message(msg_mid, text)
             except Exception: pass
             delete_message_later(bot, msg_mid, delay=3)
         await bot.answer_callback(cb_id)
@@ -403,8 +406,9 @@ def register(dp: MaxDispatcher) -> None:
         sched_id = user_editing_scheduled_id.pop(user_id, None)
         clear_state(user_id)
 
-        if sched_id:
-            db.update_scheduled_time(sched_id, clock.msk_to_utc(new_time_msk))
+        if sched_id and not db.update_scheduled_time(sched_id, clock.msk_to_utc(new_time_msk)):
+            msg = "⚠️ Пост уже отправлен, отправляется или удалён - время не изменено."
+        elif sched_id:
             msg = f"✅ Время изменено на {new_time_msk.strftime('%Y-%m-%d %H:%M')} (МСК)"
         else:
             msg = "❌ Ошибка: пост не найден в памяти"

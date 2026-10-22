@@ -1,15 +1,15 @@
 """"Заменить" and "Удалить" on a slot that already went to the channel (13.10).
 
 The admin looks at the plan, the slot's time comes, check_scheduled_posts
-sends it and marks it done, and then the admin presses "Заменить" on the
+sends it and marks it sent, and then the admin presses "Заменить" on the
 screen that still shows it. Before, the published post was deleted
-(reason replace) and the done slot pointed to a post that never went out. The
+(reason replace) and the sent slot pointed to a post that never went out. The
 same with "Удалить" after "Нет подходящих постов", and an edited text went
 nowhere without a word. Now they answer that the post is no longer in the plan
 and show the plan without it. "Заменить" checks again
 right before the write: the model may take a minute, and the slot can go out
 while it thinks. The other side: check_scheduled_posts reads the due slots
-first and sends them one by one, so it claims each slot (pending -> done in
+first and sends them one by one, so it claims each slot (pending -> sending in
 one statement) and reads it again right before sending it.
 
 Also #81: the AI filter without a verdict no longer logs "пропускаем без
@@ -90,7 +90,8 @@ def slot(post_id, folder_id=CHELYABINSK):
 
 def sent_out(sid):
     """check_scheduled_posts has sent the slot."""
-    db.mark_scheduled_done(sid)
+    assert db.claim_slot(sid, datetime(2030, 1, 1, 9, 0))
+    assert db.finish_slot(sid, "sent")
     db.mark_as_posted(db.get_scheduled_by_id(sid)["post_id"])
 
 
@@ -183,7 +184,7 @@ def test_delete_without_replacement_on_a_waiting_slot_still_works(admin, model):
     admin.press(f"confirm_del_slot|{sid}|{CHELYABINSK}|0|{DAY}")
 
     assert db.get_post_by_id(planned) is None
-    assert db.get_scheduled_by_id(sid)["status"] == "done"
+    assert db.get_scheduled_by_id(sid)["status"] == "cancelled"     # the row stays: the plan won't refill it
 
 
 def test_delete_from_the_today_screen_returns_to_the_today_screen(admin, model):
@@ -279,7 +280,7 @@ def test_slot_replaced_while_an_earlier_slot_is_being_sent(admin, model, monkeyp
     assert len(sent) == 2 and "first" in sent[0] and "spare" in sent[1], sent
     assert db.get_scheduled_by_id(b)["post_id"] == spare
     assert db.get_post_by_id(spare)["is_posted"] == 1
-    assert db.get_scheduled_by_id(a)["status"] == "done"
+    assert db.get_scheduled_by_id(a)["status"] == "sent"
 
 
 def test_slot_deleted_while_an_earlier_slot_is_being_sent(admin, model, monkeypatch):
