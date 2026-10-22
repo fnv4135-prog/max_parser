@@ -24,7 +24,14 @@ Traceback (most recent call last):
 2026-10-21 09:04:00,001 [WARNING] max_api: [MAX_DELAY] message_callback пришло через 5.5 с после создания (user=7)
 2026-10-21 09:05:00,001 [WARNING] max_api: [MAX_DELAY] message_callback пришло через 12.0 с после создания (user=7)
 2026-10-21 09:06:00,001 [INFO] parsers.vk: VK готово. Добавлено: 3
-2026-10-21 09:07:00,001 [INFO] parsers.tg: TG готово. Добавлено: 1
+2026-10-21 09:07:00,001 [INFO] parsers.tg_parser: Telegram готово. Добавлено: 1
+2026-10-21 09:07:30,001 [WARNING] apscheduler.scheduler: Execution of job "parse_telegram_and_save (trigger: cron[minute='30'], next run at: 2026-10-21 10:30:00 UTC)" skipped: maximum number of running instances reached (1)
+2026-10-21 09:07:40,001 [ERROR] max_api: [MAX] Исключение в хэндлере (message_callback): TimeoutError: 
+Traceback (most recent call last):
+  File "/root/bots/max_parser/max_api/dispatcher.py", line 86, in _dispatch
+  File "/root/bots/max_parser/handlers/autopilot.py", line 712, in cb_review
+  File "/root/bots/max_parser/venv/lib/python3.12/site-packages/aiohttp/client.py", line 1, in _request
+TimeoutError
 2026-10-21 09:08:00,001 [WARNING] utils.ai_filter: [AI_FALLBACK] gemini: timeout; проверяет qwen
 """
 
@@ -45,6 +52,11 @@ def test_report_shows_what_the_owner_needs(tmp_path):
     db.miss_slot(missed, "late: due 2026-10-21 11:00")
     db.add_post(post_id="vk_-1_1", source="vk", title="t", text="Новость\nПодписывайтесь на канал @gorod_news",
                 url="u", author="a", folder_id=folder)
+    for key, reason in (("vk_-1_2", "[фон] реклама: продаёт роллы"), ("vk_-1_3", "[план] чужой регион: Пермь")):
+        db.add_post(post_id=key, source="vk", title="t", text="Пост", url="u", author="a", folder_id=folder)
+        pid = db.get_post_by_source_id(key)["id"]
+        db.set_ai_model(pid, "m")
+        db.set_ai_reject_reason(pid, reason)
     logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "bot.log").write_text(LOG, encoding="utf-8")
@@ -52,15 +64,19 @@ def test_report_shows_what_the_owner_needs(tmp_path):
     text = daily_check.report(db_file, logs, 24, NOW)
 
     assert "старты бота: 1 (10-21 09:00)" in text                      # 05:00 is outside the 24 h
-    assert "ERROR и CRITICAL: 2" in text
+    assert "ERROR и CRITICAL: 3" in text
     assert "     2  [SCHED] пост id=N НЕ ДОСТАВЛЕН" in text             # the same error, counted together
+    assert "TimeoutError:  <- handlers/autopilot.py:712 cb_review" in text    # where in our code it broke
+    assert "пропусков задач (предыдущая не кончилась): parse_telegram_and_save 1" in text
     assert "автопилот: failed 1, missed 1, sent 1" in text
     assert f"#{failed} 10-21 10:00 Город failed" in text and "MaxNetworkError: down" in text
     assert f"#{missed} 10-21 11:00 Город missed" in text
     assert "[SCHED_RETRY] 1" in text
-    assert "2 раз дольше 2 с, самая долгая 12.0 с" in text
-    assert "циклов: TG 1, VK 1" in text
+    assert "2 раз дольше 2 с, медиана 12.0 с, самая долгая 12.0 с" in text
+    assert "сбитые часы" not in text                                     # too few to tell
+    assert "циклов: Telegram 1, VK 1" in text
     assert "[AI_FALLBACK]: 1" in text
+    assert "отказ   2 (реклама 1, чужой регион 1)" in text
     assert "подписаться: 1" in text and "@имя: 1" in text
     assert f"#{missed} 10-21 11:00 Город missed попыток 0" in text
 
@@ -76,3 +92,15 @@ def test_report_on_a_quiet_day(tmp_path):
     Database(str(db_file))
     text = daily_check.report(db_file, tmp_path, 24, NOW)
     assert "слотов нет" in text and "не было" in text and "ERROR и CRITICAL: 0" in text
+
+
+def test_the_same_delay_everywhere_points_at_the_clock():
+    records = [("2026-10-22 14:00:00", "WARNING", "max_api",
+                f"[MAX_DELAY] message_callback пришло через {200 + i / 10:.1f} с после создания (user=7)")
+               for i in range(12)]
+    text = "\n".join(daily_check.section_delay(records))
+    assert "медиана 200.6 с" in text and "сбитые часы" in text
+    real = [(r[0], r[1], r[2], r[3].replace("через 200", f"через {3 + 17 * i}")) for i, r in enumerate(records)]
+    assert "сбитые часы" not in "\n".join(daily_check.section_delay(real))
+    few = records[:3]                                                   # three equal ones prove nothing yet
+    assert "сбитые часы" not in "\n".join(daily_check.section_delay(few))
