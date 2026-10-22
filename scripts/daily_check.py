@@ -1,0 +1,226 @@
+"""Ежедневная проверка бота: всё, что владелец смотрит раз в день, одним запуском (#81).
+
+    cd /root/bots/max_parser && venv/bin/python scripts/daily_check.py        # последние 24 ч
+    cd /root/bots/max_parser && venv/bin/python scripts/daily_check.py 48     # последние 48 ч
+
+Разделы:
+  1. Перезапуски и ошибки: старты бота, ERROR и CRITICAL по видам, WARNING по меткам.
+  2. Доставка: слоты за период по состоянию; не доставленные, пропущенные и
+     частичные - с причиной; повторы, сверки с каналом, продолжения после
+     перезапуска. Админам об этом не сообщается - это зона владельца.
+  3. Задержка событий MAX ([MAX_DELAY]): сколько и самая долгая.
+  4. Сбор: циклы VK и Telegram, зависания цикла, предохранители.
+  5. ИИ-фильтр по городам: постов, проверено, отказов (реклама, чужой регион),
+     запасная модель.
+  6. Очистка: строки с признаками мусора в текстах новых постов (ежемесячная
+     проверка - bots-core/docs/maintenance.md; здесь - чтобы не ждать месяц).
+
+Только чтение: база открывается mode=ro, логи читаются. Исключение из правила
+"весь SQL в database.py" - то же, что у where_is_post.py: импорт database.py
+запускает миграции на живой базе. Время - UTC, как в базе и в логе.
+"""
+import gzip
+import os
+import re
+import sqlite3
+import sys
+from collections import Counter
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from utils import clock  # noqa: E402  (только часы: база не открывается)
+
+DB_PATH = ROOT / "data" / "news.db"
+LOG_DIR = ROOT / "logs"
+
+LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ \[(\w+)\] ([\w.]+): (.*)$")
+TAG = re.compile(r"\[([A-Z_]{3,}(?: [A-Z]+)?)\]")
+JUNK = {
+    "адрес": r"https?://|t\.me/|max\.ru/|vk\.(?:com|ru|cc|me)/",
+    "@имя": r"(?<!\w)@\w{3,}",
+    "подписаться": r"(?i)подпис(?:ывайтесь|аться на|ывайся|ку на)|подпишись|подпишитесь",
+    "предложка": r"(?i)предложк",
+    "мы в MAX/TG": r"(?i)мы (?:есть )?в (?:max|макс|мах|тг|telegram|телеграм)",
+    "следите за": r"(?i)следите за (?:новостями|нами|нашими)",
+}
+SHOW = 5          # примеров на строку отчёта
+
+
+def log_files(log_dir: Path, hours: float) -> list:
+    """Файлы лога за промежуток, от старых к новым. Ротация - в 00:00 UTC:
+    bot.log - сегодня, bot.log.1 - вчера, bot.log.2.gz и дальше - раньше
+    (docs/logging.md). Берётся с запасом в один файл: лишнее отсекает since."""
+    older = [f"bot.log.{n}.gz" for n in range(int(hours // 24) + 1, 1, -1)]
+    return [log_dir / name for name in (*older, "bot.log.1.gz", "bot.log.1", "bot.log")]
+
+
+def log_records(log_dir: Path, since: str, hours: float = 24) -> list:
+    """(время, уровень, логгер, текст) начиная с since. Строки трассировки
+    прикрепляются к своей записи."""
+    records = []
+    for path in log_files(log_dir, hours):
+        name = path.name
+        if not path.exists():
+            continue
+        opener = gzip.open if name.endswith(".gz") else open
+        with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = LINE.match(line.rstrip("\n"))
+                if m:
+                    records.append(list(m.groups()))
+                elif records:
+                    records[-1][3] += "\n" + line.rstrip("\n")
+    return [tuple(r) for r in records if r[0] >= since]
+
+
+def _kind(message: str) -> str:
+    """Вид ошибки: первая строка без чисел и адресов - одинаковые ошибки складываются."""
+    first = message.split("\n", 1)[0]
+    return re.sub(r"https?://\S+", "URL", re.sub(r"-?\d+", "N", first))[:120].replace(">", "›")
+
+
+def _short(text: str, limit: int = 110) -> str:
+    # ">" в начале строки при вставке в чат становится цитатой
+    return (text or "").replace("\n", " ")[:limit].replace(">", "›")
+
+
+def _ro(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def section_errors(records: list) -> list:
+    out = ["1. Перезапуски и ошибки"]
+    starts = [r[0] for r in records if "Планировщик запущен" in r[3]]
+    out.append(f"   старты бота: {len(starts)}" + (f" ({', '.join(s[5:16] for s in starts)})" if starts else ""))
+    errors = Counter(_kind(r[3]) for r in records if r[1] in ("ERROR", "CRITICAL"))
+    out.append(f"   ERROR и CRITICAL: {sum(errors.values())}")
+    for kind, n in errors.most_common(12):
+        out.append(f"     {n:5d}  {kind}")
+    tags = Counter(m.group(1) for r in records if r[1] == "WARNING" for m in [TAG.search(r[3])] if m)
+    if tags:
+        out.append("   WARNING по меткам: " + ", ".join(f"{t} {n}" for t, n in tags.most_common(15)))
+    return out
+
+
+def section_delivery(conn, records: list, since: str, until: str, names: dict) -> list:
+    out = ["2. Доставка (слоты со временем в этом промежутке)"]
+    rows = conn.execute(
+        "SELECT * FROM scheduled_posts WHERE scheduled_at >= ? AND scheduled_at < ? ORDER BY scheduled_at",
+        (since, until)).fetchall()
+    by_state = Counter((r["origin"] or "plan", r["status"]) for r in rows)
+    origin_name = {"plan": "автопилот", "admin": "отложенные и реклама", "now": "по кнопке"}
+    for origin in ("plan", "admin", "now"):
+        states = {s: n for (o, s), n in by_state.items() if o == origin}
+        if states:
+            out.append(f"   {origin_name[origin]}: " + ", ".join(f"{s} {n}" for s, n in sorted(states.items())))
+    if not rows:
+        out.append("   слотов нет")
+    bad = [r for r in rows if r["status"] in ("failed", "missed")
+           or (r["status"] == "sent" and (r["outcome"] or "").startswith("partial"))]
+    stuck = [r for r in rows if r["status"] == "sending"]
+    for r in bad + stuck:
+        city = names.get(r["folder_id"], r["folder_id"])
+        tries = (r["attempts"] or 0) + (0 if r["status"] == "missed" and not r["sent_channels"].strip("[]") else 1)
+        out.append(f"     #{r['id']} {r['scheduled_at'][5:16]} {city} {r['status']}"
+                   f" попыток {tries}: {_short(r['outcome'], 160)}")
+    retried = sum(1 for r in rows if r["attempts"])
+    replaced = sum(1 for r in rows if (r["outcome"] or "").startswith("replaced"))
+    waiting = conn.execute("SELECT COUNT(*) FROM scheduled_posts WHERE status = 'pending' AND scheduled_at < ?",
+                           (until,)).fetchone()[0]
+    out.append(f"   с повтором: {retried}, заменён пост с битым фото: {replaced}, "
+               f"ждут отправки с прошедшим временем: {waiting}")
+    logged = Counter(t for r in records for t in ("[SCHED_RETRY]", "[SCHED_RECONCILE]", "[SCHED_RESUME]",
+                                                  "[SCHED_MISSED]", "[SCHED_REPLACE]") if t in r[3])
+    if logged:
+        out.append("   в логе: " + ", ".join(f"{t} {n}" for t, n in sorted(logged.items())))
+    return out
+
+
+def section_delay(records: list) -> list:
+    delays = [float(m.group(1)) for r in records if "[MAX_DELAY]" in r[3]
+              for m in [re.search(r"через ([\d.]+) с", r[3])] if m]
+    if not delays:
+        return ["3. Задержка событий MAX: не было (все дошли быстрее 2 с)"]
+    return [f"3. Задержка событий MAX: {len(delays)} раз дольше 2 с, самая долгая {max(delays):.1f} с"]
+
+
+def section_collection(records: list) -> list:
+    cycles = Counter(m.group(1) for r in records for m in [re.match(r"(VK|TG|RSS) готово\.", r[3])] if m)
+    lag = sum(1 for r in records if "[LOOP_LAG]" in r[3])
+    breakers = [r for r in records if "[CIRCUIT BREAKER]" in r[3] and r[1] == "CRITICAL"]
+    skipped = sum(1 for r in records if "maximum number of running instances" in r[3])
+    out = ["4. Сбор",
+           "   циклов: " + (", ".join(f"{k} {n}" for k, n in sorted(cycles.items())) or "нет"),
+           f"   зависаний цикла [LOOP_LAG]: {lag}, пропусков задач (предыдущая не кончилась): {skipped}"]
+    for r in breakers[:SHOW]:
+        out.append(f"   предохранитель {r[0][5:16]}: {_short(r[3])}")
+    return out
+
+
+def section_ai(conn, records: list, since: str, names: dict) -> list:
+    out = ["5. ИИ-фильтр по городам (посты, полученные за промежуток)"]
+    rows = conn.execute(
+        "SELECT folder_id, COUNT(*) AS posts, SUM(ai_model IS NOT NULL) AS checked, "
+        "SUM(ai_reject_reason LIKE 'реклама:%') AS ads, "
+        "SUM(ai_reject_reason LIKE 'чужой регион:%') AS region, "
+        "SUM(ai_reject_reason IS NOT NULL) AS rejected "
+        "FROM posts WHERE parsed_at >= ? GROUP BY folder_id ORDER BY folder_id", (since,)).fetchall()
+    for r in rows:
+        if not r["checked"]:
+            continue
+        out.append(f"   {r['folder_id']:3d} {str(names.get(r['folder_id'], '?'))[:18]:18s} постов {r['posts']:4d}, "
+                   f"проверено {r['checked']:4d}, отказ {r['rejected']:3d} "
+                   f"(реклама {r['ads']}, чужой регион {r['region']})")
+    fallback = sum(1 for r in records if "[AI_FALLBACK]" in r[3])
+    out.append(f"   запасная модель вместо внешней [AI_FALLBACK]: {fallback}")
+    return out
+
+
+def section_cleaner(conn, since: str) -> list:
+    out = ["6. Очистка: строки с признаками мусора в новых постах"]
+    posts = conn.execute("SELECT id, text FROM posts WHERE parsed_at >= ?", (since,)).fetchall()
+    out[0] += f" (постов {len(posts)})"
+    for name, rx in JUNK.items():
+        hits = [(p["id"], line.strip()) for p in posts for line in (p["text"] or "").split("\n")
+                if re.search(rx, line)]
+        out.append(f"   {name}: {len(hits)}")
+        for pid, line in hits[:SHOW]:
+            out.append(f"       #{pid}  {_short(line)}")
+    return out
+
+
+def report(db_path: Path, log_dir: Path, hours: float, now: datetime) -> str:
+    since = (now - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    until = now.strftime("%Y-%m-%d %H:%M:%S")
+    records = log_records(log_dir, since, hours)
+    conn = _ro(db_path)
+    try:
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM folders")}
+        parts = [f"Проверка за {hours:g} ч: {since[:16]} - {until[:16]} UTC", "",
+                 *section_errors(records), "",
+                 *section_delivery(conn, records, since, until, names), "",
+                 *section_delay(records), "",
+                 *section_collection(records), "",
+                 *section_ai(conn, records, since, names), "",
+                 *section_cleaner(conn, since)]
+    finally:
+        conn.close()
+    return "\n".join(parts)
+
+
+def main(argv: list) -> int:
+    hours = float(argv[0]) if argv else 24
+    if not DB_PATH.exists():
+        print(f"нет базы {DB_PATH}")
+        return 2
+    print(report(DB_PATH, LOG_DIR, hours, clock.utc_now()))
+    return 0
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    sys.exit(main(sys.argv[1:]))

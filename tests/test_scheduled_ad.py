@@ -71,7 +71,7 @@ def test_scheduled_ad_is_sent_once(monkeypatch):
     run_scheduler(monkeypatch, bot)
     assert len(bot.sends_to(-501)) == 1
     conn = sqlite3.connect(jobs.db.db_path)
-    assert conn.execute("SELECT status FROM scheduled_posts").fetchall() == [("done",)]
+    assert conn.execute("SELECT status FROM scheduled_posts").fetchall() == [("sent",)]
     conn.close()
 
 

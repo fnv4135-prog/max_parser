@@ -45,7 +45,17 @@ def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
     conn.execute("ALTER TABLE posts DROP COLUMN text_markup")             # the production base before #92
     conn.execute("ALTER TABLE scheduled_posts DROP COLUMN text_markup")
     conn.execute("DROP TABLE rejected_posts")                             # the production base before #88
+    for column in ("origin", "attempts", "next_try_at", "sending_at", "sent_channels", "unknown_channels", "finished_at",
+                   "outcome"):                                            # the production base before #81
+        conn.execute(f"ALTER TABLE scheduled_posts DROP COLUMN {column}")
+    conn.execute("DROP TABLE plan_state")
     conn.execute("INSERT INTO posts (post_id, source, title, text) VALUES ('vk_-1_1', 'vk', 't', 'Новость')")
+    conn.execute("INSERT INTO scheduled_posts (post_id, channel_ids, scheduled_at, status) "
+                 "VALUES (1, '[\"-501\"]', '2026-10-21 09:00:00', 'done')")      # sent under the old model
+    conn.execute("INSERT INTO scheduled_posts (post_id, channel_ids, scheduled_at, status) "
+                 "VALUES (1, '[\"-501\"]', '2026-10-23 09:00:00', 'pending')")
+    conn.execute("INSERT INTO scheduled_posts (post_id, channel_ids, scheduled_at, status, is_ad) "
+                 "VALUES (-1, '[\"-501\"]', '2026-10-23 12:00:00', 'pending', 1)")         # an ad: the admin's
     conn.commit()
     conn.close()
 
@@ -55,6 +65,8 @@ def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
     conn = sqlite3.connect(db_file)
     assert conn.execute("SELECT post_id, ai_reject_reason, text_raw, text_markup FROM posts").fetchall() == [
         ("vk_-1_1", None, None, None)]
+    assert conn.execute("SELECT status, origin, attempts, sent_channels FROM scheduled_posts ORDER BY id").fetchall() == [
+        ("sent", "plan", 0, "[]"), ("pending", "plan", 0, "[]"), ("pending", "admin", 0, "[]")]
     conn.close()
 
 

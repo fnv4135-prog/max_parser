@@ -182,6 +182,13 @@ def is_media_error(e: Exception) -> bool:
             and (e.message or "").strip().rstrip(".").lower() == "failed to upload image")
 
 
+def is_refusal(e: Exception) -> bool:
+    """MAX ответил отказом (4xx): сообщение не создано, отправить заново
+    безопасно. Сеть, срок, 5xx - исход неизвестен: сообщение могло появиться,
+    и повтор вслепую дал бы дубль (#81)."""
+    return isinstance(e, MaxAPIError) and 400 <= e.status < 500
+
+
 async def send_with_media(bot: MaxBot, media_urls: List, send, extra: list = (), uploaded: tuple = None) -> tuple:
     """Загружает медиа и вызывает send(attachments) - правку или отправку
     сообщения. Возвращает (то, что вернул send, timing).
@@ -194,7 +201,9 @@ async def send_with_media(bot: MaxBot, media_urls: List, send, extra: list = (),
     - MAX не скачал фото по ссылке (is_media_error), а заново загрузить есть
       откуда (#112): разовый сбой скачивания. Строка [MEDIA_RETRY].
     Вторая ошибка уходит вызывающему - его запасной вариант (показ без медиа,
-    замена поста в слоте плана) остаётся последним рубежом.
+    замена поста в слоте плана) остаётся последним рубежом. Повтор - только на
+    отказ MAX (is_refusal): после обрыва или срока сообщение могло уже
+    появиться, это решает доставка сверкой с каналом (#81).
 
     uploaded - уже готовый результат upload_all_timed, если вызывающему нужно
     загрузить медиа раньше, чем он будет готов отправлять."""
@@ -202,6 +211,8 @@ async def send_with_media(bot: MaxBot, media_urls: List, send, extra: list = (),
     try:
         return await send(attachments + list(extra)), timing
     except Exception as e:
+        if not is_refusal(e):
+            raise
         ages = timing.get("token_ages") or []
         if ages:
             log.warning(f"[MEDIA_TOKEN_EXPIRED] tokens={len(ages)} oldest={max(ages) / 3600:.1f}h "

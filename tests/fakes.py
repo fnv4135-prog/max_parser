@@ -8,6 +8,8 @@ Touching an admin's message is refused with the same 403 and recorded in
 handler swallowed the error (#36).
 """
 import asyncio
+import html
+import re
 
 from max_api import Markup, MaxAPIError, MaxBot, MaxDispatcher
 from max_api.text import HTML_TAG
@@ -23,8 +25,15 @@ class FakeBot(MaxBot):
 
     instances: list = []
 
-    def __init__(self, fail_channels=(), broken_photos=None):
+    def __init__(self, fail_channels=(), broken_photos=None, faults=None, list_faults=0):
         self.calls = []
+        # chat_id -> errors for the next sends to it, in order (#81). An error
+        # is raised before MAX accepts the message; ("accepted", error) - MAX
+        # creates the message, and the bot gets the error instead of the answer
+        # (a timeout or a broken connection after the request went through).
+        self.faults = {chat: list(errors) for chat, errors in (faults or {}).items()}
+        self.list_faults = list_faults   # how many get_messages calls fail with a network error
+        self.channel_messages = []       # (chat_id, plain text, ms) - what get_messages finds
         # photo URL -> how many more sends MAX refuses with it (#112); a large
         # number - the photo never downloads
         self.broken_photos = dict(broken_photos or {})
@@ -55,6 +64,10 @@ class FakeBot(MaxBot):
         self._check_text(text)
         if chat_id in self.fail_channels:
             raise RuntimeError("channel is not available")
+        fault = self.faults.get(chat_id, []).pop(0) if self.faults.get(chat_id) else None
+        if fault is not None and not isinstance(fault, tuple):
+            self.calls.append(("refused", chat_id, text, attachments))
+            raise fault
         for att in attachments or []:
             url = att.get("type") == "image" and att["payload"].get("url")
             if self.broken_photos.get(url, 0) > 0:
@@ -64,7 +77,22 @@ class FakeBot(MaxBot):
         mid = self._mid()
         self.own.add(mid)
         self.calls.append(("send", chat_id, text, attachments, mid))
+        self.channel_messages.append((chat_id, html.unescape(re.sub(r"<[^>]+>", "", str(text))), _now_ms()))
+        if fault is not None:
+            raise fault[1]
         return {"message": {"body": {"mid": mid}}}
+
+    async def get_messages(self, chat_id, from_ms, to_ms=0, count=100):
+        """Messages of a chat between to_ms (oldest) and from_ms (newest),
+        newest first, with the plain text MAX returns."""
+        self.calls.append(("list", chat_id, from_ms, to_ms))
+        if self.list_faults > 0:
+            self.list_faults -= 1
+            from max_api import MaxNetworkError
+            raise MaxNetworkError("Server disconnected")
+        found = [{"body": {"text": text}, "timestamp": ms} for chat, text, ms in reversed(self.channel_messages)
+                 if chat == chat_id and to_ms <= ms <= from_ms]
+        return {"messages": found[:count]}
 
     async def edit_message(self, message_id, text, attachments=None):
         self._check_text(text)
@@ -99,6 +127,13 @@ class FakeBot(MaxBot):
 
     def answers(self):
         return [c[2] for c in self.calls if c[0] == "answer" and c[2]]
+
+
+def _now_ms() -> int:
+    from datetime import UTC
+
+    from utils import clock
+    return int(clock.utc_now().replace(tzinfo=UTC).timestamp() * 1000)
 
 
 def payloads(buttons):

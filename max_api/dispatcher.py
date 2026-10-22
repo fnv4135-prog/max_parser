@@ -17,6 +17,7 @@ traceback and the admin gets a short error message instead of silence.
 """
 import asyncio
 import logging
+import time
 import traceback
 from typing import Awaitable, Callable, List, Optional, Tuple
 
@@ -31,6 +32,20 @@ log = logging.getLogger("max_api")
 Handler = Callable[[Update, MaxBot], Awaitable[Optional[bool]]]
 RETRY_PAUSE = 5                     # seconds after a failed poll
 SECRET_HEADER = "X-Max-Bot-Api-Secret"
+DELAY_WARN_SECONDS = 2              # an event that took longer to reach the bot is logged ([MAX_DELAY])
+
+
+def _log_delay(raw: dict, update: Update) -> None:
+    """How long MAX took to hand the event to the bot (#81): a slow button is
+    either MAX or the bot, and only this line tells them apart. timestamp -
+    when MAX created the event, ms."""
+    created = raw.get("timestamp")
+    if not isinstance(created, (int, float)) or isinstance(created, bool):
+        return
+    delay = time.time() - created / 1000
+    if delay > DELAY_WARN_SECONDS:
+        log.warning(f"[MAX_DELAY] {update.type} пришло через {delay:.1f} с после создания "
+                    f"(user={update.user_id})")
 
 
 class MaxDispatcher:
@@ -69,6 +84,7 @@ class MaxDispatcher:
             log.warning(f"[MAX] событие не объект, пропущено: {str(raw)[:200]!r}")
             return
         update = Update.parse(raw)
+        _log_delay(raw, update)
         try:
             if update.type == "message_created":
                 await self._first(self._message_handlers, update,

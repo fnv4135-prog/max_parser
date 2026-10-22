@@ -115,6 +115,20 @@ def test_handler_gets_an_update_and_the_first_match_wins():
     assert got == [("review", "ap_review|19|2026-10-08|2"), ("start", "/start now")]
 
 
+def test_late_event_is_logged_with_its_delay(caplog, monkeypatch):
+    """[MAX_DELAY] (#81): a slow button - MAX or the bot."""
+    import max_api.dispatcher as dispatcher_module
+    monkeypatch.setattr(dispatcher_module.time, "time", lambda: 1_000_000.0)
+    dp, _ = dispatcher()
+    with caplog.at_level(logging.WARNING, logger="max_api"):
+        run(dp._dispatch({**CALLBACK, "timestamp": 1_000_000_000 - 5_500}))     # 5.5 s late
+        run(dp._dispatch({**CALLBACK, "timestamp": 1_000_000_000 - 1_000}))     # 1 s: normal
+        run(dp._dispatch({**CALLBACK, "timestamp": "nonsense"}))
+        run(dp._dispatch(CALLBACK))                                              # no timestamp
+    delays = [r.getMessage() for r in caplog.records if "[MAX_DELAY]" in r.getMessage()]
+    assert delays == ["[MAX_DELAY] message_callback пришло через 5.5 с после создания (user=7)"]
+
+
 def test_command_is_a_whole_word_and_catch_all_handlers_go_in_order():
     dp, _ = dispatcher()
     got = []

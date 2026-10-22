@@ -33,7 +33,7 @@ from handlers._kb import (
     is_admin, edit_or_send,
     post_preview_kb, post_publish_kb,
 )
-from database import db
+from database import ORIGIN_ADMIN, db
 from state import (
     PostEditStates, set_state, clear_state, in_state,
     user_current_post, user_edited_text,
@@ -289,6 +289,7 @@ def register(dp: MaxDispatcher) -> None:
                 signature=signature,
                 folder_id=pending.get('folder_id'),
                 media_list=pending.get('media_urls'),
+                origin=ORIGIN_ADMIN,              # время выбрал админ: план его не трогает
             )
 
         folder_id = pending.get('folder_id')

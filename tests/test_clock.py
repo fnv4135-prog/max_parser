@@ -83,7 +83,7 @@ def test_due_posts_do_not_depend_on_the_server_time_zone(server_in_vladivostok):
                                 folder_id=1)
     db.add_scheduled_post(post_id=2, channel_ids=["-501"], scheduled_at=now + 30 * timedelta(minutes=1),
                           folder_id=1)
-    assert [p["id"] for p in db.get_pending_scheduled()] == [due]
+    assert [p["id"] for p in db.get_due_slots(clock.utc_now())] == [due]
 
 
 def test_circuit_breaker_pause_does_not_depend_on_the_server_time_zone(server_in_vladivostok):
@@ -119,7 +119,7 @@ def test_datetime_is_written_as_utc_without_a_deprecation_warning():
                     folder_id=1, published_at=datetime(2026, 10, 3, 15, 0, tzinfo=msk))
         db.add_scheduled_post(post_id=1, channel_ids=["-501"], scheduled_at=datetime(2026, 10, 3, 12, 0),
                               folder_id=1)
-        db.get_pending_scheduled()
+        db.get_due_slots(clock.utc_now())
     assert db.get_post_by_source_id("rss_1")["published_at"] == "2026-10-03 12:00:00"
     conn = sqlite3.connect(db.db_path)
     assert conn.execute("SELECT scheduled_at FROM scheduled_posts").fetchone()[0] == "2026-10-03 12:00:00"
@@ -164,7 +164,6 @@ def test_autopilot_plans_moscow_slots_in_utc(monkeypatch):
     from fakes import FakeBot, set_msk_now
     _autopilot_city()
     monkeypatch.setattr(aj, "get_bot", lambda: FakeBot())
-    monkeypatch.setattr(aj, "_last_planned_date", {})
     set_msk_now(monkeypatch, datetime(2026, 10, 3, 9, 59))
     asyncio.run(aj.run_autopilot_planner())
     assert _scheduled_at() == []                            # 09:59 MSK: before plan_time
@@ -217,7 +216,7 @@ def test_plan_review_shows_the_slot_in_moscow_time(screen):
     if screen == "review":
         asyncio.run(autopilot._show_review(bot, 1, 0, BOT_MESSAGE, "2026-10-03"))
     else:
-        asyncio.run(autopilot._show_review_new(bot, CHAT, 1, 0, "2026-10-03"))
+        asyncio.run(autopilot._show_review(bot, 1, 0, None, "2026-10-03", chat_id=CHAT))
     assert "Слот: 15:00" in bot.last_screen()[0]
 
 

@@ -38,7 +38,7 @@ from state import (
     user_preview_msg_ids, user_list_msg_id,
 )
 from utils.message_text import signature_preview
-from utils.post_sender import send_post
+from scheduler.delivery import publish_now
 from handlers.post_edit import _validate_post_id
 
 log = logging.getLogger(__name__)
@@ -284,25 +284,14 @@ def register(dp: MaxDispatcher) -> None:
             except Exception: pass
 
         custom_sig = user_custom_signature.get(user_id)
-        success, errors = [], []
-
-        for channel_id in selected:
-            # Подпись: кастомная если задана, иначе из настроек канала
-            signature = custom_sig if custom_sig is not None else db.get_publish_channel_signature(channel_id)
-            try:
-                ok = await send_post(bot, int(channel_id), post, signature=signature)
-                if ok:
-                    success.append(channel_id)
-                    db.mark_as_posted(post['id'])
-                    db.add_to_history(post['id'], channel_id)
-                else:
-                    errors.append(str(channel_id))
-            except Exception as e:
-                log.error(f"[PUBLISH] Ошибка в канал {channel_id}: {e}")
-                errors.append(str(channel_id))
+        folder_id = user_selected_folder_for_publish.get(user_id)
+        # Подпись: кастомная если задана, иначе из настроек канала. Доставка та
+        # же, что у плана: сверка, повторы, итог в базе (#81).
+        targets = [(channel_id, custom_sig if custom_sig is not None
+                    else db.get_publish_channel_signature(channel_id)) for channel_id in selected]
+        result = await publish_now(bot, post, targets, folder_id=folder_id)
 
         # Очищаем сессию
-        folder_id = user_selected_folder_for_publish.get(user_id)
         user_current_post.pop(user_id, None)
         user_selected_channels.pop(user_id, None)
         user_edited_text.pop(user_id, None)
@@ -319,15 +308,17 @@ def register(dp: MaxDispatcher) -> None:
                 user_posts_cache.pop(user_id, None)
                 user_pages.pop(user_id, None)
 
-        result = f"✅ Опубликовано в {len(success)} канал(ов)."
-        if errors:
-            result += f"\n❌ Ошибки в каналах: {', '.join(errors)}"
+        text = f"✅ Опубликовано в {len(result['sent'])} канал(ов)."
+        if result["retrying"]:
+            text += f"\n⏳ Повтор в ближайшие минуты: {', '.join(result['retrying'])}"
+        if result["failed"]:
+            text += f"\n❌ Ошибки в каналах: {', '.join(result['failed'])}"
 
         if msg_mid:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    result,
+                    text,
                     attachments=[inline_keyboard(
                         [[btn_callback("◀ Вернуться к постам", "back_to_posts_after_publish")]]
                     )],

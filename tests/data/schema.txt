@@ -5,6 +5,7 @@ table bot_messages chat_id:INTEGER,key:TEXT,message_id:TEXT,updated_at:TEXT
 table channel_cleanup_log channel_id:TEXT,created_at:TIMESTAMP,error_detail:TEXT,folder_id:INTEGER,id:INTEGER,is_dry_run:INTEGER,message_id:TEXT,message_timestamp:INTEGER,result:TEXT,text_preview:TEXT
 table circuit_breaker_state consecutive_errors:INTEGER,id:INTEGER,opened_at:TIMESTAMP,pause_seconds:INTEGER,resume_at:TIMESTAMP,source_type:TEXT,state:TEXT,updated_at:TIMESTAMP
 table folders created_at:TIMESTAMP,id:INTEGER,name:TEXT,position:INTEGER
+table plan_state ai_down_told:TEXT,attempted_date:TEXT,folder_id:INTEGER,retry_at:TEXT,short:INTEGER
 table post_deletions deleted_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,source:TEXT,source_key:TEXT,was_posted:INTEGER
 table post_fingerprints fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,posted_at:TIMESTAMP
 table post_history channel_id:TEXT,id:INTEGER,message_id:INTEGER,post_id:INTEGER,posted_at:TIMESTAMP
@@ -12,7 +13,7 @@ table posts ai_model:TEXT,ai_reject_reason:TEXT,author:TEXT,fingerprint:TEXT,fol
 table publish_channels channel_id:TEXT,channel_name:TEXT,channel_username:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,signature:TEXT
 table rejected_posts attempts:INTEGER,final:INTEGER,folder_id:INTEGER,reason:TEXT,rejected_at:TIMESTAMP,source_key:TEXT
 table removed_by_admin ai_model:TEXT,ai_reject_reason:TEXT,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,removed_at:TIMESTAMP,source_key:TEXT,source_name:TEXT,text:TEXT,url:TEXT
-table scheduled_posts channel_ids:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_ad:INTEGER,media_list:TEXT,post_id:INTEGER,scheduled_at:TIMESTAMP,signature:TEXT,status:TEXT,text:TEXT,text_markup:TEXT,video_url:TEXT
+table scheduled_posts attempts:INTEGER,channel_ids:TEXT,created_at:TIMESTAMP,finished_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_ad:INTEGER,media_list:TEXT,next_try_at:TIMESTAMP,origin:TEXT,outcome:TEXT,post_id:INTEGER,scheduled_at:TIMESTAMP,sending_at:TIMESTAMP,sent_channels:TEXT,signature:TEXT,status:TEXT,text:TEXT,text_markup:TEXT,unknown_channels:TEXT,video_url:TEXT
 table sources created_at:TIMESTAMP,error_count:INTEGER,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,name:TEXT,type:TEXT,value:TEXT
 table stop_words id:INTEGER,word:TEXT
 table tg_invite_peers access_hash:INTEGER,error:TEXT,failed_at:TIMESTAMP,invite_hash:TEXT,peer_id:INTEGER,resolved_at:TIMESTAMP,title:TEXT

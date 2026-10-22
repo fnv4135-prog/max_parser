@@ -26,6 +26,7 @@ sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
 from fakes import ADMIN, BOT_MESSAGE, CHAT, FakeBot  # noqa: E402
+from max_api import MaxAPIError  # noqa: E402
 from utils import media_items, media_preload, post_sender  # noqa: E402
 
 DAY = media_items.TOKEN_TTL
@@ -320,14 +321,14 @@ class RefusingBot(UploadBot):
         self.attempts += 1
         tokens = {a["payload"].get("token") for a in attachments or [] if "payload" in a}
         if tokens & self.refused:
-            raise RuntimeError("[400] attachment.invalid")
+            raise MaxAPIError("attachment.invalid", "token expired", 400)
         return await super().send_message(chat_id, text, attachments, **kwargs)
 
     async def edit_message(self, message_id, text, attachments=None):
         self.attempts += 1
         tokens = {a["payload"].get("token") for a in attachments or [] if "payload" in a}
         if tokens & self.refused:
-            raise RuntimeError("[400] attachment.invalid")
+            raise MaxAPIError("attachment.invalid", "token expired", 400)
         return await super().edit_message(message_id, text, attachments)
 
 
@@ -365,7 +366,7 @@ def test_refusal_without_expiring_tokens_is_not_repeated(caplog):
     assert not run(post_sender.send_post(bot, -501, {"text": "Пост", "media_urls": ["tg-token"]}))
     assert bot.attempts == 1
     errors = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[SEND] Ошибка")]
-    assert errors == ["[SEND] Ошибка отправки в -501: [400] attachment.invalid"]     # MAX's own error
+    assert errors == ["[SEND] Ошибка отправки в -501: [400] attachment.invalid: token expired"]     # MAX's own error
 
 
 def test_video_cache_follows_the_same_day_rule(video):
@@ -436,7 +437,7 @@ def test_review_repeats_a_refused_token_from_the_source(caplog, new_message):
     bot = RefusingBot({"dead"})
     caplog.set_level(logging.INFO)
     if new_message:
-        run(autopilot._show_review_new(bot, CHAT, 1, 0, "2026-10-05"))
+        run(autopilot._show_review(bot, 1, 0, None, "2026-10-05", chat_id=CHAT))
     else:
         run(autopilot._show_review(bot, 1, 0, BOT_MESSAGE, "2026-10-05"))
     assert bot.attempts == 2 and _media_payloads(bot.calls[-1]) == [{"url": URL1}]

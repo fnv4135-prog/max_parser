@@ -44,19 +44,21 @@ def clean_state_and_db():
     from utils import media_preload, post_sender
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
+    delivery = sys.modules.get("scheduler.delivery")
+    if delivery is not None:                 # the process that delivers: a new one for each test
+        delivery._inflight.clear()
+        delivery._process_started = None
     pool = sys.modules.get("scheduler.autopilot_jobs")
     if pool is not None:                     # the AI pool queue: "Заменить" marks cities hungry
         pool._hungry.clear()
         pool._pool_hour.clear()
         pool._plan_short.clear()
-        pool._ai_down_noticed.clear()
-        pool._plan_retry_at.clear()
-        pool._last_planned_date.clear()
         pool._pool_cursor = None
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
                   "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers", "urgent_city_rounds",
-                  "rejected_posts", "post_fingerprints"):
+                  "rejected_posts", "post_fingerprints", "plan_state",
+                  "bot_messages", "autopilot_summary_messages"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
     conn.executemany(
