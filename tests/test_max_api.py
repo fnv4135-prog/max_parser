@@ -85,12 +85,12 @@ def test_the_names_the_bot_imports_exist():
 def dispatcher():
     bot = types.SimpleNamespace(answered=[], sent=[])
 
-    async def answer_callback(cb_id, text=None):
+    async def send_answer(cb_id, text=None, timeout=None):
         bot.answered.append((cb_id, text))
 
     async def send_message(chat_id, text, **kwargs):
         bot.sent.append((chat_id, text))
-    bot.answer_callback, bot.send_message = answer_callback, send_message
+    bot.send_answer, bot.send_message = send_answer, send_message
     return MaxDispatcher(bot), bot
 
 
@@ -156,6 +156,7 @@ def test_command_is_a_whole_word_and_catch_all_handlers_go_in_order():
 
 
 def test_failing_handler_is_logged_and_the_admin_is_told(caplog):
+    import max_api.dispatcher as dispatcher_module
     dp, bot = dispatcher()
 
     @dp.on_callback()
@@ -169,7 +170,7 @@ def test_failing_handler_is_logged_and_the_admin_is_told(caplog):
     with caplog.at_level(logging.ERROR, logger="max_api"):
         run(dp._dispatch(CALLBACK))
         run(dp._dispatch(MESSAGE))
-    assert bot.answered == [("cb1", "❌ Внутренняя ошибка. Попробуйте ещё раз.")]
+    assert bot.answered == [("cb1", dispatcher_module.FAILURE_TEXT)]
     assert bot.sent and bot.sent[0][0] == 100
     assert "ValueError: broken" in caplog.text and "Traceback" in caplog.text
 

@@ -276,6 +276,9 @@ class Database:
             self._migrate_tg_invite_peers(cursor)
             self._migrate_urgent_city_rounds(cursor)
             self._migrate_folder_position(cursor)
+            # Срочные, которые публиковали в момент остановки бота (claim_urgent) -
+            # после всех миграций: нужны колонки слотов (#81).
+            self._resolve_urgent(cursor)
 
             # Индекс на posts.folder_id после миграции
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_folder ON posts(folder_id)')
@@ -1290,6 +1293,52 @@ class Database:
             count = cursor.fetchone()[0]
         return count
 
+    _URGENT_DELIVERED = """(is_posted = 1 OR EXISTS (
+        SELECT 1 FROM scheduled_posts s WHERE s.post_id = posts.id AND s.origin = 'now'
+        AND s.status IN ('pending', 'sending')))"""
+
+    def _resolve_urgent(self, cursor, post_id: int = None) -> None:
+        """Срочная в 'publishing' без того, кто её публикует (остановка бота,
+        сбой обработчика): дошла хоть в один канал или её слот "сейчас" ещё
+        доставляется - опубликована (доставка доведёт её сама), иначе - снова в
+        очереди. Иначе после перезапуска её можно было бы опубликовать второй
+        раз, пока ждёт свой слот (ревью 23.10)."""
+        where = "urgent_status = 'publishing'" + (" AND id = ?" if post_id is not None else "")
+        cursor.execute(f"UPDATE posts SET urgent_status = CASE WHEN {self._URGENT_DELIVERED} "
+                       f"THEN 'published' ELSE 'new' END WHERE {where}",
+                       (post_id,) if post_id is not None else ())
+
+    def resolve_urgent(self, post_id: int) -> None:
+        with self.connect() as conn:
+            self._resolve_urgent(conn.cursor(), post_id)
+            conn.commit()
+
+    def release_urgent(self, post_id: int) -> None:
+        """Публикация не удалась: publishing -> new (другое состояние не трогается)."""
+        with self.connect() as conn:
+            conn.execute("UPDATE posts SET urgent_status = 'new' WHERE id = ? AND urgent_status = 'publishing'",
+                         (post_id,))
+            conn.commit()
+
+    def skip_urgent(self, post_id: int) -> bool:
+        """"Далее": new -> skipped. False - срочную уже публикуют, опубликовали
+        или сняли: "Далее" со старого экрана её не трогает."""
+        with self.connect() as conn:
+            cursor = conn.execute("UPDATE posts SET urgent_status = 'skipped' WHERE id = ? AND urgent_status = 'new'",
+                                  (post_id,))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def claim_urgent(self, post_id: int) -> bool:
+        """Срочная забирается на публикацию одной операцией: new -> publishing.
+        False - её уже публикуют, опубликовали или сняли: второй админ или
+        запоздавшее нажатие не публикует её второй раз (23.10)."""
+        with self.connect() as conn:
+            cursor = conn.execute("UPDATE posts SET urgent_status = 'publishing' "
+                                  "WHERE id = ? AND urgent_status = 'new'", (post_id,))
+            conn.commit()
+            return cursor.rowcount == 1
+
     def set_urgent_status(self, post_id: int, status: str):
         with self.connect() as conn:
             conn.execute("UPDATE posts SET urgent_status=? WHERE id=?", (status, post_id))
@@ -1644,6 +1693,13 @@ class Database:
             result.append(item)
         return result
 
+    def is_post_publishing_now(self, post_id: int) -> bool:
+        """Пост уходит по кнопке прямо сейчас или ждёт повтора (слот 'now')."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT 1 FROM scheduled_posts WHERE post_id = ? AND origin = 'now' AND "
+                               + _HELD + " LIMIT 1", (post_id,)).fetchone()
+        return row is not None
+
     def is_post_scheduled(self, post_id: int) -> bool:
         """Пост держит слот: ждёт отправки или отправляется."""
         with self.connect() as conn:
@@ -1687,6 +1743,24 @@ class Database:
                     pass
             result.append(item)
         return result
+
+    def swap_slot_post(self, scheduled_id: int, expected_post_id, post_id: int, text: str, image_url: str,
+                       media_list, text_markup: str = None) -> bool:
+        """"Заменить": другой пост в слоте, только если в слоте всё ещё
+        expected_post_id и слот ждёт. Два админа, нажавшие "Заменить" на одном
+        слоте, не удалят друг другу посты (23.10). False - слот изменили или он
+        уже отправляется."""
+        import json as _json
+        with self.connect() as conn:
+            cursor = conn.execute("""
+                UPDATE scheduled_posts
+                SET post_id = ?, text = ?, image_url = ?, media_list = ?, text_markup = ?
+                WHERE id = ? AND post_id IS ? AND status = 'pending' AND attempts = 0
+            """, (post_id, text, image_url,
+                  _json.dumps(media_list) if isinstance(media_list, list) else media_list,
+                  text_markup, scheduled_id, expected_post_id))
+            conn.commit()
+            return cursor.rowcount == 1
 
     def update_scheduled_post(self, scheduled_id: int, post_id: int,
                                text: str, image_url: str, media_list, text_markup: str = None):

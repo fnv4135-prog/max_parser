@@ -161,6 +161,7 @@ def test_plan_edit_without_formatting_drops_the_old_one(admin):
 
 def test_urgent_edit_keeps_formatting_to_the_channel(admin):
     post = _post()
+    db.mark_post_urgent(post["id"], "пожар")                  # it is in the urgent queue
     admin.press(f"urg_edit|{post['id']}")
     admin.say("  " + TEXT, markup=[{"type": "strong", "from": 2, "length": 9}])    # leading spaces are stripped
     stored = db.get_post_by_id(post["id"])

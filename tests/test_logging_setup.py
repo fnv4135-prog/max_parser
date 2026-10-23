@@ -76,6 +76,7 @@ def test_chatty_loggers_keep_only_warnings(configure, name):
 
 @pytest.mark.parametrize("name", [
     "scheduler.jobs", "database", "utils.ai_filter", "parsers.tg_parser", "handlers.autopilot",
+    "max_api.press",                       # one [PRESS] line per press, for the daily check
 ])
 def test_our_own_loggers_stay_at_info(configure, name):
     configure()

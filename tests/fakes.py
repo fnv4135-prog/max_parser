@@ -12,6 +12,8 @@ import html
 import re
 
 from max_api import Markup, MaxAPIError, MaxBot, MaxDispatcher
+from max_api.client import _touched
+from max_api.press import before_screen_change
 from max_api.text import HTML_TAG
 
 ADMIN = 1
@@ -34,6 +36,8 @@ class FakeBot(MaxBot):
         self.faults = {chat: list(errors) for chat, errors in (faults or {}).items()}
         self.list_faults = list_faults   # how many get_messages calls fail with a network error
         self.channel_messages = []       # (chat_id, plain text, ms) - what get_messages finds
+        self.answer_delay = 0            # seconds MAX takes to take a press's answer
+        self.answer_fault = None         # an error MAX answers a press's answer with
         # photo URL -> how many more sends MAX refuses with it (#112); a large
         # number - the photo never downloads
         self.broken_photos = dict(broken_photos or {})
@@ -80,6 +84,7 @@ class FakeBot(MaxBot):
         self.channel_messages.append((chat_id, html.unescape(re.sub(r"<[^>]+>", "", str(text))), _now_ms()))
         if fault is not None:
             raise fault[1]
+        _touched(chat_id=chat_id)
         return {"message": {"body": {"mid": mid}}}
 
     async def get_messages(self, chat_id, from_ms, to_ms=0, count=100):
@@ -94,18 +99,28 @@ class FakeBot(MaxBot):
                  if chat == chat_id and to_ms <= ms <= from_ms]
         return {"messages": found[:count]}
 
-    async def edit_message(self, message_id, text, attachments=None):
+    async def edit_message(self, message_id, text, attachments=None, timeout=None):
+        await before_screen_change(message_id)
         self._check_text(text)
         self._refuse_foreign("edit", message_id)
         self.calls.append(("edit", message_id, text, attachments))
+        _touched(message_id=message_id)
         return {}
 
     async def delete_message(self, message_id):
+        await before_screen_change(message_id)
         self._refuse_foreign("delete", message_id)
         self.calls.append(("delete", message_id))
+        _touched(message_id=message_id)
         return {}
 
-    async def answer_callback(self, callback_id, text=None):
+    # answer_callback is MaxBot's own: a press the dispatcher handles is
+    # answered through max_api/press.py, which calls this.
+    async def send_answer(self, callback_id, text=None, timeout=None):
+        if self.answer_delay:
+            await asyncio.sleep(self.answer_delay)
+        if self.answer_fault is not None:
+            raise self.answer_fault
         self.calls.append(("answer", callback_id, text))
         return {}
 

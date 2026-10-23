@@ -14,6 +14,8 @@
      запасная модель.
   6. Очистка: строки с признаками мусора в текстах новых постов (ежемесячная
      проверка - bots-core/docs/maintenance.md; здесь - чтобы не ждать месяц).
+  7. Кнопки админов: нажатия по кнопкам, через сколько менялся экран, худшие
+     случаи, повторные нажатия во время действия (max_api/press.py).
 
 Только чтение: база открывается mode=ro, логи читаются. Исключение из правила
 "весь SQL в database.py" - то же, что у where_is_post.py: импорт database.py
@@ -150,6 +152,48 @@ def section_delivery(conn, records: list, since: str, until: str, names: dict) -
     return out
 
 
+PRESS_LINE = re.compile(r"\[PRESS(?:_SLOW)?\] (\S+) answer=\S+ ok=(\S+) screen=(\S+) total=([\d.]+)s")
+
+
+def _seconds(value: str):
+    """ "0.40s" -> 0.4; "-" (not happened) -> None."""
+    try:
+        return float(value[:-1]) if value.endswith("s") else None
+    except ValueError:
+        return None
+
+
+def section_buttons(records: list) -> list:
+    """Кнопки админов (max_api/press.py): сколько нажатий, когда менялся экран,
+    медленные, повторные нажатия во время действия, ответы, которые MAX не принял."""
+    by_action: dict = {}
+    for r in records:
+        m = PRESS_LINE.search(r[3])
+        if m:
+            action, ok, screen, total = m.groups()
+            first = _seconds(screen) if _seconds(screen) is not None else float(total)
+            by_action.setdefault(action, []).append((first, "[PRESS_SLOW]" in r[3], ok == "-"))
+    busy = sum(1 for r in records if "[PRESS_BUSY]" in r[3])
+    refused = sum(1 for r in records if "MAX did not take the answer" in r[3] or "answer not taken" in r[3])
+    twice = sum(1 for r in records if "answered twice" in r[3])
+    stuck = sum(1 for r in records if "[PRESS_STUCK]" in r[3])
+    if not by_action:
+        return ["7. Кнопки: нажатий не было"]
+    presses = sum(len(v) for v in by_action.values())
+    slow = sum(1 for v in by_action.values() for x in v if x[1])
+    out = [f"7. Кнопки: нажатий {presses}, экран дольше 1 с без изменений {slow}, "
+           f"повторных во время действия {busy}, ответ не принят MAX {refused}"
+           + (f", ответ дважды (ошибка обработчика) {twice}" if twice else "")
+           + (f", зависших или оставивших «⏳» {stuck}" if stuck else "")]
+    worst = sorted(by_action.items(), key=lambda kv: -max(x[0] for x in kv[1]))
+    for action, items in worst[:8]:
+        firsts = sorted(x[0] for x in items)
+        slow_n = sum(1 for x in items if x[1])
+        out.append(f"   {action:24s} {len(items):4d} раз, экран: обычно {firsts[len(firsts) // 2]:.1f} с, "
+                   f"худший {firsts[-1]:.1f} с" + (f", медленных {slow_n}" if slow_n else ""))
+    return out
+
+
 def section_delay(records: list) -> list:
     delays = [float(m.group(1)) for r in records if "[MAX_DELAY]" in r[3]
               for m in [re.search(r"через ([\d.]+) с", r[3])] if m]
@@ -226,7 +270,8 @@ def report(db_path: Path, log_dir: Path, hours: float, now: datetime) -> str:
                  *section_delay(records), "",
                  *section_collection(records), "",
                  *section_ai(conn, records, since, names), "",
-                 *section_cleaner(conn, since)]
+                 *section_cleaner(conn, since), "",
+                 *section_buttons(records)]
     finally:
         conn.close()
     return "\n".join(parts)

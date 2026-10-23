@@ -9,12 +9,21 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
+from max_api import press as _press
 from max_api.text import Markup, fit_text, text_format
 from max_api.transport import BASE_URL, Transport, query
 
 log = logging.getLogger("max_api")
 
 IMAGE_TYPES = {".png": "image/png", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp"}
+
+
+def _touched(chat_id=None, user_id=None, message_id=None) -> None:
+    """MAX has taken a change to something the admin may be looking at:
+    the press being handled notes when its screen first changed."""
+    current = _press.current()
+    if current is not None:
+        current.touched(chat_id=chat_id, user_id=user_id, message_id=message_id)
 
 
 class MaxBot:
@@ -64,27 +73,37 @@ class MaxBot:
         """POST /messages to a chat or channel."""
         body = self._message_body(text, attachments or None, notify=notify,
                                   disable_link_preview=True if disable_link_preview else None)
-        return await self._http.message_request("POST", {"chat_id": chat_id}, body)
+        reply = await self._http.message_request("POST", {"chat_id": chat_id}, body)
+        _touched(chat_id=chat_id)
+        return reply
 
     async def send_message_to_user(self, user_id: int, text: "str | Markup",
                                    attachments: Optional[List[Dict]] = None, notify: bool = True) -> Dict:
         """POST /messages to a user's dialog with the bot."""
         body = self._message_body(text, attachments or None, notify=notify)
-        return await self._http.message_request("POST", {"user_id": user_id}, body)
+        reply = await self._http.message_request("POST", {"user_id": user_id}, body)
+        _touched(user_id=user_id)
+        return reply
 
     async def edit_message(self, message_id: str, text: "str | Markup",
-                           attachments: Optional[List[Dict]] = None) -> Dict:
+                           attachments: Optional[List[Dict]] = None, timeout: Optional[float] = None) -> Dict:
         """PUT /messages. attachments=None keeps the message's attachments,
-        [] removes them."""
+        [] removes them. timeout - this edit's own limit (press.progress)."""
         body = self._message_body(text, attachments)
-        return await self._http.message_request("PUT", {"message_id": message_id}, body)
+        await _press.before_screen_change(message_id)
+        reply = await self._http.message_request("PUT", {"message_id": message_id}, body, timeout=timeout)
+        _touched(message_id=message_id)
+        return reply
 
     async def delete_message(self, message_id: str) -> Dict:
         """DELETE /messages. In a dialog a bot deletes only its own messages
         (an admin's: 403 access.denied); in a channel where it is an admin -
         any. At most 2 deletions a second in one dialog.
         https://dev.max.ru/docs-api/methods/DELETE/messages (#36)"""
-        return await self._http.request("DELETE", "/messages", params={"message_id": str(message_id)})
+        await _press.before_screen_change(message_id)
+        reply = await self._http.request("DELETE", "/messages", params={"message_id": str(message_id)})
+        _touched(message_id=message_id)
+        return reply
 
     async def get_messages(self, chat_id: int, from_ms: int, to_ms: int = 0, count: int = 100) -> Dict:
         """GET /messages of a chat between two times (ms), newest first:
@@ -93,11 +112,21 @@ class MaxBot:
             "chat_id": chat_id, "from": from_ms, "to": to_ms, "count": count})
 
     async def answer_callback(self, callback_id: str, text: Optional[str] = None) -> Dict:
-        """POST /answers - confirms a button press, with a pop-up `text` if
-        given. MAX requires a message or a notification, so an empty
-        notification is sent when there is no text."""
+        """Answers a button press, with a pop-up `text` if given. The press
+        the dispatcher is handling is answered through it (max_api/press.py):
+        once, in the background - the handler does not wait for MAX."""
+        current = _press.current()
+        if current is not None and current.callback_id == callback_id:
+            current.answer(text)
+            return {}
+        return await self.send_answer(callback_id, text)
+
+    async def send_answer(self, callback_id: str, text: Optional[str] = None,
+                          timeout: Optional[float] = None) -> Dict:
+        """POST /answers. MAX requires a message or a notification, so an
+        empty notification is sent when there is no text."""
         return await self._http.request("POST", "/answers", params={"callback_id": callback_id},
-                                        json_body={"notification": text or ""})
+                                        json_body={"notification": text or ""}, timeout=timeout)
 
     # --- events --------------------------------------------------------------
 

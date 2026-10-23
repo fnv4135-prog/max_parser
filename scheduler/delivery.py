@@ -512,7 +512,15 @@ async def publish_now(bot, post: dict, targets: list, folder_id: int | None = No
     for channel_id, signature in targets:
         by_signature.setdefault(signature, []).append(str(channel_id))
     media = post.get('media_urls')
-    result = {"sent": [], "failed": [], "retrying": []}
+    result = {"sent": [], "failed": [], "retrying": [], "already": False}
+    # Пост уже опубликован или уходит прямо сейчас (второй админ, старый
+    # экран, запоздавшее нажатие): второй раз не шлётся. Проверка и создание
+    # слота ниже - без await между ними (ревью 23.10).
+    stored = db.get_post_by_id(post['id'])
+    if stored and (stored.get('is_posted') or db.is_post_publishing_now(post['id'])):
+        log.warning(f"[SCHED] пост {post['id']} уже опубликован или публикуется - повторно не шлём")
+        result["already"] = True
+        return result
     for signature, channels in by_signature.items():
         slot_id = db.add_scheduled_post(
             post['id'], channels, clock.utc_now(), text=post.get('text'), image_url=post.get('image_url'),

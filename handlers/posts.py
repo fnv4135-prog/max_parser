@@ -370,53 +370,47 @@ def register(dp: MaxDispatcher) -> None:
     # ------------------------------------------------------------------
     @dp.on_callback("filter_source|")
     async def cb_filter_source(update: Update, bot) -> None:
-        try:
-            user_id = update.user_id
-            if not user_id or not is_admin(user_id):
-                return
-            cb_id = update.callback_id
-            payload = update.callback_data or ""
-            msg_mid = update.message_id
+        user_id = update.user_id
+        if not user_id or not is_admin(user_id):
+            return
+        cb_id = update.callback_id
+        payload = update.callback_data or ""
+        msg_mid = update.message_id
 
-            source_filter = payload.split("|")[1]
-            folder_id = user_selected_folder_for_publish.get(user_id)
-
-
-            if not folder_id:
-                await bot.answer_callback(cb_id, "Выберите город заново через /posts")
-                return
-
-            user_source_filter[user_id] = source_filter
-            posts = await _load_posts(user_id)
+        source_filter = payload.split("|")[1]
+        folder_id = user_selected_folder_for_publish.get(user_id)
 
 
-            if not posts:
-                fname = _SOURCE_NAME.get(source_filter, source_filter)
-                if msg_mid:
-                    await bot.edit_message(
-                        msg_mid,
-                        f"📭 Нет постов из «{fname}».",
-                        attachments=[inline_keyboard(post_restart_kb())],
-                    )
-                else:
-                    await bot.answer_callback(cb_id)
-                return
+        if not folder_id:
+            await bot.answer_callback(cb_id, "Выберите город заново через /posts")
+            return
 
-            user_posts_cache[user_id] = posts
-            user_pages[user_id] = 0
+        user_source_filter[user_id] = source_filter
+        posts = await _load_posts(user_id)
 
-            text, rows = render_posts_page(user_id, 0)
+
+        if not posts:
+            fname = _SOURCE_NAME.get(source_filter, source_filter)
             if msg_mid:
-                await bot.edit_message(msg_mid, text,
-                                       attachments=[inline_keyboard(rows)] if rows else [])
-                user_list_msg_id[user_id] = msg_mid
+                await bot.edit_message(
+                    msg_mid,
+                    f"📭 Нет постов из «{fname}».",
+                    attachments=[inline_keyboard(post_restart_kb())],
+                )
             else:
                 await bot.answer_callback(cb_id)
-        except Exception:
-            try:
-                await bot.answer_callback(update.callback_id, "❌ Ошибка")
-            except Exception:
-                pass
+            return
+
+        user_posts_cache[user_id] = posts
+        user_pages[user_id] = 0
+
+        text, rows = render_posts_page(user_id, 0)
+        if msg_mid:
+            await bot.edit_message(msg_mid, text,
+                                   attachments=[inline_keyboard(rows)] if rows else [])
+            user_list_msg_id[user_id] = msg_mid
+        else:
+            await bot.answer_callback(cb_id)
 
     # ------------------------------------------------------------------
     # Пагинация

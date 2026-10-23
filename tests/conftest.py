@@ -84,4 +84,6 @@ def bot_touches_only_its_own_messages(caplog):
     assert not denied, f"bot tried to change messages it did not send: {denied}"
     lost = [t for bot in FakeBot.instances for t in bot.plain_with_tags]
     lost += [r.getMessage() for r in caplog.records if "[MAX_TEXT]" in r.getMessage()]
+    twice = [r.getMessage() for r in caplog.records if "answered twice" in r.getMessage()]
+    assert not twice, f"a handler answered its press twice - the second pop-up is never shown: {twice}"
     assert not lost, f"HTML sent as plain text (tags would show as is; build it as Markup): {lost}"

@@ -104,3 +104,53 @@ def test_the_same_delay_everywhere_points_at_the_clock():
     assert "сбитые часы" not in "\n".join(daily_check.section_delay(real))
     few = records[:3]                                                   # three equal ones prove nothing yet
     assert "сбитые часы" not in "\n".join(daily_check.section_delay(few))
+
+
+def test_buttons_are_summed_by_button():
+    records = [
+        ("2026-10-23 01:00:00", "INFO", "max_api.press",
+         "[PRESS] ap_review answer=0.00s ok=0.06s screen=0.40s total=0.41s user=1"),
+        ("2026-10-23 01:00:05", "INFO", "max_api.press",
+         "[PRESS] ap_review answer=0.00s ok=0.05s screen=0.60s total=4.61s user=1"),   # the screen counts, not the end
+        ("2026-10-23 01:01:00", "WARNING", "max_api.press",
+         "[PRESS_SLOW] ap_rebuild answer=0.30s ok=0.35s screen=- total=8.20s user=1: "
+         "the screen did not change for 8.2s"),
+        ("2026-10-23 01:01:02", "INFO", "max_api.press",
+         "[PRESS_BUSY] ap_rebuild while ap_rebuild is handled: dropped (user=1)"),
+        ("2026-10-23 01:02:00", "WARNING", "max_api.press",
+         "[PRESS] ap_city: MAX did not take the answer to the press: TimeoutError: "),
+        ("2026-10-23 01:03:00", "WARNING", "max_api",
+         "[PRESS_STUCK] ap_rebuild still handled after 60s (user=1)"),
+    ]
+    text = "\n".join(daily_check.section_buttons(records))
+    assert ("нажатий 3, экран дольше 1 с без изменений 1, повторных во время действия 1, ответ не принят MAX 1, "
+            "зависших или оставивших «⏳» 1") in text
+    lines = text.split("\n")
+    assert lines[1].split()[0] == "ap_rebuild" and "худший 8.2 с" in lines[1] and "медленных 1" in lines[1]
+    assert "ap_review" in lines[2] and "обычно 0.6 с" in lines[2]
+    assert daily_check.section_buttons([]) == ["7. Кнопки: нажатий не было"]
+
+
+def test_a_real_press_line_is_read_by_the_daily_check(caplog):
+    """The [PRESS] line press.py writes is the one the daily check reads."""
+    import asyncio
+    import logging
+
+    from fakes import FakeBot
+    from max_api import MaxDispatcher
+
+    bot = FakeBot()
+    bot.own.add("screen")
+    dp = MaxDispatcher(bot)
+
+    @dp.on_callback("ap_city|")
+    async def handler(update, bot):
+        await bot.edit_message("screen", "Город")
+
+    raw = {"update_type": "message_callback",
+           "callback": {"callback_id": "c", "payload": "ap_city|7", "user": {"user_id": 1}},
+           "message": {"recipient": {"chat_id": 100}, "body": {"mid": "screen"}}}
+    with caplog.at_level(logging.INFO, logger="max_api.press"):
+        asyncio.run(dp._dispatch(raw))
+    records = [("2026-10-23 01:00:00", r.levelname, r.name, r.getMessage()) for r in caplog.records]
+    assert "ap_city" in "\n".join(daily_check.section_buttons(records)).split("\n")[1]

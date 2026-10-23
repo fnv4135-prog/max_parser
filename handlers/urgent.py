@@ -10,8 +10,8 @@
 кнопки "Пропустить" больше нет -- она объединена с "Далее".
 """
 import logging
-from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import is_admin, show_main
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of, press
+from handlers._kb import is_admin, show_main, with_note
 from database import db
 from state import set_state, clear_state, in_state, UrgentStates, user_editing_urgent_id
 from utils.delete_utils import delete_message_later
@@ -26,10 +26,9 @@ _DEFAULT_URGENT_WORDS = [
 ]
 
 
-_urgent_processing: set = set()
-# Пока user_id внутри этого множества -- игнорируем повторные клики по Срочным
-# (навигация и публикация), чтобы двойной тап не гонял индекс вхолостую и не
-# слал пост в каналы дважды. Снимается в finally, не залипает при исключении.
+# Повторное нажатие, пока предыдущее обрабатывается, отсекает диспетчер для
+# всех кнопок бота (max_api/press.py, 23.10): двойной тап не гоняет очередь
+# вхолостую и не шлёт пост в каналы дважды.
 
 
 def _ensure_defaults():
@@ -48,11 +47,12 @@ def _urgent_kb(post_id: int) -> list:
     ]
 
 
-async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
+async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None, note: str = None):
     """Отрисовывает переданный пост (или 'очередь пуста', если post falsy).
-    Какой именно пост показать -- решает вызывающий код, эта функция только рендерит."""
+    Какой именно пост показать -- решает вызывающий код, эта функция только рендерит.
+    note - итог предыдущего действия первой строкой ("✅ Опубликовано в 3 канала")."""
     if not post:
-        text = "Нет новых срочных новостей."
+        text = with_note(note, "Нет новых срочных новостей.")
         if msg_mid:
             try:
                 await bot.edit_message(msg_mid, text, attachments=[
@@ -72,7 +72,7 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
     # Текст экранирован, форматирование админа видно, первые 900 символов (#91, #92).
     nav_text = render(
         post.get('text'), post.get('text_markup'),
-        before=Markup("<b>СРОЧНАЯ</b> — {}\n\n").format(city),
+        before=with_note(note, Markup("<b>СРОЧНАЯ</b> — {}\n\n").format(city)),
         after=Markup("\n\nКлючевое слово: <b>{}</b>\nВсего в очереди: {}").format(urgent_word or "", total),
         max_visible=URGENT_PREVIEW_CHARS,
     )
@@ -100,7 +100,7 @@ async def _render_urgent(bot, chat_id: int, post: dict, msg_mid: str = None):
         await send_with_media(bot, media_urls, show, extra=[kb_att])
 
 
-async def _show_next_urgent(bot, chat_id: int, after_post: dict = None, msg_mid: str = None):
+async def _show_next_urgent(bot, chat_id: int, after_post: dict = None, msg_mid: str = None, note: str = None):
     """Показывает следующий пост в очереди. Без after_post -- самый новый
     (точка входа в раздел). С after_post -- первый строго старше него по
     (parsed_at, id) -- keyset-навигация, не зависит от того, сколько новых
@@ -109,15 +109,15 @@ async def _show_next_urgent(bot, chat_id: int, after_post: dict = None, msg_mid:
         post = db.get_next_urgent_post()
     else:
         post = db.get_next_urgent_post(after_post.get('parsed_at'), after_post['id'])
-    await _render_urgent(bot, chat_id, post, msg_mid=msg_mid)
+    await _render_urgent(bot, chat_id, post, msg_mid=msg_mid, note=note)
 
 
-async def _show_same_urgent(bot, chat_id: int, post_id: int, msg_mid: str = None):
+async def _show_same_urgent(bot, chat_id: int, post_id: int, msg_mid: str = None, note: str = None):
     """Показывает конкретный пост по id (не 'следующий', а именно этот) --
     используется после отмены/сохранения правки, где нужно вернуться туда же,
     откуда пришли, а не двигаться по очереди дальше."""
     post = db.get_post_by_id(post_id)
-    await _render_urgent(bot, chat_id, post, msg_mid=msg_mid)
+    await _render_urgent(bot, chat_id, post, msg_mid=msg_mid, note=note)
 
 
 def register(dp: MaxDispatcher) -> None:
@@ -141,37 +141,30 @@ def register(dp: MaxDispatcher) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         cb_id   = update.callback_id
-        if user_id in _urgent_processing:
-            log.warning(f"[ANTIFLOOD] urg_next заблокирован повторный клик: user_id={user_id}")
-            await bot.answer_callback(cb_id, "Секунду, ещё обрабатываю предыдущее...")
-            return
         payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
         msg_mid = update.message_id
         chat_id = update.chat_id or user_id
 
-        _urgent_processing.add(user_id)
-        try:
-            current = db.get_post_by_id(post_id)
-            if current:
-                db.set_urgent_status(post_id, 'skipped')
-                db.dismiss_duplicate_urgent(post_id)
-                # 01.09: то же решение человека, что и "Заменить" в автопилоте -
-                # отклонённый вручную текст не должен прийти повторно от другого
-                # источника. ИИ-отказы (urgent_worker в scheduler/jobs.py) не трогаем -
-                # доверяем той же модели, что уже отбирает посты в автопилот,
-                # и не хотим тратить лишний вызов ollama на заведомо отклонённое.
-                folder_id = current.get('folder_id')
-                text = current.get('text')
-                if folder_id is not None and text:
-                    try:
-                        db._save_fingerprint(folder_id, text)
-                    except Exception as e:
-                        log.warning(f"cb_urg_next: не удалось сохранить отпечаток поста {post_id}: {e}")
-            await bot.answer_callback(cb_id)
-            await _show_next_urgent(bot, chat_id, after_post=current, msg_mid=msg_mid)
-        finally:
-            _urgent_processing.discard(user_id)
+        current = db.get_post_by_id(post_id)
+        # Только из очереди: "Далее" со старого экрана не снимает срочную, которую
+        # тем временем публикует или опубликовал другой админ (23.10).
+        if current and db.skip_urgent(post_id):
+            db.dismiss_duplicate_urgent(post_id)
+            # 01.09: то же решение человека, что и "Заменить" в автопилоте -
+            # отклонённый вручную текст не должен прийти повторно от другого
+            # источника. ИИ-отказы (urgent_worker в scheduler/jobs.py) не трогаем -
+            # доверяем той же модели, что уже отбирает посты в автопилот,
+            # и не хотим тратить лишний вызов ollama на заведомо отклонённое.
+            folder_id = current.get('folder_id')
+            text = current.get('text')
+            if folder_id is not None and text:
+                try:
+                    db._save_fingerprint(folder_id, text)
+                except Exception as e:
+                    log.warning(f"cb_urg_next: не удалось сохранить отпечаток поста {post_id}: {e}")
+        await bot.answer_callback(cb_id)
+        await _show_next_urgent(bot, chat_id, after_post=current, msg_mid=msg_mid)
 
     @dp.on_callback("urg_pub|")
     async def cb_urg_pub(update: Update, bot) -> None:
@@ -210,10 +203,6 @@ def register(dp: MaxDispatcher) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id): return
         cb_id   = update.callback_id
-        if user_id in _urgent_processing:
-            log.warning(f"[ANTIFLOOD] urg_pub_confirm заблокирован повторный клик: user_id={user_id}")
-            await bot.answer_callback(cb_id, "Секунду, публикация уже идёт...")
-            return
         payload = update.callback_data or ""
         post_id = int(payload.split("|")[1])
         msg_mid = update.message_id
@@ -229,29 +218,48 @@ def register(dp: MaxDispatcher) -> None:
             await bot.answer_callback(cb_id, "Нет каналов для публикации")
             return
 
-        _urgent_processing.add(user_id)
+        # Забрать срочную на публикацию: второй админ или запоздавшее нажатие
+        # её не опубликует второй раз (23.10).
+        if not db.claim_urgent(post_id):
+            note = "⚠️ Эту срочную уже публикуют, опубликовали или сняли"
+            await bot.answer_callback(cb_id, note)
+            await _show_next_urgent(bot, chat_id, after_post=post, msg_mid=msg_mid, note=note)
+            return
+        from scheduler.delivery import publish_now
         try:
-            from scheduler.delivery import publish_now
+            await press.progress(bot, f"Публикую в {len(channels)} канал(ов)…")
             # Та же доставка, что у плана: сверка, повторы, итог в базе (#81).
             result = await publish_now(bot, post, [(ch['channel_id'], ch.get('signature')) for ch in channels],
                                        folder_id=post['folder_id'])
-            if not (result["sent"] or result["retrying"]):
-                log.error(f"[URGENT] пост {post_id} не опубликован ни в один канал - остаётся в очереди")
-                await bot.answer_callback(cb_id, "Не удалось опубликовать, пост остался в очереди")
-                return
-            db.set_urgent_status(post_id, 'published')
-            dismissed = db.dismiss_duplicate_urgent(post_id)
-            notice = f"Опубликовано в {len(result['sent'])} канал(ов)"
-            if result["retrying"]:
-                notice += f", ещё {len(result['retrying'])} - повтор в ближайшие минуты"
-            if result["failed"]:
-                notice += f", не удалось: {len(result['failed'])}"
-            if dismissed:
-                notice += f", ещё {dismissed} дублей снято из очереди"
-            await bot.answer_callback(cb_id, notice)
-            await _show_next_urgent(bot, chat_id, after_post=post, msg_mid=msg_mid)
-        finally:
-            _urgent_processing.discard(user_id)
+        except BaseException:
+            db.resolve_urgent(post_id)          # не висеть в 'publishing' до перезапуска
+            raise
+        if result["already"]:
+            db.resolve_urgent(post_id)
+            note = "⚠️ Этот пост уже опубликован или публикуется - повторно не отправлен"
+            await bot.answer_callback(cb_id, note)
+            await _show_next_urgent(bot, chat_id, after_post=post, msg_mid=msg_mid, note=note)
+            return
+        if not (result["sent"] or result["retrying"]):
+            log.error(f"[URGENT] пост {post_id} не опубликован ни в один канал - остаётся в очереди")
+            db.release_urgent(post_id)
+            note = "❌ Не удалось опубликовать, пост остался в очереди"
+            await bot.answer_callback(cb_id, note)
+            await _show_same_urgent(bot, chat_id, post_id, msg_mid=msg_mid, note=note)
+            return
+        db.set_urgent_status(post_id, 'published')
+        dismissed = db.dismiss_duplicate_urgent(post_id)
+        notice = f"✅ Опубликовано в {len(result['sent'])} канал(ов)"
+        if result["retrying"]:
+            notice += f", ещё {len(result['retrying'])} - повтор в ближайшие минуты"
+        if result["failed"]:
+            notice += f", не удалось: {len(result['failed'])}"
+        if dismissed:
+            notice += f", ещё {dismissed} дублей снято из очереди"
+        await bot.answer_callback(cb_id, notice)
+        # Итог - сразу: следующая срочная ниже ещё грузит своё медиа.
+        await press.progress(bot, "Открываю следующую…", result=notice)
+        await _show_next_urgent(bot, chat_id, after_post=post, msg_mid=msg_mid, note=notice)
 
     @dp.on_callback("urg_pub_cancel|")
     async def cb_urg_pub_cancel(update: Update, bot) -> None:
