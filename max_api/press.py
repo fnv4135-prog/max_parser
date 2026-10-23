@@ -185,8 +185,8 @@ class PressScope:
 
 
 async def progress(bot, text: str, result: Optional[str] = None) -> None:
-    """A long action: its screen says what is going on at once, without the
-    buttons (a press on them would wait behind this one anyway). The result
+    """A long action: its screen says what is going on at once (text only: the
+    media and the buttons stay, a press on them is answered "busy"). The result
     replaces it; if the handler never redraws the screen, the dispatcher does
     (MaxDispatcher._settle_screen). Outside a press - nothing to show it on.
 
@@ -208,7 +208,11 @@ async def progress(bot, text: str, result: Optional[str] = None) -> None:
 
     async def show() -> None:
         try:
-            await bot.edit_message(press.message_id, shown, attachments=[], timeout=PROGRESS_LIMIT)
+            # Только текст: медиа и кнопки остаются. Правка, убирающая фото, а следом
+            # возвращающая его, у MAX шла до 10 с, и приложение админа зависало
+            # на промежуточном экране (23.10). Нажатия на старые кнопки ловит
+            # защита от повторного нажатия.
+            await bot.edit_message(press.message_id, shown, attachments=None, timeout=PROGRESS_LIMIT)
         except Exception as e:
             press.progress_shown = False            # the old screen with its buttons is still there
             log.warning(f"[PRESS] {press.action}: progress not shown: {type(e).__name__}: {e}")

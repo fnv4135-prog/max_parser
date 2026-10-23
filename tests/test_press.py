@@ -278,7 +278,7 @@ def test_progress_shows_on_the_pressed_screen_without_buttons():
 
     asyncio.run(dp._dispatch(callback("ap_rebuild|7")))
     assert [c[1:4] for c in bot.calls if c[0] == "edit"] == [
-        ("screen", "⏳ Пересобираю план…", []), ("screen", "План готов", None)]
+        ("screen", "⏳ Пересобираю план…", None), ("screen", "План готов", None)]   # media and buttons kept
 
 
 def test_progress_outside_a_press_does_nothing():
