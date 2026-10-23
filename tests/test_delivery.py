@@ -326,7 +326,7 @@ def test_publish_now_goes_through_the_same_delivery(now):
     result = asyncio.run(delivery.publish_now(bot, db.get_post_by_id(pid),
                                               [(CHANNEL, "Подпись А"), (OTHER, "Подпись Б")], folder_id=CITY))
 
-    assert result == {"sent": [str(CHANNEL)], "failed": [], "retrying": [str(OTHER)]}
+    assert result == {"sent": [str(CHANNEL)], "failed": [], "retrying": [str(OTHER)], "already": False}
     conn = sqlite3.connect(db.db_path)
     rows = conn.execute("SELECT origin, status, signature FROM scheduled_posts ORDER BY id").fetchall()
     conn.close()
@@ -346,7 +346,7 @@ def test_publish_now_keeps_the_edited_text(now):
 def test_publish_now_failing_everywhere_reports_it(now):
     bot = FakeBot(fail_channels={CHANNEL})
     result = asyncio.run(delivery.publish_now(bot, db.get_post_by_id(post()), [(CHANNEL, None)], folder_id=CITY))
-    assert result == {"sent": [], "failed": [str(CHANNEL)], "retrying": []}
+    assert result == {"sent": [], "failed": [str(CHANNEL)], "retrying": [], "already": False}
 
 
 # --- the plan's state survives a restart ------------------------------------------------------
@@ -692,3 +692,81 @@ def test_partly_delivered_replacement_is_retried_on_the_rest(monkeypatch, now):
     run(monkeypatch, bot)
     assert (sends(bot, CHANNEL), sends(bot, OTHER)) == (1, 1)
     assert row(sid)[0] == "sent"
+
+
+def test_publish_now_does_not_send_a_post_twice(now):
+    """A second admin, an old screen or a late tap: the post is already out or on its way."""
+    pid = post()
+    bot = FakeBot(faults={CHANNEL: [MaxNetworkError("down")]})
+    first = asyncio.run(delivery.publish_now(bot, db.get_post_by_id(pid), [(CHANNEL, None)], folder_id=CITY))
+    assert first["retrying"] == [str(CHANNEL)]                      # on its way: a retry is pending
+    again = asyncio.run(delivery.publish_now(bot, db.get_post_by_id(pid), [(CHANNEL, None)], folder_id=CITY))
+    assert again["already"] and again["sent"] == []
+    assert len([c for c in bot.calls if c[0] in ("send", "refused")]) == 1
+
+
+def test_two_plan_builds_at_once_do_not_double_the_slots(monkeypatch):
+    """"Пересобрать" on one screen while the planner (or another screen) builds
+    the same city's plan: the model is slow, both pick the same free slots."""
+    from fakes import set_msk_now
+    from scheduler import autopilot_jobs as aj
+    from test_clock import _autopilot_city
+    from utils import ai_filter as af
+    _autopilot_city()
+    conn = sqlite3.connect(db.db_path)
+    conn.execute("UPDATE posts SET ai_model = NULL")                  # unchecked: the model is asked
+    conn.commit()
+    conn.close()
+
+    async def slow(text, *, folder_id, city="", source="", post_id=None, background=False):
+        await asyncio.sleep(0.02)
+        return {"passed": True, "reason": "ок", "model": "m"}
+    monkeypatch.setattr(af, "classify_post", slow)
+    monkeypatch.setattr(aj, "classify_post", slow)
+    bot = FakeBot()
+    monkeypatch.setattr(aj, "get_bot", lambda: bot)
+    set_msk_now(monkeypatch, datetime(2026, 10, 3, 10, 30))
+
+    async def both():
+        await asyncio.gather(aj.build_autopilot_plan(1), aj.build_autopilot_plan(1))
+    asyncio.run(both())
+
+    conn = sqlite3.connect(db.db_path)
+    rows = conn.execute("SELECT scheduled_at, post_id FROM scheduled_posts WHERE status = 'pending'").fetchall()
+    conn.close()
+    times = [r[0] for r in rows]
+    posts_ = [r[1] for r in rows]
+    assert len(times) == len(set(times)) == 7 and len(posts_) == len(set(posts_))
+
+
+def test_a_post_taken_meanwhile_by_another_slot_is_not_planned_twice(monkeypatch):
+    """While the model checks, an admin put the same post into a deferred slot."""
+    from fakes import set_msk_now
+    from scheduler import autopilot_jobs as aj
+    from test_clock import _autopilot_city
+    from utils import ai_filter as af
+    _autopilot_city(posts=2)
+    conn = sqlite3.connect(db.db_path)
+    conn.execute("UPDATE posts SET ai_model = NULL")
+    conn.commit()
+    conn.close()
+    taken = []
+
+    async def slow(text, *, folder_id, city="", source="", post_id=None, background=False):
+        if not taken:
+            taken.append(post_id)
+            db.add_scheduled_post(post_id, ["-501"], datetime(2026, 10, 9, 12, 0), text=text,
+                                  folder_id=1, origin="admin")
+        await asyncio.sleep(0.01)
+        return {"passed": True, "reason": "ок", "model": "m"}
+    monkeypatch.setattr(af, "classify_post", slow)
+    monkeypatch.setattr(aj, "classify_post", slow)
+    bot = FakeBot()
+    monkeypatch.setattr(aj, "get_bot", lambda: bot)
+    set_msk_now(monkeypatch, datetime(2026, 10, 3, 10, 30))
+    asyncio.run(aj.build_autopilot_plan(1))
+
+    conn = sqlite3.connect(db.db_path)
+    held = [r[0] for r in conn.execute("SELECT post_id FROM scheduled_posts WHERE status = 'pending'")]
+    conn.close()
+    assert held.count(taken[0]) == 1

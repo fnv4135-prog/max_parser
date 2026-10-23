@@ -18,6 +18,7 @@
 пропускали его без проверки (fail open), и так проходила реклама.
 """
 import asyncio
+import contextvars
 import itertools
 import json
 import logging
@@ -658,7 +659,9 @@ async def _enqueue(prompt: str, schema: dict, source: str, background: bool,
         if data is not None:
             return data, API_MODEL
     if _worker_task is None or _worker_task.done():
-        _worker_task = asyncio.create_task(_queue_worker())
+        # Свой контекст: очередь живёт дольше нажатия админа, которое её
+        # запустило, и не должна держать его (max_api/press.py, 23.10).
+        _worker_task = asyncio.create_task(_queue_worker(), context=contextvars.Context())
     priority = _priority_for(source, background)
     loop = asyncio.get_running_loop()
     future = loop.create_future()

@@ -226,16 +226,22 @@ def test_full_plan_is_not_built_again(model, monkeypatch):
 
 def test_rebuild_tells_the_admin_how_many_posts(admin, model, monkeypatch):
     """build_autopilot_plan returns (slots, city): the buttons counted the pair
-    and always said 2."""
+    and always said 2. 23.10: the result is on the city screen, the long
+    build shows progress."""
     async def three(folder_id):
         return [(1, {}, None), (2, {}, None), (3, {}, None)], "Город"
 
     monkeypatch.setattr(aj, "build_autopilot_plan", three)
     admin.press(f"ap_rebuild|{CHELYABINSK}")
-    admin.press(f"ap_run_now|{CHELYABINSK}")
+    screens = [str(c[2]) for c in admin.bot.calls if c[0] == "edit"]
+    assert screens[0].startswith("⏳ Пересобираю план")                  # progress at once, then the result
+    assert screens[-1].startswith("✅ План пересобран: 3 постов")
+    assert admin.bot.answers() == ["✅ План пересобран: 3 постов"]       # the pop-up too: the fake is quick
 
-    assert "План пересформирован: 3 постов" in admin.bot.answers()
-    assert any("Запланировано 3 постов" in str(c[2]) for c in admin.bot.calls if c[0] == "send")
+    admin.press(f"ap_run_now|{CHELYABINSK}")
+    screens = [str(c[2]) for c in admin.bot.calls if c[0] == "edit"]
+    assert screens[-1].startswith("✅ Запланировано 3 постов")
+    assert not [c for c in admin.bot.calls if c[0] == "send"]             # the same screen, no extra message
 
 
 @pytest.mark.parametrize("models_down, expected", [
@@ -305,6 +311,10 @@ def test_replace_without_a_verdict_keeps_the_slot(admin, model):
     assert model["calls"] == [unchecked]                              # stopped after the first
     assert admin.bot.answers() == [AI_UNAVAILABLE]
     assert not any("Удалить слот без замены" in str(c[2]) for c in admin.bot.calls if c[0] in ("send", "edit"))
+    screens = [str(c[2]) for c in admin.bot.calls if c[0] == "edit"]
+    assert screens[0].startswith("⏳ Ищу замену")                       # the model is asked: progress at once
+    assert screens[-1].startswith(f"⚠️ {AI_UNAVAILABLE}")              # the plan back, with why
+    assert "пост 1/1" in screens[-1]
 
 
 def test_replace_skips_a_rejected_post_then_stops_without_a_verdict(admin, model):
@@ -330,6 +340,10 @@ def test_replace_takes_a_checked_post_even_with_the_model_down(admin, model):
 
     assert db.get_scheduled_by_id(sid)["post_id"] == checked
     assert model["calls"] == []
+    screens = [str(c[2]) for c in admin.bot.calls if c[0] == "edit"]
+    assert not any(s.startswith("⏳") for s in screens)                 # no model call - no progress flash
+    assert screens[-1].startswith("✅ Пост заменён")
+    assert admin.bot.answers() == ["Пост заменён"]
 
 
 def test_replace_with_nothing_at_all_still_offers_to_delete(admin, model):
@@ -339,3 +353,76 @@ def test_replace_with_nothing_at_all_still_offers_to_delete(admin, model):
     admin.press(f"ap_replace|{CHELYABINSK}|{sid}|0|{DAY}")
 
     assert any("Нет подходящих постов" in str(c[2]) for c in admin.bot.calls if c[0] == "edit")
+
+
+def test_replace_after_a_model_check_shows_progress_then_the_new_post(admin, model):
+    planned = post(CHELYABINSK, "planned", approved=True)
+    fresh = post(CHELYABINSK, "fresh", 1)
+    sid = slot(planned)
+    model["answers"] = {fresh: True}
+
+    admin.press(f"ap_replace|{CHELYABINSK}|{sid}|0|{DAY}")
+
+    assert db.get_scheduled_by_id(sid)["post_id"] == fresh
+    screens = [str(c[2]) for c in admin.bot.calls if c[0] == "edit"]
+    assert screens[0].startswith("⏳ Ищу замену") and screens[-1].startswith("✅ Пост заменён")
+    assert "fresh" in screens[-1]
+
+
+def test_replace_shows_progress_once_however_many_posts_the_model_checks(admin, model):
+    planned = post(CHELYABINSK, "planned", approved=True)
+    first = post(CHELYABINSK, "first", 1)
+    second = post(CHELYABINSK, "second", 2)
+    sid = slot(planned)
+    model["answers"] = {first: False, second: True}
+
+    admin.press(f"ap_replace|{CHELYABINSK}|{sid}|0|{DAY}")
+
+    assert db.get_scheduled_by_id(sid)["post_id"] == second
+    assert [str(c[2]) for c in admin.bot.calls if c[0] == "edit"].count("⏳ Ищу замену: проверяю пост…") == 1
+
+
+def test_two_admins_replacing_the_same_slot_do_not_delete_each_others_posts(admin, model, monkeypatch):
+    """While the model checks for admin 1, admin 2 replaced the slot."""
+    from handlers.autopilot import SLOT_CHANGED
+    planned = post(CHELYABINSK, "planned", approved=True)
+    fresh = post(CHELYABINSK, "fresh", 1)
+    other = post(CHELYABINSK, "other", 3)
+    sid = slot(planned)
+    model["answers"] = {fresh: True}
+    real = af.classify_post
+
+    async def meanwhile(text, **kw):
+        db.update_scheduled_post(sid, post_id=other, text="other", image_url=None, media_list=None)
+        return await real(text, **kw)
+    monkeypatch.setattr(af, "classify_post", meanwhile)
+
+    admin.press(f"ap_replace|{CHELYABINSK}|{sid}|0|{DAY}")
+
+    assert db.get_scheduled_by_id(sid)["post_id"] == other            # admin 2's choice stays
+    assert db.get_post_by_id(other) is not None and db.get_post_by_id(planned) is not None
+    assert [str(c[2]) for c in admin.bot.calls if c[0] == "edit"][-1].startswith(f"⚠️ {SLOT_CHANGED}")
+
+
+def test_replace_from_an_old_screen_does_not_replace_a_post_nobody_saw(admin, model):
+    """Admin A replaced X with Y; admin B still sees X and presses "Заменить"."""
+    from handlers.autopilot import SLOT_CHANGED
+    x = post(CHELYABINSK, "x", approved=True)
+    y = post(CHELYABINSK, "y", 2, approved=True)
+    post(CHELYABINSK, "z", 3, approved=True)
+    sid = slot(x)
+    db.update_scheduled_post(sid, post_id=y, text="y", image_url=None, media_list=None)   # admin A
+
+    admin.press(f"ap_replace|{CHELYABINSK}|{sid}|0|{DAY}|{x}")                         # B's old button
+
+    assert db.get_scheduled_by_id(sid)["post_id"] == y and db.get_post_by_id(y) is not None
+    assert [str(c[2]) for c in admin.bot.calls if c[0] == "edit"][-1].startswith(f"⚠️ {SLOT_CHANGED}")
+
+
+def test_the_replace_button_carries_the_post_it_replaces(admin, model):
+    x = post(CHELYABINSK, "x", approved=True)
+    sid = slot(x)
+    admin.press(f"ap_review|{CHELYABINSK}|{DAY}|0")
+    from fakes import payloads
+    _, buttons = admin.bot.last_screen()
+    assert f"ap_replace|{CHELYABINSK}|{sid}|0|{DAY}|{x}" in payloads(buttons)

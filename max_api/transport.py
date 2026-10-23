@@ -73,13 +73,17 @@ class Transport:
             await self._session.close()
 
     async def request(self, method: str, path: str, params: Optional[Dict] = None,
-                      json_body: Optional[Dict] = None) -> Dict:
-        """A call to the MAX API; the parsed answer or MaxAPIError/MaxNetworkError."""
+                      json_body: Optional[Dict] = None, timeout: Optional[float] = None) -> Dict:
+        """A call to the MAX API; the parsed answer or MaxAPIError/MaxNetworkError.
+        timeout - this request's own limit in seconds instead of the session's 60."""
+        # Only a request with its own limit passes `timeout`: aiohttp takes an
+        # explicit None as "no limit at all", not as "the session's" (review 23.10).
+        own_limit = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout else {}
         for attempt in range(RATE_LIMIT_RETRIES + 1):
             await self._limiter.acquire()
             try:
-                async with self._session.request(method, self._base_url + path,
-                                                 params=params, json=json_body) as resp:
+                async with self._session.request(method, self._base_url + path, params=params,
+                                                 json=json_body, **own_limit) as resp:
                     raw = await resp.text()
                     if resp.status == 429 and attempt < RATE_LIMIT_RETRIES:
                         retry_after = float(resp.headers.get("Retry-After", "1"))
@@ -91,12 +95,13 @@ class Transport:
                 raise MaxNetworkError(str(e)) from e
         raise AssertionError("unreachable")
 
-    async def message_request(self, method: str, params: Dict, body: Dict) -> Dict:
+    async def message_request(self, method: str, params: Dict, body: Dict,
+                              timeout: Optional[float] = None) -> Dict:
         """POST/PUT /messages, waiting while MAX processes the attachments."""
         waited = 0
         for attempt, pause in enumerate((*NOT_READY_WAITS, None), start=1):
             try:
-                result = await self.request(method, "/messages", params=params, json_body=body)
+                result = await self.request(method, "/messages", params=params, json_body=body, timeout=timeout)
             except MaxAPIError as e:
                 if e.code != "attachment.not.ready":
                     raise

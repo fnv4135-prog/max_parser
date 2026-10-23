@@ -25,7 +25,7 @@ Flow:
 """
 import logging
 
-from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, press
 from handlers._kb import is_admin, build_list_kb, post_publish_kb, post_restart_kb, city_button, city_kb
 from handlers.posts import sort_newest_first
 from database import db
@@ -278,10 +278,7 @@ def register(dp: MaxDispatcher) -> None:
         # Удаляем превью-сообщения (медиа + кнопки) кроме текущего
         await _cleanup_post_messages(bot, chat_id, user_id, except_mid=msg_mid)
 
-        # Показываем индикатор
-        if msg_mid:
-            try: await bot.edit_message(msg_mid, "⏳ Публикую...", attachments=[])
-            except Exception: pass
+        await press.progress(bot, f"Публикую в {len(selected)} канал(ов)…")
 
         custom_sig = user_custom_signature.get(user_id)
         folder_id = user_selected_folder_for_publish.get(user_id)
@@ -309,6 +306,8 @@ def register(dp: MaxDispatcher) -> None:
                 user_pages.pop(user_id, None)
 
         text = f"✅ Опубликовано в {len(result['sent'])} канал(ов)."
+        if result["already"]:
+            text = "⚠️ Этот пост уже опубликован или публикуется - повторно не отправлен."
         if result["retrying"]:
             text += f"\n⏳ Повтор в ближайшие минуты: {', '.join(result['retrying'])}"
         if result["failed"]:

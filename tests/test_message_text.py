@@ -250,7 +250,7 @@ def test_every_send_and_edit_goes_through_the_guard():
     from max_api import MaxBot
     bodies = []
 
-    async def request(self, method, path, params=None, json_body=None):
+    async def request(self, method, path, params=None, json_body=None, timeout=None):
         bodies.append(json_body["text"])
         return {"message": {"body": {"mid": "m"}}}
 

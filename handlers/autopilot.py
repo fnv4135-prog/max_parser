@@ -3,8 +3,8 @@ import logging
 import time
 from datetime import datetime, timedelta
 
-from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import is_admin, show_main, city_button, city_kb
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of, press
+from handlers._kb import is_admin, show_main, city_button, city_kb, with_note
 from database import db
 from utils import clock
 from utils.message_text import admin_text, dump_markup, render
@@ -116,6 +116,19 @@ def _time_kb(folder_id: int, cb_prefix: str) -> list:
     return rows
 
 
+async def _show_city(bot, msg_mid, folder_id: int, note: str | None = None) -> None:
+    """Экран города автопилота, с итогом действия первой строкой."""
+    if not msg_mid:
+        return
+    folder = db.get_folder_by_id(folder_id)
+    fname  = folder['name'] if folder else f"Город #{folder_id}"
+    try:
+        await bot.edit_message(msg_mid, with_note(note, _city_text(folder_id, fname)),
+                               attachments=[inline_keyboard(_city_kb(folder_id))])
+    except Exception as e:
+        log.warning(f"[AUTOPILOT] экран города {folder_id} не обновился: {type(e).__name__}: {e}")
+
+
 def _cb_prefix(payload: str) -> str:
     """Определяет источник колбэка: главное меню (today_) или автопилот (ap_)."""
     return "today" if payload.startswith("today_") else "ap"
@@ -142,7 +155,8 @@ def _empty_kb(folder_id: int, cb_prefix: str = "ap") -> list:
     return [_back_row(cb_prefix, folder_id)]
 
 
-def _review_kb(folder_id: int, index: int, total: int, scheduled_id: int, date_str: str, cb_prefix: str = "ap") -> list:
+def _review_kb(folder_id: int, index: int, total: int, scheduled_id: int, date_str: str, cb_prefix: str = "ap",
+               post_id: int | None = None) -> list:
     rows = []
     nav = []
     if index > 0:
@@ -155,7 +169,9 @@ def _review_kb(folder_id: int, index: int, total: int, scheduled_id: int, date_s
         rows.append(nav)
     rows.append([
         btn_callback("Редактировать",    f"{cb_prefix}_edit|{scheduled_id}|{folder_id}|{index}|{date_str}"),
-        btn_callback("Заменить",         f"{cb_prefix}_replace|{folder_id}|{scheduled_id}|{index}|{date_str}"),
+        # Номер поста, который админ видит: "Заменить" меняет именно его (23.10).
+        btn_callback("Заменить",         f"{cb_prefix}_replace|{folder_id}|{scheduled_id}|{index}|{date_str}"
+                                         + (f"|{post_id}" if post_id else "")),
     ])
     rows.append(_back_row(cb_prefix, folder_id))
     return rows
@@ -189,9 +205,10 @@ def _review_text(sch: dict, fname: str, index: int, total: int, time_str: str) -
 
 
 async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, date_str: str,
-                       cb_prefix: str = "ap", chat_id: int | None = None) -> None:
+                       cb_prefix: str = "ap", chat_id: int | None = None, note: str | None = None) -> None:
     """Экран поста плана: правкой сообщения msg_mid или, если его нет (после
-    правки текста), новым сообщением в chat_id.
+    правки текста), новым сообщением в chat_id. note - итог действия первой
+    строкой ("✅ Пост заменён").
 
     MAX не принял показ с медиа - пост показывается без них (fallback=yes в
     [REVIEW_TIMING], #48). 22.10 (#81): раньше новое сообщение показывал
@@ -216,7 +233,7 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, dat
     scheduled = db.get_scheduled_by_folder(folder_id, target_date=date_str)
     if not scheduled:
         try:
-            await show(f"{fname} — нет запланированных постов на эту дату.",
+            await show(with_note(note, f"{fname} — нет запланированных постов на эту дату."),
                        [inline_keyboard(_empty_kb(folder_id, cb_prefix))])
         except Exception as e:
             log.warning(f"[REVIEW] экран пустого плана не показан: {e}")
@@ -232,7 +249,7 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, dat
     sched_msk = clock.to_msk(sched_time)
     time_str  = sched_msk.strftime("%H:%M")
 
-    nav_text = _review_text(sch, fname, index, total, time_str)
+    nav_text = with_note(note, _review_text(sch, fname, index, total, time_str))
 
     post       = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
     media_urls = []
@@ -242,7 +259,7 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, dat
 
     db_s = time.monotonic() - started
     from utils.post_sender import send_with_media, upload_all_timed
-    kb_att = inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix))
+    kb_att = inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix, sch.get('post_id')))
     uploaded = await upload_all_timed(bot, media_urls)
     timing = uploaded[1]
 
@@ -303,6 +320,7 @@ async def cmd_today_cb(update: Update, bot) -> None:
 
 
 SLOT_GONE = "Этого поста уже нет в плане: он отправлен или удалён"
+SLOT_CHANGED = "Пост в этом слоте уже заменили: показываю план как есть"
 AI_UNAVAILABLE = "Проверенных постов для замены нет, а проверка ИИ сейчас недоступна. Попробуйте через несколько минут"
 
 
@@ -324,7 +342,7 @@ async def _slot_already_sent(bot, cb_id, scheduled_id: int, folder_id: int, inde
     log.info(f"[AUTOPILOT] слот {scheduled_id} города {folder_id}: уже не в плане, "
              f"замена и удаление отменены")
     await bot.answer_callback(cb_id, SLOT_GONE)
-    await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
+    await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix, note=f"⚠️ {SLOT_GONE}")
     return True
 
 
@@ -609,22 +627,15 @@ def register(dp: MaxDispatcher) -> None:
         cb_id     = update.callback_id
         payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        await bot.answer_callback(cb_id, "Пересформирую план...")
+        await press.progress(bot, "Пересобираю план: проверяю посты…")
         db.delete_pending_scheduled(folder_id)
         from scheduler.autopilot_jobs import build_autopilot_plan
         scheduled, _ = await build_autopilot_plan(folder_id)
-        msg_mid = update.message_id
-        folder  = db.get_folder_by_id(folder_id)
-        fname   = folder['name'] if folder else f"Город #{folder_id}"
-        if msg_mid:
-            try:
-                await bot.edit_message(
-                    msg_mid, _city_text(folder_id, fname),
-                    attachments=[inline_keyboard(_city_kb(folder_id))], )
-            except Exception: pass
         # 14.10: build_autopilot_plan отдаёт (слоты, город) - раньше здесь
         # считалась длина пары, и админ всегда видел "2 постов".
-        note = f"План пересформирован: {len(scheduled)} постов" if scheduled else "Не удалось сформировать план"
+        note = (f"✅ План пересобран: {len(scheduled)} постов" if scheduled
+                else "⚠️ План не собран: подходящих постов нет или проверка ИИ недоступна")
+        await _show_city(bot, update.message_id, folder_id, note)
         await bot.answer_callback(cb_id, note)
 
     @dp.on_callback("ap_run_now|")
@@ -634,12 +645,13 @@ def register(dp: MaxDispatcher) -> None:
         cb_id     = update.callback_id
         payload   = update.callback_data or ""
         folder_id = int(payload.split("|")[1])
-        await bot.answer_callback(cb_id, "Строю план...")
+        await press.progress(bot, "Строю план: проверяю посты…")
         from scheduler.autopilot_jobs import build_autopilot_plan
         scheduled, _ = await build_autopilot_plan(folder_id)
-        chat_id = update.chat_id or user_id
-        text = f"Запланировано {len(scheduled)} постов" if scheduled else "Не удалось построить план"
-        await bot.send_message(chat_id=chat_id, text=text)
+        note = (f"✅ Запланировано {len(scheduled)} постов" if scheduled
+                else "⚠️ План не построен: подходящих постов нет или проверка ИИ недоступна")
+        await _show_city(bot, update.message_id, folder_id, note)
+        await bot.answer_callback(cb_id, note)
 
     @dp.on_callback("ap_plan|")
     @dp.on_callback("today_plan|")
@@ -709,10 +721,16 @@ def register(dp: MaxDispatcher) -> None:
         date_str     = parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d")
         if await _slot_already_sent(bot, cb_id, scheduled_id, folder_id, index, update.message_id, date_str, cb_prefix):
             return
+        # Пост, который админ видел в слоте, - из кнопки; заменяется именно он
+        # (swap_slot_post): другой админ мог заменить его раньше (ревью 23.10).
+        # Кнопка старого вида без номера - пост, что в слоте сейчас.
+        seen_post_id = (int(parts[5]) if len(parts) > 5 and parts[5].isdigit()
+                        else (db.get_scheduled_by_id(scheduled_id) or {}).get('post_id'))
         candidates   = db.get_posts_for_replacement(folder_id, limit=100)
         from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
         replacement  = None
         no_verdict   = False
+        checking     = False      # модель зовётся - экран уже показывает "⏳"
         if folder_id in ENABLED_FOLDER_IDS:
             folder = db.get_folder_by_id(folder_id)
             folder_name = folder['name'] if folder else ''
@@ -729,6 +747,9 @@ def register(dp: MaxDispatcher) -> None:
                 if c.get('ai_model'):
                     replacement = c
                     break
+                if not checking:
+                    checking = True
+                    await press.progress(bot, "Ищу замену: проверяю пост…")
                 result = await classify_post(c['text'], folder_id=folder_id, city=folder_name, source="замена", post_id=c['id'])
                 if not result.get('model'):
                     no_verdict = True
@@ -750,6 +771,8 @@ def register(dp: MaxDispatcher) -> None:
             # Проверенных нет, а проверить новый сейчас нечем: слот остаётся
             # как есть, удалять его админу не предлагаем.
             await bot.answer_callback(cb_id, AI_UNAVAILABLE)
+            await _show_review(bot, folder_id, index, update.message_id, date_str, cb_prefix,
+                               note=f"⚠️ {AI_UNAVAILABLE}")
             return
         if not replacement:
             msg_mid = update.message_id
@@ -771,24 +794,27 @@ def register(dp: MaxDispatcher) -> None:
             return
         # 16.08: старый пост на этом слоте удаляем сразу, не оставляем висеть в
         # posts - иначе мог снова всплыть в выборке кандидатов для замены
-        old_scheduled = db.get_scheduled_by_id(scheduled_id)
-        old_post_id = old_scheduled.get('post_id') if old_scheduled else None
-        db.update_scheduled_post(
-            scheduled_id,
-            post_id=replacement['id'],
-            text=replacement.get('text'),
-            image_url=replacement.get('image_url'),
-            media_list=replacement.get('media_urls'),
-            text_markup=replacement.get('text_markup'),
-        )
+        old_post_id = seen_post_id
+        msg_mid = update.message_id
+        # Пост меняется, только если в слоте всё ещё тот, что видел админ: другой
+        # админ мог заменить его на этом же слоте, пока шла проверка (23.10).
+        if not db.swap_slot_post(scheduled_id, old_post_id, post_id=replacement['id'],
+                                 text=replacement.get('text'), image_url=replacement.get('image_url'),
+                                 media_list=replacement.get('media_urls'),
+                                 text_markup=replacement.get('text_markup')):
+            log.info(f"[AUTOPILOT] слот {scheduled_id}: пост в нём уже поменяли, замена отменена")
+            await bot.answer_callback(cb_id, SLOT_CHANGED)
+            await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix, note=f"⚠️ {SLOT_CHANGED}")
+            return
         if old_post_id and old_post_id != replacement['id']:
             try:
                 db.delete_post(old_post_id, reason="replace")
             except Exception as e:
                 log.warning(f"cb_replace: не удалось удалить старый пост {old_post_id}: {e}")
-        msg_mid = update.message_id
         await bot.answer_callback(cb_id, "Пост заменён")
-        await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix)
+        # Итог - сразу: экран с постом ниже ещё грузит его медиа.
+        await press.progress(bot, "Открываю план…", result="✅ Пост заменён")
+        await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix, note="✅ Пост заменён")
 
     @dp.on_callback("confirm_del_slot|")
     async def cb_confirm_del_slot(update: Update, bot) -> None:
@@ -824,8 +850,8 @@ def register(dp: MaxDispatcher) -> None:
             except Exception as e:
                 log.warning(f"cb_confirm_del_slot: не удалось удалить старый пост {old_post_id}: {e}")
         msg_mid = update.message_id
-        await bot.answer_callback(cb_id, "Удалён")
-        await _show_review(bot, folder_id, max(0, index - 1), msg_mid, date_str, cb_prefix)
+        await bot.answer_callback(cb_id, "Слот удалён")
+        await _show_review(bot, folder_id, max(0, index - 1), msg_mid, date_str, cb_prefix, note="✅ Слот удалён")
 
     @dp.on_callback("ap_edit|")
     @dp.on_callback("today_edit|")

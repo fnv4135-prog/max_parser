@@ -33,7 +33,7 @@ setup_logging()
 
 log = logging.getLogger(__name__)
 
-from max_api import MaxBot, MaxDispatcher
+from max_api import MaxBot, MaxDispatcher, btn_callback
 from bot_instance import set_bot
 from config import MAX_TOKEN, ADMIN_ID
 from config import WEBHOOK_URL, WEBHOOK_SECRET, WEBHOOK_HOST, WEBHOOK_PORT
@@ -91,7 +91,9 @@ def _build_dispatcher(bot: MaxBot) -> MaxDispatcher:
     Последним — posts: содержит единственный fallback on_message(None)
     который сбрасывает FSM если пользователь написал что-то неожиданное.
     """
-    dp = MaxDispatcher(bot)
+    # Экран, оставшийся без кнопок (ошибка, "⏳", который никто не сменил), -
+    # с выходом в главное меню (max_api/press.py).
+    dp = MaxDispatcher(bot, way_out=[[btn_callback("◀ Главное меню", "back_to_main_menu")]])
 
     # FSM-модули — первыми
     post_edit.register(dp)

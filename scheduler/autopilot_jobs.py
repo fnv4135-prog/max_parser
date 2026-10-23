@@ -214,13 +214,18 @@ async def build_autopilot_plan(folder_id: int):
 
         slot_times = _slots_to_datetimes(free_slots[:len(posts)], now_utc, base_date=target_date)
 
+        # Пока модель проверяла посты, план этого города мог собрать кто-то ещё
+        # ("Пересобрать" на другом экране, плановая задача): занятое время и
+        # посты читаются заново, и до записи нет await (23.10).
+        existing_times = (db.get_scheduled_times_today(folder_id, target_date=today_str)
+                          + db.get_scheduled_times_today(folder_id, target_date=tomorrow_str))
         skipped = 0
         for post, slot_time in zip(posts, slot_times):
             too_close = any(
                 abs((slot_time - t).total_seconds()) < MIN_GAP_MINUTES * 60
                 for t in existing_times
             )
-            if too_close:
+            if too_close or db.is_post_scheduled(post['id']):
                 skipped += 1
                 continue
 

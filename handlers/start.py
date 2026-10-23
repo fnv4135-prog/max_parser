@@ -146,19 +146,14 @@ def register(dp: MaxDispatcher) -> None:
         if not user_id or not is_admin(user_id): return
         cb_id   = update.callback_id
         msg_mid = update.message_id
-        try:
-            from handlers.stopwords import _sw_text, _sw_kb
-            words = db.get_stop_words()
-            if msg_mid:
-                await bot.edit_message(
-                    msg_mid, _sw_text(words),
-                    attachments=[inline_keyboard(_sw_kb(words))],
-                )
-            await bot.answer_callback(cb_id)
-        except Exception as e:
-            import logging
-            logging.getLogger(__name__).error(f"[menu_stopwords] {e}", exc_info=True)
-            await bot.answer_callback(cb_id, "Ошибка")
+        from handlers.stopwords import _sw_text, _sw_kb
+        words = db.get_stop_words()
+        if msg_mid:
+            await bot.edit_message(
+                msg_mid, _sw_text(words),
+                attachments=[inline_keyboard(_sw_kb(words))],
+            )
+        await bot.answer_callback(cb_id)
 
     @dp.on_callback("menu_urgent")
     async def cb_menu_urgent(update: Update, bot) -> None:

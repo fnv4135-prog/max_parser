@@ -27,6 +27,7 @@ QUIET_LOGGERS = {
                                                # FloodWait is counted in [TG_CYCLE] flood=
     "aiohttp.access": logging.WARNING,         # every MAX webhook request: 1 069 lines
     "max_api": logging.WARNING,                # upload URLs, chunks (20.08)
+    "max_api.press": logging.INFO,             # one [PRESS] line per button press: kept (#81, 23.10)
 }
 # Kept on purpose: apscheduler.scheduler warnings ("skipped: maximum number of
 # running instances") - for the planner it is the only sign of a hung run.
