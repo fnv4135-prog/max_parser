@@ -75,10 +75,20 @@ def log_records(log_dir: Path, since: str, hours: float = 24) -> list:
     return [tuple(r) for r in records if r[0] >= since]
 
 
+OWN_FRAME = re.compile(r'File "[^"]*/max_parser/([^"]+)", line (\d+), in (\w+)')
+
+
 def _kind(message: str) -> str:
-    """Вид ошибки: первая строка без чисел и адресов - одинаковые ошибки складываются."""
+    """Вид ошибки: первая строка без чисел и адресов - одинаковые ошибки
+    складываются. С трассировкой - и место в нашем коде, где она прервалась
+    (последний кадр из max_parser): без него «TimeoutError» не о чём."""
     first = message.split("\n", 1)[0]
-    return re.sub(r"https?://\S+", "URL", re.sub(r"-?\d+", "N", first))[:120].replace(">", "›")
+    kind = re.sub(r"https?://\S+", "URL", re.sub(r"-?\d+", "N", first))[:120]
+    frames = [f for f in OWN_FRAME.findall(message) if not f[0].startswith(("venv/", ".venv/"))]
+    if frames:
+        path, line, func = frames[-1]
+        kind += f" <- {path}:{line} {func}"
+    return kind.replace(">", "›")
 
 
 def _short(text: str, limit: int = 110) -> str:
@@ -145,17 +155,27 @@ def section_delay(records: list) -> list:
               for m in [re.search(r"через ([\d.]+) с", r[3])] if m]
     if not delays:
         return ["3. Задержка событий MAX: не было (все дошли быстрее 2 с)"]
-    return [f"3. Задержка событий MAX: {len(delays)} раз дольше 2 с, самая долгая {max(delays):.1f} с"]
+    delays.sort()
+    median = delays[len(delays) // 2]
+    out = [f"3. Задержка событий MAX: {len(delays)} раз дольше 2 с, медиана {median:.1f} с, "
+           f"самая долгая {delays[-1]:.1f} с"]
+    if len(delays) >= 10 and delays[len(delays) // 10] > 0.9 * median:
+        # Настоящая задержка MAX разная; почти одинаковая у всех событий - это
+        # расхождение часов сервера и MAX (23.10: часы сервера спешили на 200 с).
+        out.append("   почти у всех одинаковая - похоже на сбитые часы сервера: timedatectl status")
+    return out
 
 
 def section_collection(records: list) -> list:
-    cycles = Counter(m.group(1) for r in records for m in [re.match(r"(VK|TG|RSS) готово\.", r[3])] if m)
+    cycles = Counter(m.group(1) for r in records for m in [re.match(r"(VK|Telegram|RSS) готово\.", r[3])] if m)
     lag = sum(1 for r in records if "[LOOP_LAG]" in r[3])
     breakers = [r for r in records if "[CIRCUIT BREAKER]" in r[3] and r[1] == "CRITICAL"]
-    skipped = sum(1 for r in records if "maximum number of running instances" in r[3])
+    skipped = Counter(m.group(1) if m else "?" for r in records if "maximum number of running instances" in r[3]
+                      for m in [re.search(r'job "([^"(]+?)\s*\(', r[3])])
     out = ["4. Сбор",
            "   циклов: " + (", ".join(f"{k} {n}" for k, n in sorted(cycles.items())) or "нет"),
-           f"   зависаний цикла [LOOP_LAG]: {lag}, пропусков задач (предыдущая не кончилась): {skipped}"]
+           f"   зависаний цикла [LOOP_LAG]: {lag}, пропусков задач (предыдущая не кончилась): "
+           + (", ".join(f"{job} {n}" for job, n in skipped.most_common()) or "0")]
     for r in breakers[:SHOW]:
         out.append(f"   предохранитель {r[0][5:16]}: {_short(r[3])}")
     return out
@@ -165,8 +185,8 @@ def section_ai(conn, records: list, since: str, names: dict) -> list:
     out = ["5. ИИ-фильтр по городам (посты, полученные за промежуток)"]
     rows = conn.execute(
         "SELECT folder_id, COUNT(*) AS posts, SUM(ai_model IS NOT NULL) AS checked, "
-        "SUM(ai_reject_reason LIKE 'реклама:%') AS ads, "
-        "SUM(ai_reject_reason LIKE 'чужой регион:%') AS region, "
+        "SUM(ai_reject_reason LIKE '%реклама:%') AS ads, "          # перед причиной - метка вызова: "[фон] реклама: ..."
+        "SUM(ai_reject_reason LIKE '%чужой регион:%') AS region, "
         "SUM(ai_reject_reason IS NOT NULL) AS rejected "
         "FROM posts WHERE parsed_at >= ? GROUP BY folder_id ORDER BY folder_id", (since,)).fetchall()
     for r in rows:

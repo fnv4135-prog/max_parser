@@ -18,6 +18,13 @@
 - `tg_identity` - из `/root/bots/shared` (вне git, #8).
 - Ollama с моделью `qwen3:4b` - на том же сервере (запасная модель ИИ-фильтра
   и модель срочных).
+- Часы сервера - `systemd-timesyncd`. Серверы времени Ubuntu с этого сервера
+  не отвечают (порт 123 к ним закрыт), и 22.10 часы спешили на 200 с: это
+  показал `[MAX_DELAY]` - у всех событий одна и та же «задержка». Серверы
+  времени заданы отдельным файлом `/etc/systemd/timesyncd.conf.d/servers.conf`
+  (`time.cloudflare.com ntp1.vniiftri.ru pool.ntp.org`, отвечают с сервера,
+  23.10). Проверка: `timedatectl status` - `System clock synchronized: yes`.
+  От точных часов зависит сверка доставки с каналом (`scheduler/delivery.py`).
 
 ## Настройки в `.env`
 
