@@ -78,6 +78,13 @@ def post(folder_id, key, hours_ago=1, *, approved=False):
     db.add_post(post_id=key, source="vk", title="t", text=f"Новость {key} про жизнь города — подробности о том, что произошло сегодня в городе",
                 url="u", author="a", folder_id=folder_id, published_at=_now() - timedelta(hours=hours_ago))
     row = db.get_post_by_source_id(key)
+    # The plan takes the newest received first (parsed_at); received "now",
+    # posts made in one test tie within a second, and their order depended on
+    # whether the clock ticked between them (CI 23.10). Received = published.
+    conn = sqlite3.connect(db.db_path)
+    conn.execute("UPDATE posts SET parsed_at = published_at WHERE id = ?", (row["id"],))
+    conn.commit()
+    conn.close()
     if approved:
         db.set_ai_model(row["id"], "m")
     return row["id"]
@@ -150,7 +157,12 @@ def test_top_up_skips_a_duplicate_title(model):
     db.add_post(post_id="dup", source="tg", title="t", text=db.get_post_by_id(a)["text"] + " (другой источник)",
                 url="u", author="a",
                 folder_id=CHELYABINSK, published_at=_now() - timedelta(hours=6))
-    db.set_ai_model(db.get_post_by_source_id("dup")["id"], "m")
+    dup = db.get_post_by_source_id("dup")["id"]
+    conn = sqlite3.connect(db.db_path)
+    conn.execute("UPDATE posts SET parsed_at = published_at WHERE id = ?", (dup,))     # older than "a"
+    conn.commit()
+    conn.close()
+    db.set_ai_model(dup, "m")
 
     assert plan(CHELYABINSK, 2) == [a]
 
