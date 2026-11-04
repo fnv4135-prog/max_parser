@@ -279,12 +279,16 @@ def test_cycle_queues_urgent_posts_without_waiting_for_the_model(identity, monke
         raise AssertionError("the cycle must not wait for the model")
 
     db.add_urgent_word("дтп")
+    db.set_urgent_mode([4], "manual")                          # the cycle's city
     monkeypatch.setattr(ai_filter, "classify_post", no_model)
-    sleeps = _run_cycle(monkeypatch, [Msg(1, text="ДТП на Ленина"), Msg(2)])
+    messages = [Msg(1, text="ДТП на Ленина"), Msg(2)]
+    for message in messages:
+        message.date = datetime.now(timezone.utc) - timedelta(minutes=10)    # urgent news is fresh news
+    sleeps = _run_cycle(monkeypatch, messages)
 
-    urgent = db.get_post_by_source_id("tg_chan_1")
-    assert (urgent["urgent_status"], urgent["urgent_word"]) == ("pending", "дтп")
-    assert db.get_post_by_source_id("tg_chan_2")["urgent_status"] == ""
+    urgent = db.get_urgent(db.get_post_by_source_id("tg_chan_1")["id"])
+    assert (urgent["urgent_status"], urgent["word"]) == ("check", "дтп")
+    assert db.get_urgent(db.get_post_by_source_id("tg_chan_2")["id"]) is None
     assert sleeps == [2.0, 0, 0]          # the pause before the source, then no pause per post
 
 

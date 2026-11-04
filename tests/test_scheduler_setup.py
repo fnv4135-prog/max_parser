@@ -61,3 +61,15 @@ def test_restart_does_not_move_the_channel_cleanup(registered_jobs, started_at, 
     "a day after the start"."""
     trigger = registered_jobs.get_job("cleanup_channel_messages").trigger
     assert trigger.get_next_fire_time(None, started_at) == expected
+
+
+@pytest.mark.parametrize("started_at, expected", [
+    (datetime(2026, 11, 4, 9, 0, 30, tzinfo=UTC), datetime(2026, 11, 4, 10, 0, tzinfo=UTC)),
+    (datetime(2026, 11, 4, 9, 59, tzinfo=UTC), datetime(2026, 11, 4, 10, 0, tzinfo=UTC)),
+])
+def test_urgent_notice_goes_on_the_hour_not_after_a_restart(registered_jobs, started_at, expected):
+    """Once an hour (#81, 04.11): a restart neither moves it nor sends one at once."""
+    job = registered_jobs.get_job("urgent_notices")
+    assert isinstance(job.trigger, CronTrigger)
+    assert job.trigger.get_next_fire_time(None, started_at) == expected
+    assert registered_jobs.get_job("check_urgent") is None              # the 5-minute edit of the counter is gone

@@ -104,6 +104,16 @@ def usable_token(item, now: float | None = None) -> str | None:
     return token if token_age(item, now) < TOKEN_TTL else None
 
 
+def in_max(item, now: float | None = None) -> bool:
+    """Элемент уже в MAX: токен без исходника или свежий токен рядом с
+    исходником. Переключатель фото здесь не важен: он решает, отправлять ли
+    токен (usable_token), а не есть ли он."""
+    token = _stored_token(item)
+    if not token:
+        return False
+    return source_of(item) is None or token_age(item, now) < TOKEN_TTL
+
+
 def needs_upload(item, now: float | None = None, photos: bool = True) -> bool:
     """Есть исходник, но нет свежего токена - работа для фоновой загрузки.
     photos=False - фото не берутся (папка поста не в PHOTO_PRELOAD_FOLDERS)."""

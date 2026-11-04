@@ -1,5 +1,6 @@
 import sqlite3
 import json
+import re
 import os
 import logging
 from contextlib import contextmanager
@@ -35,7 +36,17 @@ POST_DELETIONS_DAYS = POST_MEMORY_DAYS
 # постами (Рязань 13.10: 23 из 31 старше суток), доливка стояла, а "Заменить"
 # выдавал случайный из них - например, ДТП двухдневной давности.
 POOL_FRESH_HOURS = 24
-_FRESH = "COALESCE(published_at, parsed_at) >= datetime('now', ?)"
+_FRESH = "COALESCE(published_at, parsed_at) >= ?"
+
+
+def _fresh_since() -> datetime:
+    """Граница окна пула для _FRESH. Время - из utils/clock (docs/time.md), а
+    не datetime('now') в SQL: тест с подменёнными часами видит то же окно, что
+    и код (04.11: тесты доставки с часами на 22.10 падали, когда окно в SQL
+    ушло вперёд по настоящим часам)."""
+    return clock.utc_now() - timedelta(hours=POOL_FRESH_HOURS)
+
+
 # Короче этого пост в план и в "Заменить" не идёт и пулом не проверяется
 # (15.10, решение владельца): в плане были тексты по 12-20 символов. Сам пост
 # остаётся в базе - админ видит его в /posts.
@@ -74,7 +85,23 @@ _HELD = "status IN ('pending', 'sending')"
 #   'now'   - "Опубликовать" (срочные, /posts, реклама "сейчас"): уходит сразу,
 #             в план не входит.
 ORIGIN_PLAN, ORIGIN_ADMIN, ORIGIN_NOW = 'plan', 'admin', 'now'
+
 _TIMED = "origin IN ('plan', 'admin')"     # слот занимает время в плане города
+
+# Срочные (#81). Режим города: выключены / публикует админ. Версия 2 добавит
+# сюда автопубликацию - тот же отбор, решение без админа.
+URGENT_OFF, URGENT_MANUAL = 'off', 'manual'
+URGENT_MODES = (URGENT_OFF, URGENT_MANUAL)
+# Срочная ждёт решения (модели, загрузки медиа, админа). Старше
+# URGENT_MAX_AGE_HOURS новость уже не срочная: не проверяется и не видна.
+URGENT_ACTIVE = ('check', 'media', 'ready')
+URGENT_MAX_AGE_HOURS = 3
+_URGENT_ACTIVE_SQL = "(" + ", ".join(f"'{s}'" for s in URGENT_ACTIVE) + ")"
+_URGENT_OPEN_SQL = "(" + ", ".join(f"'{s}'" for s in URGENT_ACTIVE + ('publishing',)) + ")"
+
+
+def urgent_fresh_since(now: Optional[datetime] = None) -> datetime:
+    return (now or clock.utc_now()) - timedelta(hours=URGENT_MAX_AGE_HOURS)
 
 
 def _as_dt(value) -> datetime:
@@ -274,7 +301,7 @@ class Database:
             self._migrate_channel_cleanup(cursor)
             self._migrate_circuit_breaker(cursor)
             self._migrate_tg_invite_peers(cursor)
-            self._migrate_urgent_city_rounds(cursor)
+            self._migrate_urgent_posts(cursor)
             self._migrate_folder_position(cursor)
             # Срочные, которые публиковали в момент остановки бота (claim_urgent) -
             # после всех миграций: нужны колонки слотов (#81).
@@ -482,13 +509,10 @@ class Database:
             cursor = conn.cursor()
             cursor.execute("SELECT folder_id, text FROM posts WHERE id = ?", (post_id,))
             fp_row = cursor.fetchone()
-            cursor.execute(
-                "UPDATE posts SET is_posted = 1, "
-                "urgent_status = CASE WHEN is_urgent = 1 AND urgent_status = 'new' "
-                "THEN 'published' ELSE urgent_status END "
-                "WHERE id = ?",
-                (post_id,)
-            )
+            cursor.execute("UPDATE posts SET is_posted = 1 WHERE id = ?", (post_id,))
+            # Пост ушёл в канал (план, /posts, срочные) - срочная по нему решена.
+            cursor.execute(f"UPDATE urgent_posts SET status = 'published', decided_at = ? "
+                           f"WHERE post_id = ? AND status IN {_URGENT_ACTIVE_SQL}", (clock.utc_now(), post_id))
             conn.commit()
         if fp_row:
             self._save_fingerprint(fp_row[0], fp_row[1])
@@ -536,24 +560,6 @@ class Database:
                             f"пост {post_id} опубликован, замены не нашлось, слот убран")
             handled += 1
         return handled
-
-    def dismiss_duplicate_urgent(self, post_id: int) -> int:
-        """При решении по одному экземпляру срочной новости (публикация или пропуск)
-        снимает из очереди остальные посты с идентичным текстом -- тот же контент из
-        разных источников/городов (сеть городских порталов дублирует часть новостей
-        по всем городам). Не публикует их, только переводит из 'new' в 'skipped'.
-        Возвращает число затронутых строк."""
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "UPDATE posts SET urgent_status = 'skipped' "
-                "WHERE is_urgent = 1 AND urgent_status = 'new' AND id != ? "
-                "AND text = (SELECT text FROM posts WHERE id = ?)",
-                (post_id, post_id)
-            )
-            affected = cursor.rowcount
-            conn.commit()
-        return affected
 
     def update_telegraph_url(self, post_id: int, telegraph_url: str):
         """Сохраняет URL Telegraph статьи чтобы переиспользовать её при повторной публикации"""
@@ -608,7 +614,7 @@ class Database:
                       WHERE """ + _HELD + """ AND post_id IS NOT NULL
                   )
                 ORDER BY COALESCE(p.published_at, p.parsed_at) DESC, p.id DESC
-            """, (f'-{POOL_FRESH_HOURS} hours',))
+            """, (_fresh_since(),))
             pool = cursor.fetchall()
         return [{'id': row[0], 'media_urls': row[1], 'folder_id': row[2]} for row in planned + pool]
 
@@ -799,11 +805,6 @@ class Database:
                 word TEXT UNIQUE NOT NULL
             )
         """)
-        for col, default in [('is_urgent', '0'), ('urgent_status', "''"), ('urgent_word', "''")]:
-            try:
-                cursor.execute(f"ALTER TABLE posts ADD COLUMN {col} TEXT DEFAULT {default}")
-            except Exception:
-                pass
 
     def _migrate_ai_model(self, cursor):
         """Отметка, каким ИИ-классификатором проверен пост - в отличие от
@@ -1186,24 +1187,6 @@ class Database:
             deleted = cursor.rowcount > 0
         return deleted
 
-    def post_has_urgent_words(self, text: str) -> Optional[str]:
-        if not text:
-            return None
-        words = self.get_urgent_words()
-        text_lower = text.lower()
-        for word in words:
-            if word in text_lower:
-                return word
-        return None
-
-    def mark_post_urgent(self, post_id: int, urgent_word: str):
-        with self.connect() as conn:
-            conn.execute(
-                "UPDATE posts SET is_urgent=1, urgent_status='new', urgent_word=? WHERE id=?",
-                (urgent_word, post_id)
-            )
-            conn.commit()
-
     def set_ai_reject_reason(self, post_id: int, reason: str):
         with self.connect() as conn:
             conn.execute(
@@ -1223,214 +1206,345 @@ class Database:
             )
             conn.commit()
 
-    def get_next_urgent_post(self, after_parsed_at: str = None, after_id: int = None) -> Optional[Dict]:
-        """Следующий срочный пост в очереди (status='new'). Без anchor -- самый
-        новый (точка входа в раздел). С anchor -- первый строго старше
-        (parsed_at, id) anchor'а. Keyset-навигация: не зависит от того, сколько
-        новых срочных прилетело в очередь между вызовами -- работает от
-        конкретной строки, не от позиции в списке (см. баг с дрейфом индекса,
-        27.07.2026)."""
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            if after_parsed_at is None:
-                cursor.execute("""
-                    SELECT * FROM posts WHERE is_urgent=1 AND urgent_status='new'
-                    ORDER BY parsed_at DESC, id DESC LIMIT 1
-                """)
-            else:
-                cursor.execute("""
-                    SELECT * FROM posts WHERE is_urgent=1 AND urgent_status='new'
-                      AND (parsed_at < ? OR (parsed_at = ? AND id < ?))
-                    ORDER BY parsed_at DESC, id DESC LIMIT 1
-                """, (after_parsed_at, after_parsed_at, after_id))
-            row = cursor.fetchone()
-        if not row:
+    # ------------------------------------------------------------------
+    # Срочные (#81, версия 1). Срочная - своя строка urgent_posts с жизнью в
+    # базе (принцип 8), а не поля поста: перезапуск ничего не теряет, и версия
+    # 2 (автопубликация) добавит только переход ready -> published без админа.
+    #
+    #   check   - ждёт ИИ-фильтра            -> rejected | media | ready |
+    #                                           unchecked (модель не ответила URGENT_CHECK_TRIES раз)
+    #   media   - одобрена, медиа грузится   -> ready | no_media
+    #   ready   - на экране у админов        -> publishing | skipped | duplicate
+    #   publishing -> published | ready (не ушла)
+    #   check, media, ready -> expired (новости больше URGENT_MAX_AGE_HOURS),
+    #                          published (пост ушёл в канал другим путём)
+    # Город: urgent_cities.mode (URGENT_MODES), нет строки - выключены. Бот
+    # отбирает срочные во всех включённых городах (_URGENT_SELECTING), экран
+    # и уведомление показывают города, где публикует админ (_URGENT_SHOWN):
+    # в версии 2 город с автопубликацией админу не показывается.
+    # Админ: urgent_admins.notify, нет строки - уведомления включены.
+    # ------------------------------------------------------------------
+
+    def match_urgent_word(self, text: str) -> Optional[str]:
+        """Первое срочное слово, с которого начинается слово текста: "пожар"
+        находит "пожара" и "Пожар", но не середину другого слова (04.11:
+        раньше искалась подстрока)."""
+        if not text:
             return None
-        columns = [d[0] for d in cursor.description]
-        item = dict(zip(columns, row))
-        if item.get('media_urls'):
-            try:
-                item['media_urls'] = json.loads(item['media_urls'])
-            except (json.JSONDecodeError, TypeError):
-                pass
-        return item
+        lowered = text.lower()
+        for word in self.get_urgent_words():
+            if re.search(r"(?<!\w)" + re.escape(word), lowered):
+                return word
+        return None
 
-    def get_urgent_posts(self, status: str = 'new') -> List[Dict]:
+    # --- города и админы ------------------------------------------------
+
+    def urgent_modes(self) -> Dict[int, str]:
+        """Режим срочных по городам; города без строки - URGENT_OFF."""
         with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM posts WHERE is_urgent=1 AND urgent_status=? ORDER BY parsed_at DESC",
-                (status,)
-            )
-            columns = [desc[0] for desc in cursor.description]
-            rows = cursor.fetchall()
-        result = []
-        for row in rows:
-            item = dict(zip(columns, row))
-            if item.get('media_urls'):
-                try:
-                    item['media_urls'] = json.loads(item['media_urls'])
-                except Exception:
-                    pass
-            result.append(item)
-        return result
+            return dict(conn.execute("SELECT folder_id, mode FROM urgent_cities").fetchall())
 
-    def get_urgent_count(self) -> int:
+    def set_urgent_mode(self, folder_ids, mode: str) -> None:
+        if mode not in URGENT_MODES:
+            raise ValueError(f"неизвестный режим срочных: {mode!r}")
         with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM posts WHERE is_urgent=1 AND urgent_status='new'")
-            count = cursor.fetchone()[0]
-        return count
+            conn.executemany(
+                "INSERT INTO urgent_cities (folder_id, mode) VALUES (?, ?) "
+                "ON CONFLICT(folder_id) DO UPDATE SET mode = excluded.mode",
+                [(int(folder_id), mode) for folder_id in folder_ids])
+            conn.commit()
 
-    def get_urgent_count_recent(self, minutes: int = 30) -> int:
+    def urgent_admin(self, user_id: int) -> Dict:
+        """{'notify': bool, 'last_notice_at': datetime | None}."""
         with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT COUNT(*) FROM posts WHERE is_urgent=1 AND urgent_status='new' "
-                "AND parsed_at >= datetime('now', ?)",
-                (f'-{minutes} minutes',)
-            )
-            count = cursor.fetchone()[0]
-        return count
+            row = conn.execute("SELECT notify, last_notice_at FROM urgent_admins WHERE user_id = ?",
+                               (user_id,)).fetchone()
+        if row is None:
+            return {"notify": True, "last_notice_at": None}
+        return {"notify": bool(row[0]), "last_notice_at": _as_dt(row[1]) if row[1] else None}
 
-    _URGENT_DELIVERED = """(is_posted = 1 OR EXISTS (
-        SELECT 1 FROM scheduled_posts s WHERE s.post_id = posts.id AND s.origin = 'now'
-        AND s.status IN ('pending', 'sending')))"""
+    def set_urgent_notify(self, user_id: int, notify: bool) -> None:
+        with self.connect() as conn:
+            conn.execute("INSERT INTO urgent_admins (user_id, notify) VALUES (?, ?) "
+                         "ON CONFLICT(user_id) DO UPDATE SET notify = excluded.notify",
+                         (user_id, int(notify)))
+            conn.commit()
 
-    def _resolve_urgent(self, cursor, post_id: int = None) -> None:
-        """Срочная в 'publishing' без того, кто её публикует (остановка бота,
-        сбой обработчика): дошла хоть в один канал или её слот "сейчас" ещё
-        доставляется - опубликована (доставка доведёт её сама), иначе - снова в
-        очереди. Иначе после перезапуска её можно было бы опубликовать второй
-        раз, пока ждёт свой слот (ревью 23.10)."""
-        where = "urgent_status = 'publishing'" + (" AND id = ?" if post_id is not None else "")
-        cursor.execute(f"UPDATE posts SET urgent_status = CASE WHEN {self._URGENT_DELIVERED} "
-                       f"THEN 'published' ELSE 'new' END WHERE {where}",
-                       (post_id,) if post_id is not None else ())
+    def set_urgent_notice_at(self, user_id: int, at: datetime) -> None:
+        with self.connect() as conn:
+            conn.execute("INSERT INTO urgent_admins (user_id, last_notice_at) VALUES (?, ?) "
+                         "ON CONFLICT(user_id) DO UPDATE SET last_notice_at = excluded.last_notice_at",
+                         (user_id, at))
+            conn.commit()
+
+    # --- отбор ----------------------------------------------------------
+    # Включённый город - условие каждого запроса отбора и экрана: город
+    # выключили - его срочные не проверяются и не видны, а через
+    # URGENT_MAX_AGE_HOURS истекают.
+    _URGENT_SELECTING = "u.folder_id IN (SELECT folder_id FROM urgent_cities WHERE mode <> '" + URGENT_OFF + "')"
+    _URGENT_SHOWN = "u.folder_id IN (SELECT folder_id FROM urgent_cities WHERE mode = '" + URGENT_MANUAL + "')"
+
+    def queue_urgent(self, post_id: int, word: str) -> bool:
+        """Пост со срочным словом - в очередь проверки, если его город включён и
+        новость не старше URGENT_MAX_AGE_HOURS. Время новости - публикация в
+        источнике, иначе время сбора. Повторный вызов для того же поста ничего
+        не меняет. True - поставлен."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO urgent_posts (post_id, folder_id, word, status, news_at, queued_at) "
+                "SELECT p.id, p.folder_id, ?, 'check', COALESCE(p.published_at, p.parsed_at), ? FROM posts p "
+                "WHERE p.id = ? AND p.is_posted = 0 AND COALESCE(p.published_at, p.parsed_at) >= ? "
+                "AND p.folder_id IN (SELECT folder_id FROM urgent_cities WHERE mode <> ?) "
+                "ON CONFLICT(post_id) DO NOTHING",
+                (word, clock.utc_now(), post_id, urgent_fresh_since(), URGENT_OFF))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def expire_urgent(self, now: datetime) -> int:
+        """Новости старше URGENT_MAX_AGE_HOURS - уже не срочные: expired."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                f"UPDATE urgent_posts SET status = 'expired', decided_at = ? "
+                f"WHERE status IN {_URGENT_ACTIVE_SQL} AND news_at < ?",
+                (now, urgent_fresh_since(now)))
+            conn.commit()
+            return cursor.rowcount
+
+    def urgent_turn(self, folder_ids) -> List[int]:
+        """Включённые города из folder_ids, где срочные ждут модели, по кругу:
+        первым - тот, кого модель дольше всех не проверяла (ещё ни разу -
+        раньше всех). Так активный город не забирает всё время модели."""
+        folder_ids = [int(f) for f in folder_ids]
+        if not folder_ids:
+            return []
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT u.folder_id FROM urgent_posts u "
+                "JOIN posts p ON p.id = u.post_id "
+                "LEFT JOIN urgent_cities c ON c.folder_id = u.folder_id "
+                f"WHERE u.status = 'check' AND p.is_posted = 0 AND {self._URGENT_SELECTING} "
+                f"AND u.folder_id IN ({','.join('?' * len(folder_ids))}) "
+                "GROUP BY u.folder_id "
+                "ORDER BY MAX(c.last_check_at IS NOT NULL), MAX(c.last_check_at), u.folder_id",
+                folder_ids).fetchall()
+        return [row[0] for row in rows]
+
+    def next_urgent_check(self, folder_id: int) -> Optional[Dict]:
+        """Самая свежая срочная города, ждущая модели."""
+        rows = self._urgent_rows(
+            f"u.status = 'check' AND p.is_posted = 0 AND u.folder_id = ? AND {self._URGENT_SELECTING}",
+            (folder_id,), limit=1)
+        return rows[0] if rows else None
+
+    def urgent_city_checked(self, folder_id: int, at: datetime) -> None:
+        """Ход города в круге сделан (модель ответила)."""
+        with self.connect() as conn:
+            conn.execute("UPDATE urgent_cities SET last_check_at = ? WHERE folder_id = ?", (at, folder_id))
+            conn.commit()
+
+    def set_urgent_rejected(self, post_id: int, at: datetime) -> None:
+        self._urgent_move(post_id, ('check',), 'rejected', decided_at=at)
+
+    def urgent_no_verdict(self, post_id: int, folder_id: int, at: datetime, max_tries: int,
+                          count: bool) -> str:
+        """Модель не ответила по срочной. Ход города переходит к другим. count
+        - засчитать попытку (модель отвечает другим, молчит именно по этому
+        посту): после max_tries таких раз - unchecked, непроверенное не
+        показываем. Сбой самой модели (count=False) попыток не тратит.
+        Возвращает состояние срочной ('' - её уже нет)."""
+        with self.connect() as conn:
+            if count:
+                conn.execute(
+                    "UPDATE urgent_posts SET check_tries = check_tries + 1, "
+                    "status = CASE WHEN check_tries + 1 >= ? THEN 'unchecked' ELSE status END, "
+                    "decided_at = CASE WHEN check_tries + 1 >= ? THEN ? ELSE decided_at END "
+                    "WHERE post_id = ? AND status = 'check'", (max_tries, max_tries, at, post_id))
+            conn.execute("UPDATE urgent_cities SET last_check_at = ? WHERE folder_id = ?", (at, folder_id))
+            conn.commit()
+            row = conn.execute("SELECT status FROM urgent_posts WHERE post_id = ?", (post_id,)).fetchone()
+        return row[0] if row else ''
+
+    def set_urgent_approved(self, post_id: int, needs_media: bool, at: datetime) -> Optional[str]:
+        """Модель одобрила: с медиа - загрузка (media), без медиа - на экран
+        (ready). Возвращает новое состояние; None - пока модель думала,
+        срочную решили иначе (пост ушёл в канал, дубль, срок)."""
+        if needs_media:
+            return 'media' if self._urgent_move(post_id, ('check',), 'media', retry_at=at) else None
+        return 'ready' if self._urgent_move(post_id, ('check',), 'ready', ready_at=at) else None
+
+    def urgent_media_due(self, now: datetime, limit: int) -> List[Dict]:
+        """Срочные, чьё медиа пора загрузить (первая попытка или повтор)."""
+        return self._urgent_rows(
+            f"u.status = 'media' AND u.retry_at <= ? AND p.is_posted = 0 AND {self._URGENT_SELECTING}",
+            (now,), limit=limit, order="u.retry_at, u.post_id")
+
+    def urgent_media_loaded(self, post_id: int, at: datetime) -> bool:
+        return self._urgent_move(post_id, ('media',), 'ready', ready_at=at, note=None)
+
+    def urgent_media_failed(self, post_id: int, reason: str, now: datetime,
+                            max_tries: int, retry_at: datetime) -> Optional[str]:
+        """Медиа не загрузилось: повтор в retry_at, после max_tries попыток -
+        no_media (такая срочная не нужна, решение владельца 04.11).
+        Возвращает новое состояние; None - срочную уже решили иначе."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "UPDATE urgent_posts SET media_tries = media_tries + 1, note = ?, "
+                "status = CASE WHEN media_tries + 1 >= ? THEN 'no_media' ELSE 'media' END, "
+                "retry_at = CASE WHEN media_tries + 1 >= ? THEN NULL ELSE ? END, "
+                "decided_at = CASE WHEN media_tries + 1 >= ? THEN ? ELSE NULL END "
+                "WHERE post_id = ? AND status = 'media'",
+                (reason[:300], max_tries, max_tries, retry_at, max_tries, now, post_id))
+            conn.commit()
+            if cursor.rowcount != 1:
+                return None
+            return conn.execute("SELECT status FROM urgent_posts WHERE post_id = ?", (post_id,)).fetchone()[0]
+
+    # --- экран ----------------------------------------------------------
+
+    def urgent_queue_counts(self) -> Dict[int, int]:
+        """Срочных на экране по включённым городам (только свежие)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT u.folder_id, COUNT(*) FROM urgent_posts u WHERE u.status = 'ready' "
+                f"AND u.news_at >= ? AND {self._URGENT_SHOWN} GROUP BY u.folder_id",
+                (urgent_fresh_since(),)).fetchall()
+        return dict(rows)
+
+    def next_urgent(self, folder_id: Optional[int] = None, after: Optional[Dict] = None) -> Optional[Dict]:
+        """Следующая срочная на экране: самая свежая, а после after - первая
+        строго старше неё по (news_at, post_id). Курсор - сама срочная, а не
+        место в списке: новые срочные, пришедшие между нажатиями, порядок не
+        сдвигают (27.07). folder_id - очередь одного города, None - всех."""
+        where = f"u.status = 'ready' AND u.news_at >= ? AND {self._URGENT_SHOWN}"
+        params: list = [urgent_fresh_since()]
+        if folder_id is not None:
+            where += " AND u.folder_id = ?"
+            params.append(folder_id)
+        if after is not None:
+            where += " AND (u.news_at < ? OR (u.news_at = ? AND u.post_id < ?))"
+            params += [after['news_at'], after['news_at'], after['id']]
+        rows = self._urgent_rows(where, params, limit=1)
+        return rows[0] if rows else None
+
+    def get_urgent(self, post_id: int) -> Optional[Dict]:
+        """Срочная в любом состоянии (пост с полями срочной)."""
+        rows = self._urgent_rows("u.post_id = ?", (post_id,), limit=1)
+        return rows[0] if rows else None
+
+    def new_urgent_between(self, since: datetime, upto: datetime) -> tuple:
+        """(срочных, городов): появились на экране в (since, upto] и всё ещё
+        ждут решения - для уведомления раз в час."""
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*), COUNT(DISTINCT u.folder_id) FROM urgent_posts u "
+                f"WHERE u.status = 'ready' AND u.ready_at > ? AND u.ready_at <= ? AND u.news_at >= ? "
+                f"AND {self._URGENT_SHOWN}",
+                (since, upto, urgent_fresh_since())).fetchone()
+        return row[0], row[1]
+
+    def skip_urgent(self, post_id: int, by: int) -> bool:
+        """"Далее": ready -> skipped. False - срочную уже публикуют,
+        опубликовали или сняли: "Далее" со старого экрана её не трогает."""
+        return self._urgent_move(post_id, ('ready',), 'skipped', decided_at=clock.utc_now(), decided_by=by)
+
+    def claim_urgent(self, post_id: int) -> bool:
+        """Срочная забирается на публикацию одной операцией: ready ->
+        publishing. False - её уже публикуют, опубликовали или сняли: второй
+        админ или запоздавшее нажатие не публикует её второй раз (23.10).
+        Новость старше URGENT_MAX_AGE_HOURS не забирается, даже если обход
+        ещё не снял её по сроку: экран мог висеть открытым."""
+        return self._urgent_move(post_id, ('ready',), 'publishing', fresh=True)
+
+    def release_urgent(self, post_id: int) -> None:
+        """Публикация не удалась: publishing -> ready."""
+        self._urgent_move(post_id, ('publishing',), 'ready')
+
+    def set_urgent_published(self, post_id: int, by: Optional[int]) -> None:
+        """publishing -> published. by - админ; None - без админа."""
+        self._urgent_move(post_id, ('publishing',), 'published', decided_at=clock.utc_now(), decided_by=by)
 
     def resolve_urgent(self, post_id: int) -> None:
         with self.connect() as conn:
             self._resolve_urgent(conn.cursor(), post_id)
             conn.commit()
 
-    def release_urgent(self, post_id: int) -> None:
-        """Публикация не удалась: publishing -> new (другое состояние не трогается)."""
-        with self.connect() as conn:
-            conn.execute("UPDATE posts SET urgent_status = 'new' WHERE id = ? AND urgent_status = 'publishing'",
-                         (post_id,))
-            conn.commit()
+    _URGENT_DELIVERED = """EXISTS (SELECT 1 FROM posts p WHERE p.id = urgent_posts.post_id AND (p.is_posted = 1
+        OR EXISTS (SELECT 1 FROM scheduled_posts s WHERE s.post_id = p.id AND s.origin = 'now'
+                   AND s.status IN ('pending', 'sending'))))"""
 
-    def skip_urgent(self, post_id: int) -> bool:
-        """"Далее": new -> skipped. False - срочную уже публикуют, опубликовали
-        или сняли: "Далее" со старого экрана её не трогает."""
-        with self.connect() as conn:
-            cursor = conn.execute("UPDATE posts SET urgent_status = 'skipped' WHERE id = ? AND urgent_status = 'new'",
-                                  (post_id,))
-            conn.commit()
-            return cursor.rowcount == 1
+    def _resolve_urgent(self, cursor, post_id: int = None) -> None:
+        """Срочная в 'publishing' без того, кто её публикует (остановка бота,
+        сбой обработчика): дошла хоть в один канал или её слот "сейчас" ещё
+        доставляется - опубликована (доставка доведёт её сама), иначе - снова
+        на экране. Иначе после перезапуска её можно было бы опубликовать
+        второй раз, пока ждёт свой слот (ревью 23.10)."""
+        where = "status = 'publishing'" + (" AND post_id = ?" if post_id is not None else "")
+        cursor.execute(f"UPDATE urgent_posts SET status = CASE WHEN {self._URGENT_DELIVERED} "
+                       f"THEN 'published' ELSE 'ready' END WHERE {where}",
+                       (post_id,) if post_id is not None else ())
 
-    def claim_urgent(self, post_id: int) -> bool:
-        """Срочная забирается на публикацию одной операцией: new -> publishing.
-        False - её уже публикуют, опубликовали или сняли: второй админ или
-        запоздавшее нажатие не публикует её второй раз (23.10)."""
-        with self.connect() as conn:
-            cursor = conn.execute("UPDATE posts SET urgent_status = 'publishing' "
-                                  "WHERE id = ? AND urgent_status = 'new'", (post_id,))
-            conn.commit()
-            return cursor.rowcount == 1
-
-    def set_urgent_status(self, post_id: int, status: str):
-        with self.connect() as conn:
-            conn.execute("UPDATE posts SET urgent_status=? WHERE id=?", (status, post_id))
-            conn.commit()
-
-    # --- очередь проверки "Срочных" (#23) ------------------------------------
-    # Цикл парсинга не ждёт модель: пост со срочным словом получает
-    # urgent_status='pending' и идёт в очередь. urgent_worker обходит города
-    # не чаще раза в час на город (urgent_city_rounds) и делает пост срочным
-    # ('new'), отклоняет ('rejected') или снимает лимитом ('limited').
-    # Очередь в базе, а не в памяти: перезапуск бота её не теряет.
-
-    def queue_urgent_check(self, post_id: int, urgent_word: str) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                "UPDATE posts SET urgent_status='pending', urgent_word=? "
-                "WHERE id=? AND is_urgent=0 AND COALESCE(urgent_status, '')=''",
-                (urgent_word, post_id))
-            conn.commit()
-
-    def expire_urgent_checks(self, older_than: str) -> int:
-        """Посты в очереди, собранные раньше older_than (UTC, строка базы),
-        уже не срочные - 'expired'. Возвращает их число."""
+    def dismiss_duplicate_urgent(self, post_id: int) -> int:
+        """Решение по одной срочной (публикация или "Далее") снимает её копии с
+        тем же текстом в других городах: сеть городских порталов шлёт одну
+        новость во все города (01.09). Только точный текст: похожие тексты не
+        склеиваются (владелец 04.11 - можно слить не то). Возвращает число
+        снятых."""
         with self.connect() as conn:
             cursor = conn.execute(
-                "UPDATE posts SET urgent_status='expired' "
-                "WHERE urgent_status='pending' AND parsed_at < ?", (older_than,))
+                f"UPDATE urgent_posts SET status = 'duplicate', decided_at = ? "
+                f"WHERE status IN {_URGENT_ACTIVE_SQL} AND post_id <> ? AND post_id IN ("
+                f"SELECT id FROM posts WHERE text = (SELECT text FROM posts WHERE id = ?))",
+                (clock.utc_now(), post_id, post_id))
             conn.commit()
             return cursor.rowcount
 
-    # Кандидаты захода - посты города, всё ещё ждущие в очереди. Это и есть
-    # "новые после прошлого захода": заход снимает лимитом все свои
-    # непроверенные посты. Сравнивать parsed_at со временем захода нельзя:
-    # пост, сохранённый в ту же секунду, потерялся бы навсегда.
-    _URGENT_NEW_SINCE_ROUND = "p.urgent_status='pending' AND p.is_posted=0"
-
-    def urgent_due_folders(self, due_before: str) -> List[int]:
-        """Города, в которые пора зайти: есть новые срочные посты и прошлый
-        заход был не позже due_before (или его не было). Первым - кто дольше
-        всех не проверялся, никогда не проверявшийся - раньше всех."""
+    def urgent_status_counts(self) -> Dict[str, int]:
+        """Сколько срочных сейчас в каждом незавершённом состоянии."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT p.folder_id FROM posts p "
-                "LEFT JOIN urgent_city_rounds r ON r.folder_id = p.folder_id "
-                "WHERE " + self._URGENT_NEW_SINCE_ROUND + " "
-                "AND (r.last_round_at IS NULL OR r.last_round_at <= ?) "
-                "GROUP BY p.folder_id "
-                "ORDER BY MAX(r.last_round_at IS NOT NULL), MAX(r.last_round_at), p.folder_id",
-                (due_before,)).fetchall()
-        return [row[0] for row in rows]
+                f"SELECT status, COUNT(*) FROM urgent_posts WHERE status IN {_URGENT_OPEN_SQL} "
+                f"GROUP BY status").fetchall()
+        return dict(rows)
 
-    def urgent_waiting_folders(self, due_before: str) -> int:
-        """Сколько городов с новыми срочными постами ещё ждут своего часа."""
+    # --- общее ----------------------------------------------------------
+
+    def _urgent_move(self, post_id: int, from_states: tuple, to_state: str, fresh: bool = False,
+                     **fields) -> bool:
+        """Переход срочной из одного из from_states в to_state одной операцией
+        (с полями fields). fresh - только новость не старше
+        URGENT_MAX_AGE_HOURS. False - срочная уже в другом состоянии."""
+        sets = ", ".join(["status = ?"] + [f"{name} = ?" for name in fields])
+        age = " AND news_at >= ?" if fresh else ""
         with self.connect() as conn:
-            return conn.execute(
-                "SELECT COUNT(DISTINCT p.folder_id) FROM posts p "
-                "JOIN urgent_city_rounds r ON r.folder_id = p.folder_id "
-                "WHERE " + self._URGENT_NEW_SINCE_ROUND + " AND r.last_round_at > ?",
-                (due_before,)).fetchone()[0]
+            cursor = conn.execute(
+                f"UPDATE urgent_posts SET {sets} WHERE post_id = ? "
+                f"AND status IN ({','.join('?' * len(from_states))}){age}",
+                (to_state, *fields.values(), post_id, *from_states, *([urgent_fresh_since()] if fresh else [])))
+            conn.commit()
+            return cursor.rowcount == 1
 
-    def urgent_candidates(self, folder_id: int) -> List[Dict]:
-        """Новые срочные посты города, самые свежие первыми."""
+    def _urgent_rows(self, where: str, params, limit: int, order: str = "u.news_at DESC, u.post_id DESC") -> List[Dict]:
+        """Посты с полями срочной: word, urgent_status, news_at (datetime),
+        ready_at, media_tries, check_tries; media_urls - список, media_raw - как в базе
+        (по нему replace_post_media проверяет, что медиа не меняли)."""
         with self.connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT p.* FROM posts p "
-                "WHERE p.folder_id = ? AND " + self._URGENT_NEW_SINCE_ROUND + " "
-                "ORDER BY p.parsed_at DESC, p.id DESC", (folder_id,)).fetchall()
-        return [dict(row) for row in rows]
-
-    def limit_urgent(self, post_ids: List[int]) -> None:
-        """Срочные посты, не попавшие в заход города, снимаются лимитом."""
-        if not post_ids:
-            return
-        with self.connect() as conn:
-            conn.executemany("UPDATE posts SET urgent_status='limited' WHERE id=? AND urgent_status='pending'",
-                             [(pid,) for pid in post_ids])
-            conn.commit()
-
-    def save_urgent_round(self, folder_id: int, at: str, outcome: str, attempts: int) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                "INSERT INTO urgent_city_rounds (folder_id, last_round_at, outcome, attempts) "
-                "VALUES (?, ?, ?, ?) ON CONFLICT(folder_id) DO UPDATE SET "
-                "last_round_at=excluded.last_round_at, outcome=excluded.outcome, attempts=excluded.attempts",
-                (folder_id, at, outcome, attempts))
-            conn.commit()
-
-    def count_urgent_checks(self) -> int:
-        with self.connect() as conn:
-            return conn.execute(
-                "SELECT COUNT(*) FROM posts WHERE urgent_status='pending' AND is_posted=0").fetchone()[0]
+                "SELECT p.*, p.media_urls AS media_raw, u.word, u.status AS urgent_status, u.news_at, u.ready_at, "
+                "u.media_tries, u.check_tries "
+                "FROM urgent_posts u JOIN posts p ON p.id = u.post_id "
+                f"WHERE {where} ORDER BY {order} LIMIT ?", (*params, limit)).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item['news_at'] = _as_dt(item['news_at'])
+            if item.get('media_urls'):
+                try:
+                    item['media_urls'] = json.loads(item['media_urls'])
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            result.append(item)
+        return result
 
     # ------------------------------------------------------------------
     # Стоп-слова
@@ -1615,7 +1729,7 @@ class Database:
                       SELECT post_id FROM scheduled_posts
                       WHERE """ + _HELD + """ AND post_id IS NOT NULL AND folder_id = ?
                   )
-            """, (folder_id, f'-{POOL_FRESH_HOURS} hours', folder_id))
+            """, (folder_id, _fresh_since(), folder_id))
             count = cursor.fetchone()[0]
         return count
 
@@ -1637,7 +1751,7 @@ class Database:
         """Сколько постов города ждёт проверки ИИ - для строки [AI_POOL]."""
         with self.connect() as conn:
             row = conn.execute("SELECT COUNT(*) FROM posts" + self._UNCLASSIFIED_WHERE,
-                               (folder_id, f'-{POOL_FRESH_HOURS} hours')).fetchone()
+                               (folder_id, _fresh_since())).fetchone()
         return row[0]
 
     def get_unclassified_posts_for_autopilot(self, folder_id: int, limit: int = 50) -> List[Dict]:
@@ -1649,7 +1763,7 @@ class Database:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM posts" + self._UNCLASSIFIED_WHERE +
                            " ORDER BY COALESCE(published_at, parsed_at) DESC LIMIT ?",
-                           (folder_id, f'-{POOL_FRESH_HOURS} hours', limit))
+                           (folder_id, _fresh_since(), limit))
             columns = [desc[0] for desc in cursor.description]
             rows = cursor.fetchall()
         result = []
@@ -1730,7 +1844,7 @@ class Database:
                   )
                 ORDER BY (ai_model IS NULL) ASC, COALESCE(published_at, parsed_at) DESC
                 LIMIT ?
-            """, (folder_id, f'-{POOL_FRESH_HOURS} hours', int(checked_only), folder_id, limit))
+            """, (folder_id, _fresh_since(), int(checked_only), folder_id, limit))
             columns = [desc[0] for desc in cursor.description]
             rows = cursor.fetchall()
         result = []
@@ -2581,20 +2695,67 @@ class Database:
         if "position" not in columns:
             cursor.execute("ALTER TABLE folders ADD COLUMN position INTEGER")
 
-    def _migrate_urgent_city_rounds(self, cursor):
-        """Последний заход очереди "Срочных" в каждый город (#23, 06.10):
-        когда, чем закончился (found - нашли срочный, exhausted - кончились
-        попытки модели, empty - кончились кандидаты), сколько проверок
-        моделью. Город проверяется не чаще раза в час; в базе, а не в памяти,
-        чтобы перезапуск бота не открывал все города разом."""
+    def _migrate_urgent_posts(self, cursor):
+        """Срочные (#81, 04.11): своя таблица с жизнью срочной, режим городов,
+        настройки админов. До 04.11 состояние лежало в полях поста
+        (is_urgent, urgent_status, urgent_word), а заходы в города - в
+        urgent_city_rounds (час на город, #82). Незавершённые срочные
+        переносятся, старые поля и таблица удаляются. Идемпотентно."""
         cursor.execute("""
-            CREATE TABLE IF NOT EXISTS urgent_city_rounds (
-                folder_id INTEGER PRIMARY KEY,
-                last_round_at TIMESTAMP NOT NULL,
-                outcome TEXT NOT NULL,
-                attempts INTEGER NOT NULL
+            CREATE TABLE IF NOT EXISTS urgent_posts (
+                post_id INTEGER PRIMARY KEY,
+                folder_id INTEGER NOT NULL,
+                word TEXT NOT NULL,
+                status TEXT NOT NULL,
+                news_at TIMESTAMP NOT NULL,
+                queued_at TIMESTAMP NOT NULL,
+                ready_at TIMESTAMP,
+                media_tries INTEGER NOT NULL DEFAULT 0,
+                check_tries INTEGER NOT NULL DEFAULT 0,
+                retry_at TIMESTAMP,
+                decided_at TIMESTAMP,
+                decided_by INTEGER,
+                note TEXT
             )
         """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_urgent_posts_status ON urgent_posts(status, folder_id, news_at)")
+        # Пост удалён (очистка, админ) - его срочная тоже: одна правда, без сирот.
+        cursor.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_posts_deleted_urgent AFTER DELETE ON posts
+            BEGIN
+                DELETE FROM urgent_posts WHERE post_id = OLD.id;
+            END
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS urgent_cities (
+                folder_id INTEGER PRIMARY KEY,
+                mode TEXT NOT NULL DEFAULT 'off',
+                last_check_at TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS urgent_admins (
+                user_id INTEGER PRIMARY KEY,
+                notify INTEGER NOT NULL DEFAULT 1,
+                last_notice_at TIMESTAMP
+            )
+        """)
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(posts)")}
+        if "urgent_status" in columns:
+            cursor.execute("""
+                INSERT OR IGNORE INTO urgent_posts (post_id, folder_id, word, status, news_at, queued_at, ready_at)
+                SELECT id, folder_id, COALESCE(urgent_word, ''),
+                       CASE urgent_status WHEN 'pending' THEN 'check' WHEN 'new' THEN 'ready' ELSE 'publishing' END,
+                       COALESCE(published_at, parsed_at), parsed_at,
+                       CASE WHEN urgent_status <> 'pending' THEN parsed_at END
+                FROM posts
+                WHERE urgent_status IN ('pending', 'new', 'publishing') AND folder_id IS NOT NULL
+            """)
+            moved = cursor.rowcount
+            for column in ("is_urgent", "urgent_status", "urgent_word"):
+                cursor.execute(f"ALTER TABLE posts DROP COLUMN {column}")
+            log.info(f"[URGENT] миграция: перенесено незавершённых срочных {moved}, старые поля поста удалены")
+        cursor.execute("DROP TABLE IF EXISTS urgent_city_rounds")
 
     def _migrate_tg_invite_peers(self, cursor):
         """Канал по приглашению, однажды найденный, читается напрямую, без

@@ -406,9 +406,12 @@ def _media_payloads(call):
 
 
 def test_urgent_screen_repeats_a_refused_token_from_the_source():
-    from handlers.urgent import _render_urgent
+    from handlers.urgent import ALL, _render_card
     bot = RefusingBot({"dead"})
-    run(_render_urgent(bot, CHAT, _stale_photo_post(), msg_mid=BOT_MESSAGE))
+    post = _stale_photo_post()
+    db.set_urgent_mode([1], "manual")
+    assert db.queue_urgent(post["id"], "пожар")
+    run(_render_card(bot, CHAT, ADMIN, db.get_urgent(post["id"]), ALL, msg_mid=BOT_MESSAGE))
     assert bot.attempts == 2 and _media_payloads(bot.calls[-1]) == [{"url": URL1}]
 
 
@@ -475,3 +478,50 @@ def test_editor_video_saved_before_the_fix_is_sent_too():
     bot = UploadBot()
     assert run(post_sender.send_post(bot, -501, {"text": "Пост", "media_urls": [{"type": "video", "id": "old"}]}))
     assert bot.sends_to(-501)[0][3] == [{"type": "video", "payload": {"token": "old"}}]
+
+
+# --- an urgent post's media: all of it in MAX before an admin sees it (#81) ------------------
+
+def test_upload_all_puts_every_item_in_max_whatever_the_photo_switch(tmp_path):
+    """The photo switch decides whether a token is sent, not whether MAX can
+    take the photo: an urgent post is shown only with all its media in MAX."""
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"v")
+    fresh = {"type": "photo", "url": URL2, "token": "kept", "token_at": time.time()}
+    media = [URL1, fresh, "tg-token", {"type": "video", "path": str(clip)}]
+    bot, web = UploadBot(), Web()
+    new_media, failures = run(media_preload.upload_all(bot, media, session_factory=web))
+    assert failures == [] and web.requests == [URL1]                 # the fresh token and the TG token stay
+    assert [m.get("token") if isinstance(m, dict) else m for m in new_media] == [
+        "tok-a.jpg", "kept", "tg-token", "vtok-1"]
+
+
+def test_upload_all_names_what_did_not_get_in():
+    media = [URL1, {"type": "video", "path": "/gone.mp4"}, {"type": "photo"}, URL2]
+    new_media, failures = run(media_preload.upload_all(UploadBot(), media, session_factory=Web(broken={URL1})))
+    assert failures == [f"photo {URL1}: http 404", "video /gone.mp4: file is gone", "no source"]
+    assert new_media[0] == URL1 and new_media[3]["token"] == "tok-b.jpg"     # the rest is still uploaded
+
+
+def test_upload_all_turns_a_refused_upload_into_a_reason():
+    class Busy(UploadBot):
+        async def upload_image_file(self, path):
+            raise MaxAPIError("json_decode", "Server is busy", 500)
+    _, failures = run(media_preload.upload_all(Busy(), [URL1], session_factory=Web()))
+    assert failures == [f"photo {URL1}: MaxAPIError: [500] json_decode: Server is busy"]
+
+
+def test_an_old_token_is_not_in_max():
+    old = {"type": "photo", "url": URL1, "token": "t", "token_at": time.time() - DAY - 1}
+    assert not media_items.in_max(old) and media_items.in_max({**old, "token_at": time.time()})
+    assert media_items.in_max("tg-token") and not media_items.in_max(URL1)
+
+
+def test_upload_all_outside_the_photo_switch_checks_photos_but_keeps_no_token(tmp_path):
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"v")
+    bot = UploadBot()
+    new_media, failures = run(media_preload.upload_all(bot, [URL1, {"type": "video", "path": str(clip)}],
+                                                       keep_photo_tokens=False, session_factory=Web()))
+    assert failures == [] and bot.photo_uploads == ["a.jpg"]          # MAX took the photo
+    assert new_media[0] == URL1 and new_media[1]["token"] == "vtok-1"  # only the video keeps its token

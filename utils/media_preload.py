@@ -103,6 +103,20 @@ async def _upload_video(bot, path: str) -> tuple:
     return (token, None) if token else (None, "no token in MAX reply")
 
 
+async def _upload_item(bot, session, item) -> tuple:
+    """(вид, исходник, токен, причина): загружает один элемент из исходника."""
+    kind = "video" if media_items.is_video(item) else "photo"
+    source = media_items.source_of(item)
+    try:
+        if kind == "video":
+            token, reason = await _upload_video(bot, source)
+        else:
+            token, reason = await _upload_photo(bot, session, source)
+    except Exception as e:
+        token, reason = None, f"{type(e).__name__}: {e}"
+    return kind, source, token, reason
+
+
 async def preload_media(bot, session, media: list, stats: Counter, photos: bool = True) -> list:
     """Новый список медиа: у того, что нуждалось в загрузке и загрузилось, есть
     свежий токен; остальное как было. photos=False - фото не трогаются."""
@@ -112,15 +126,7 @@ async def preload_media(bot, session, media: list, stats: Counter, photos: bool 
         if not media_items.needs_upload(item, now, photos):
             result.append(item)
             continue
-        kind = "video" if media_items.is_video(item) else "photo"
-        source = media_items.source_of(item)
-        try:
-            if kind == "video":
-                token, reason = await _upload_video(bot, source)
-            else:
-                token, reason = await _upload_photo(bot, session, source)
-        except Exception as e:
-            token, reason = None, f"{type(e).__name__}: {e}"
+        kind, source, token, reason = await _upload_item(bot, session, item)
         if token:
             stats[kind + "_ok"] += 1
             result.append(media_items.with_token(item, token, now))
@@ -129,6 +135,36 @@ async def preload_media(bot, session, media: list, stats: Counter, photos: bool 
             log.warning(f"[MEDIA_PRELOAD] {kind} {source[:100]}: {reason}")
             result.append(item)
     return result
+
+
+async def upload_all(bot, media: list, keep_photo_tokens: bool = True,
+                     session_factory=aiohttp.ClientSession) -> tuple:
+    """Всё медиа поста - в MAX (срочные, #81). Загружается каждый элемент, у
+    которого нет свежего токена MAX: здесь загрузка - проверка, что MAX
+    примет медиа, до показа админу. keep_photo_tokens=False (папка не в
+    PHOTO_PRELOAD_FOLDERS, #60) - фото проверяется так же, но токен не
+    записывается: при отправке такие фото по-прежнему уходят ссылкой.
+    Возвращает (новый список медиа, причины неудач); причин нет - всё медиа
+    в MAX."""
+    now = time.time()
+    result, failures = [], []
+    async with session_factory() as session:
+        for item in media:
+            if media_items.in_max(item, now):
+                result.append(item)
+                continue
+            if media_items.source_of(item) is None:
+                failures.append("no source")
+                result.append(item)
+                continue
+            kind, source, token, reason = await _upload_item(bot, session, item)
+            if token:
+                keep = keep_photo_tokens or media_items.is_video(item)
+                result.append(media_items.with_token(item, token, now) if keep else item)
+            else:
+                failures.append(f"{kind} {source[:100]}: {reason}")
+                result.append(item)
+    return result, failures
 
 
 def _parse(raw: str):
