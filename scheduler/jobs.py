@@ -21,10 +21,10 @@ from datetime import UTC, datetime as _dt, time as _time, timedelta as _td
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
-from max_api import Markup, message_id_of
-from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG, ADMIN_IDS, admin_notices_enabled
+from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG
 from database import db
 from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
+from scheduler.urgent import log_urgent, queue_urgent, send_urgent_notices, urgent_worker
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
@@ -669,217 +669,6 @@ def vacuum_database() -> None:
 # Инициализация планировщика
 # ---------------------------------------------------------------------------
 
-async def _send_or_edit_urgent_notice(admin_id: int, text: str, bot) -> None:
-    """Редактирует существующее уведомление о срочных (mid хранится в bot_messages),
-    либо создаёт новое, если редактирование не удалось."""
-    key = f"urgent_{admin_id}"
-    saved = db.get_bot_message(key)
-    edited = False
-    if saved:
-        try:
-            await bot.edit_message(saved['message_id'], text)
-            edited = True
-        except Exception as e:
-            log.error(f"urgent_notice: edit_message админ {admin_id}: {e}")
-            db.delete_bot_message(key)
-    if not edited:
-        try:
-            resp = await bot.send_message_to_user(admin_id, text, notify=False)
-            new_mid = message_id_of(resp)
-            if new_mid:
-                db.save_bot_message(key, admin_id, new_mid)
-        except Exception as e:
-            log.error(f"urgent_notice: send_message_to_user админ {admin_id}: {e}")
-
-
-# ---------------------------------------------------------------------------
-# "Срочные" (#23). 05.10: цикл парсинга проверял каждый срочный пост моделью
-# сам и ждал ответа - 94 проверки ждали модель 62 минуты, цикл Telegram шёл 60
-# минут вместо 20. Теперь цикл только ставит пост в очередь (queue_urgent).
-# 06.10: после этого модель проверяла ~60 срочных в час, почти половину своего
-# времени, а пользуются срочными пока мало. Теперь urgent_worker обходит
-# города, а не посты:
-#   - в город заходим не чаще раза в час, и только если после прошлого захода
-#     пришли новые срочные посты; первым - город, который дольше всех ждёт;
-#   - в заходе: самый свежий пост; отказ модели - следующий; не больше
-#     URGENT_ATTEMPTS проверок моделью; нашли срочный - город готов;
-#   - остальные новые посты города снимаются лимитом ('limited');
-#   - модель не ответила - решения нет: пост остаётся в очереди, заход не
-#     засчитан (город и в следующий раз первый), обход прерывается.
-# Заходы хранятся в базе (urgent_city_rounds): перезапуск их не сбрасывает.
-# Только города с ИИ-фильтром.
-# ---------------------------------------------------------------------------
-
-URGENT_IDLE_SECONDS = 10      # пауза между обходами городов
-URGENT_ROUND_HOURS = 1        # заход в один город - не чаще
-URGENT_ATTEMPTS = 2           # проверок моделью за заход
-URGENT_MAX_AGE_HOURS = 3      # страховка: старше - уже не срочная новость
-
-_urgent_hour: dict = {}
-
-
-def _count(key: str, n: int = 1) -> None:
-    _urgent_hour[key] = _urgent_hour.get(key, 0) + n
-
-
-def queue_urgent(source_post_id: str, text: str) -> None:
-    """Новый пост со срочным словом из города с ИИ-фильтром - в очередь.
-    Модель не ждём."""
-    from utils.ai_filter import ENABLED_FOLDER_IDS
-    urgent_word = db.post_has_urgent_words(text)
-    if not urgent_word:
-        return
-    post = db.get_post_by_source_id(source_post_id)
-    if post and post.get('folder_id') in ENABLED_FOLDER_IDS:
-        db.queue_urgent_check(post['id'], urgent_word)
-
-
-async def _urgent_verdict(post: dict) -> tuple[bool | None, bool]:
-    """(прошёл ли пост, звали ли модель). None - модель не ответила, решения
-    нет. Пост, который доливка пула уже проверила, модель второй раз не видит,
-    и такая проверка не тратит попытку."""
-    from utils.ai_filter import classify_post
-    if post.get('ai_model'):
-        return not post.get('ai_reject_reason'), False
-    folder = db.get_folder_by_id(post['folder_id'])
-    result = await classify_post(post.get('text') or '', folder_id=post['folder_id'],
-                                 city=folder['name'] if folder else '', source="срочные",
-                                 post_id=post['id'])
-    if not result.get('model'):
-        return None, True
-    _count("model")
-    db.set_ai_model(post['id'], result['model'])       # вердикт годится и пулу замен
-    if not result['passed']:
-        db.set_ai_reject_reason(post['id'], result['reason'])
-        return False, True
-    return True, True
-
-
-async def urgent_round(folder_id: int) -> str:
-    """Заход в город. Возвращает found / exhausted / empty, или no_verdict -
-    модель не ответила, заход не засчитан."""
-    candidates = db.urgent_candidates(folder_id)
-    attempts, outcome, checked = 0, "empty", set()
-    for post in candidates:
-        passed, used_model = await _urgent_verdict(post)
-        if passed is None:
-            _count("noverdict")
-            return "no_verdict"
-        checked.add(post['id'])
-        attempts += used_model
-        if passed:
-            db.mark_post_urgent(post['id'], post.get('urgent_word') or '')
-            age = (clock.utc_now() - _dt.strptime(str(post['parsed_at'])[:19], "%Y-%m-%d %H:%M:%S"))
-            _urgent_hour.setdefault("ages", []).append(age.total_seconds())
-            outcome = "found"
-            await _notify_urgent_admins()
-            break
-        db.set_urgent_status(post['id'], 'rejected')
-        _count("rejected")
-        if attempts >= URGENT_ATTEMPTS:
-            outcome = "exhausted"
-            break
-    limited = [p['id'] for p in candidates if p['id'] not in checked]
-    db.limit_urgent(limited)
-    _count("limited", len(limited))
-    db.save_urgent_round(folder_id, clock.to_db(clock.utc_now()), outcome, attempts)
-    _count("rounds")
-    _count(outcome)
-    return outcome
-
-
-async def urgent_pass() -> None:
-    """Один обход городов, которым пора. Модель не ответила - обход прерван."""
-    expired = db.expire_urgent_checks(clock.to_db(clock.utc_now() - _td(hours=URGENT_MAX_AGE_HOURS)))
-    _count("expired", expired)
-    from utils.ai_filter import ENABLED_FOLDER_IDS
-    for folder_id in db.urgent_due_folders(_urgent_due_before()):
-        if folder_id not in ENABLED_FOLDER_IDS:
-            continue                  # ставились в очередь до 06.10; истекут сами
-        if await urgent_round(folder_id) == "no_verdict":
-            return
-
-
-def _urgent_due_before() -> str:
-    return clock.to_db(clock.utc_now() - _td(hours=URGENT_ROUND_HOURS))
-
-
-async def _notify_urgent_admins() -> None:
-    """Обновляет у каждого админа уведомление со счётчиком срочных."""
-    if not admin_notices_enabled():
-        return
-    count = db.get_urgent_count()
-    bot = get_bot()
-    text = Markup("Срочных новостей: <b>{}</b>\n\nНажмите кнопку Срочные в меню").format(count)
-    for admin_id in ADMIN_IDS:
-        await _send_or_edit_urgent_notice(admin_id, text, bot)
-
-
-async def urgent_worker() -> None:
-    """Работает всё время жизни бота: обход, пауза, обход. Ошибка не
-    останавливает очередь."""
-    while True:
-        try:
-            await urgent_pass()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log.exception(f"Срочные: проверка упала: {e}")
-        await asyncio.sleep(URGENT_IDLE_SECONDS)
-
-
-def urgent_line() -> str:
-    """Очередь срочных за час одной строкой и обнуление счётчиков:
-    [URGENT] rounds=22 found=18 exhausted=2 empty=2 rejected=9 limited=31 model=27
-             noverdict=0 expired=0 pending=4 waiting=15 age=95s/300s
-    rounds - заходов в города (found - нашли срочный, exhausted - кончились
-    попытки модели, empty - кончились кандидаты); rejected - отклонено;
-    limited - снято лимитом; model - проверок моделью; noverdict - модель не
-    ответила; expired - пролежали дольше URGENT_MAX_AGE_HOURS; pending - ждут
-    сейчас; waiting - городов с новыми постами, у которых не прошёл час; age -
-    средний/наибольший возраст найденного поста (как поздно пришло
-    уведомление)."""
-    h = _urgent_hour
-    ages = h.get("ages", [])
-    age = f"{sum(ages) / len(ages):.0f}s/{max(ages):.0f}s" if ages else "-"
-    line = (f"[URGENT] rounds={h.get('rounds', 0)} found={h.get('found', 0)} "
-            f"exhausted={h.get('exhausted', 0)} empty={h.get('empty', 0)} rejected={h.get('rejected', 0)} "
-            f"limited={h.get('limited', 0)} model={h.get('model', 0)} noverdict={h.get('noverdict', 0)} "
-            f"expired={h.get('expired', 0)} pending={db.count_urgent_checks()} "
-            f"waiting={db.urgent_waiting_folders(_urgent_due_before())} age={age}")
-    h.clear()
-    return line
-
-
-def log_urgent() -> None:
-    log.info(urgent_line())
-
-
-async def check_urgent_notify() -> None:
-    """Раз в 5 минут: подстраховка (обновляет счётчик и переотправляет при сбое, удаляет уведомление если срочных не осталось)."""
-    if not admin_notices_enabled():
-        return
-    try:
-        count = db.get_urgent_count()
-        bot = get_bot()
-        if count > 0:
-            text = Markup("Срочных новостей: <b>{}</b>\n\nНажмите кнопку Срочные в меню").format(count)
-            for admin_id in ADMIN_IDS:
-                await _send_or_edit_urgent_notice(admin_id, text, bot)
-        else:
-            for admin_id in ADMIN_IDS:
-                key = f"urgent_{admin_id}"
-                saved = db.get_bot_message(key)
-                if saved:
-                    try:
-                        await bot.delete_message(saved['message_id'])
-                    except Exception as e:
-                        log.error(f"check_urgent_notify: delete_message админ {admin_id}: {e}")
-                    db.delete_bot_message(key)
-    except Exception as e:
-        log.error(f"check_urgent_notify: {e}")
-
-
 async def preload_media() -> None:
     """Заранее загружает в MAX медиа постов плана и пула замен (#48)."""
     bot = get_bot()
@@ -909,7 +698,10 @@ def setup_scheduler() -> None:
                       id='cleanup_channel_messages', max_instances=1, misfire_grace_time=3600)
     scheduler.add_job(vacuum_database,         'cron',     day_of_week='sun',
                       hour=4,                              id='vacuum')
-    scheduler.add_job(check_urgent_notify,     'interval', minutes=5,           id='check_urgent')
+    # Уведомление о срочных - раз в час в :00 (#81, 04.11). cron, а не interval:
+    # перезапуск не сдвигает час и не шлёт уведомление сразу после старта.
+    scheduler.add_job(send_urgent_notices,     'cron', minute=0, id='urgent_notices',
+                      max_instances=1, misfire_grace_time=600)
     scheduler.add_job(preload_media, 'interval', seconds=media_preload.PASS_SECONDS, id='media_preload',
                       max_instances=1, misfire_grace_time=300)
     scheduler.start()

@@ -9,7 +9,7 @@ table plan_state ai_down_told:TEXT,attempted_date:TEXT,folder_id:INTEGER,retry_a
 table post_deletions deleted_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,source:TEXT,source_key:TEXT,was_posted:INTEGER
 table post_fingerprints fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,posted_at:TIMESTAMP
 table post_history channel_id:TEXT,id:INTEGER,message_id:INTEGER,post_id:INTEGER,posted_at:TIMESTAMP
-table posts ai_model:TEXT,ai_reject_reason:TEXT,author:TEXT,fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_posted:INTEGER,is_urgent:TEXT,media_urls:TEXT,parsed_at:TIMESTAMP,post_id:TEXT,published_at:TIMESTAMP,source:TEXT,source_name:TEXT,telegraph_url:TEXT,text:TEXT,text_markup:TEXT,text_raw:TEXT,title:TEXT,urgent_status:TEXT,urgent_word:TEXT,url:TEXT
+table posts ai_model:TEXT,ai_reject_reason:TEXT,author:TEXT,fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_posted:INTEGER,media_urls:TEXT,parsed_at:TIMESTAMP,post_id:TEXT,published_at:TIMESTAMP,source:TEXT,source_name:TEXT,telegraph_url:TEXT,text:TEXT,text_markup:TEXT,text_raw:TEXT,title:TEXT,url:TEXT
 table publish_channels channel_id:TEXT,channel_name:TEXT,channel_username:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,signature:TEXT
 table rejected_posts attempts:INTEGER,final:INTEGER,folder_id:INTEGER,reason:TEXT,rejected_at:TIMESTAMP,source_key:TEXT
 table removed_by_admin ai_model:TEXT,ai_reject_reason:TEXT,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,removed_at:TIMESTAMP,source_key:TEXT,source_name:TEXT,text:TEXT,url:TEXT
@@ -17,7 +17,9 @@ table scheduled_posts attempts:INTEGER,channel_ids:TEXT,created_at:TIMESTAMP,fin
 table sources created_at:TIMESTAMP,error_count:INTEGER,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,name:TEXT,type:TEXT,value:TEXT
 table stop_words id:INTEGER,word:TEXT
 table tg_invite_peers access_hash:INTEGER,error:TEXT,failed_at:TIMESTAMP,invite_hash:TEXT,peer_id:INTEGER,resolved_at:TIMESTAMP,title:TEXT
-table urgent_city_rounds attempts:INTEGER,folder_id:INTEGER,last_round_at:TIMESTAMP,outcome:TEXT
+table urgent_admins last_notice_at:TIMESTAMP,notify:INTEGER,user_id:INTEGER
+table urgent_cities folder_id:INTEGER,last_check_at:TIMESTAMP,mode:TEXT
+table urgent_posts check_tries:INTEGER,decided_at:TIMESTAMP,decided_by:INTEGER,folder_id:INTEGER,media_tries:INTEGER,news_at:TIMESTAMP,note:TEXT,post_id:INTEGER,queued_at:TIMESTAMP,ready_at:TIMESTAMP,retry_at:TIMESTAMP,status:TEXT,word:TEXT
 table urgent_words id:INTEGER,word:TEXT
 index idx_channel_cleanup_log_channel channel_cleanup_log
 index idx_fingerprints_cleanup post_fingerprints
@@ -31,6 +33,7 @@ index idx_posts_source posts
 index idx_publish_channels_folder publish_channels
 index idx_scheduled_status scheduled_posts
 index idx_sources_folder sources
+index idx_urgent_posts_status urgent_posts
 index sqlite_autoindex_autopilot_settings_1 autopilot_settings
 index sqlite_autoindex_autopilot_summary_messages_1 autopilot_summary_messages
 index sqlite_autoindex_bot_messages_1 bot_messages
@@ -41,3 +44,4 @@ index sqlite_autoindex_stop_words_1 stop_words
 index sqlite_autoindex_tg_invite_peers_1 tg_invite_peers
 index sqlite_autoindex_urgent_words_1 urgent_words
 trigger trg_posts_deleted posts
+trigger trg_posts_deleted_urgent posts

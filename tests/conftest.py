@@ -54,9 +54,13 @@ def clean_state_and_db():
         pool._pool_hour.clear()
         pool._plan_short.clear()
         pool._pool_cursor = None
+    urgent = sys.modules.get("scheduler.urgent")
+    if urgent is not None:                   # the urgent queue's hourly counters
+        urgent._hour.clear()
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
-                  "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers", "urgent_city_rounds",
+                  "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers",
+                  "urgent_posts", "urgent_cities", "urgent_admins",
                   "rejected_posts", "post_fingerprints", "plan_state",
                   "bot_messages", "autopilot_summary_messages"):
         conn.execute(f"DELETE FROM {table}")

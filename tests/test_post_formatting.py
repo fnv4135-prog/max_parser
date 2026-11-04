@@ -159,9 +159,16 @@ def test_plan_edit_without_formatting_drops_the_old_one(admin):
     assert (slot["text"], slot["text_markup"]) == ("Новый текст", None)
 
 
+def _on_urgent_screen(post_id):
+    """The post is on the urgent screen of its city (#81)."""
+    db.set_urgent_mode([1], "manual")
+    assert db.queue_urgent(post_id, "пожар")
+    db.set_urgent_approved(post_id, needs_media=False, at=db.get_urgent(post_id)["news_at"])
+
+
 def test_urgent_edit_keeps_formatting_to_the_channel(admin):
     post = _post()
-    db.mark_post_urgent(post["id"], "пожар")                  # it is in the urgent queue
+    _on_urgent_screen(post["id"])
     admin.press(f"urg_edit|{post['id']}")
     admin.say("  " + TEXT, markup=[{"type": "strong", "from": 2, "length": 9}])    # leading spaces are stripped
     stored = db.get_post_by_id(post["id"])
@@ -323,12 +330,9 @@ def _screens_text(bot):
 def test_no_screen_shows_a_posts_text_unescaped(admin):
     post = _post(RAW)
     sid = _slot(post, when=datetime(2030, 1, 1))
-    conn = sqlite3.connect(db.db_path)
-    conn.execute("UPDATE posts SET is_urgent=1, urgent_status='new', urgent_word='дтп' WHERE id=?", (post["id"],))
-    conn.commit()
-    conn.close()
+    _on_urgent_screen(post["id"])
 
-    admin.say("/urgent")                                   # urgent screen
+    admin.press("urg_all")                                 # urgent screen
     admin.press(f"urg_edit|{post['id']}")                  # urgent edit prompt
     admin.press(f"urg_edit_cancel|{post['id']}")
     admin.press(f"ap_edit|{sid}|1|0|2030-01-01")          # plan edit prompt

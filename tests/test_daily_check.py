@@ -154,3 +154,49 @@ def test_a_real_press_line_is_read_by_the_daily_check(caplog):
         asyncio.run(dp._dispatch(raw))
     records = [("2026-10-23 01:00:00", r.levelname, r.name, r.getMessage()) for r in caplog.records]
     assert "ap_city" in "\n".join(daily_check.section_buttons(records)).split("\n")[1]
+
+
+def test_urgent_section(tmp_path):
+    """Section 8 (#81): where urgent posts are on and what became of them."""
+    import sqlite3
+    db_file = tmp_path / "news.db"
+    db = Database(str(db_file))
+    db.add_folder("Город")
+    folder = db.get_folders()[0]["id"]
+    db.set_urgent_mode([folder], "manual")
+    conn = sqlite3.connect(db_file)
+    for n, (state, ready) in enumerate((("published", 1), ("skipped", 1), ("ready", 1), ("rejected", 0),
+                                        ("no_media", 0), ("expired", 0)), start=1):
+        conn.execute("INSERT INTO posts (id, post_id, source, title, text, folder_id) VALUES (?, ?, 'vk', 't', 'x', ?)",
+                     (n, f"vk_{n}", folder))
+        conn.execute("INSERT INTO urgent_posts (post_id, folder_id, word, status, news_at, queued_at, ready_at) "
+                     "VALUES (?, ?, 'дтп', ?, '2026-10-22 06:00:00', '2026-10-22 06:01:00', ?)",
+                     (n, folder, state, f"2026-10-22 06:0{2 * n}:00" if ready else None))
+    conn.commit()
+    conn.close()
+    records = [
+        ("2026-10-22 06:59:00", "INFO", "scheduler.urgent",
+         "[URGENT] queued=6 checked=5 model=4 rejected=1 ready=3 media_retry=2 no_media=1 media_conflict=0 "
+         "expired=1 noverdict=2 notices=1 now: check=0 media=0 ready=1 cities=1 age=95s/300s"),
+        ("2026-10-22 06:30:00", "WARNING", "scheduler.urgent",
+         "[URGENT] пост 5 город 1: медиа не загрузилось (попытка 3 из 3, срочная снята): photo https://x: http 500"),
+    ]
+    text = "\n".join(daily_check.section_urgent(daily_check._ro(db_file), records, "2026-10-22 00:00:00",
+                                                 {folder: "Город"}))
+    assert "включены: Город" in text
+    assert ("Город              найдено 6, на экран 3, опубликовано 1, «Далее» 1, дубль 0, отказ ИИ 1, "
+            "без медиа 1, без ответа ИИ 0, истекли 1") in text
+    assert "от новости до экрана: медиана 4 мин, дольше всех 6 мин" in text
+    assert "модель не ответила: 2, уведомлений: 1" in text
+    assert "медиа не загрузилось: 1" in text and "срочная снята" in text
+
+
+def test_urgent_section_reads_the_real_line():
+    """The [URGENT] line scheduler/urgent.py writes is the one section 8 reads."""
+    from scheduler import urgent
+    urgent._hour.update({"noverdict": 3, "notices": 2})
+    line = urgent.urgent_line()
+    records = [("2026-10-22 06:59:00", "INFO", "scheduler.urgent", line)]
+    from database import db
+    text = "\n".join(daily_check.section_urgent(daily_check._ro(Path(db.db_path)), records, "2026-10-22", {}))
+    assert "модель не ответила: 3, уведомлений: 2" in text and "включены: нигде" in text

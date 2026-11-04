@@ -87,6 +87,15 @@ class FakeBot(MaxBot):
         _touched(chat_id=chat_id)
         return {"message": {"body": {"mid": mid}}}
 
+    async def send_message_to_user(self, user_id, text, attachments=None, notify=True):
+        """A message to an admin's dialog (MaxBot.send_message_to_user)."""
+        self._check_text(text)
+        mid = self._mid()
+        self.own.add(mid)
+        self.calls.append(("send_user", user_id, text, attachments, mid, notify))
+        _touched(user_id=user_id)
+        return {"message": {"body": {"mid": mid}}}
+
     async def get_messages(self, chat_id, from_ms, to_ms=0, count=100):
         """Messages of a chat between to_ms (oldest) and from_ms (newest),
         newest first, with the plain text MAX returns."""

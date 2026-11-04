@@ -40,7 +40,7 @@ import logging
 from datetime import date, datetime, timedelta
 
 from database import ORIGIN_ADMIN, ORIGIN_NOW, db
-from handlers._kb import CITY_COLUMNS, grid, is_admin, open_menu, short_city_name, show_main
+from handlers._kb import CITY_COLUMNS, is_admin, open_menu, pick_kb, short_city_name, show_main, toggle
 from max_api import (
     Markup,
     Update,
@@ -145,23 +145,14 @@ def _media_kb(count: int) -> list:
     return [[first], [_btn_cancel()]]
 
 
-def _checkbox(label: str, checked: bool) -> str:
-    return f"✓ {label}" if checked else label
-
-
 def _pick_kb(items: list, selected: set, prefix: str, done: str, back: str | None,
              columns: int = 1) -> list:
-    """Экран выбора галочками: список, "Выбрать все" / "Снять все", "Далее",
-    "Назад" (если есть) и "Отмена". items - [(id, подпись)]. Список - по
-    columns в ряд, а если рядов не хватает (лимит MAX), в несколько столбцов."""
-    buttons = [btn_callback(_checkbox(label, key in selected), f"{prefix}|{key}") for key, label in items]
-    all_selected = bool(items) and all(key in selected for key, _ in items)
-    footer = [
-        [btn_callback("Снять все" if all_selected else "Выбрать все", f"{prefix}|all")],
+    """Выбор галочками (handlers/_kb.pick_kb) с "Далее", "Назад" (если есть)
+    и "Отмена"."""
+    return pick_kb(items, selected, prefix, [
         [btn_callback("Далее", done)],
         [btn_callback("Назад", back), _btn_cancel()] if back else [_btn_cancel()],
-    ]
-    return grid(buttons, len(footer), columns) + footer
+    ], columns)
 
 
 def _signature_kb(with_signature: bool) -> list:
@@ -296,13 +287,6 @@ def _channels_of(cities: list) -> list:
         if folder["id"] in cities:
             channels.extend(db.get_publish_channels_by_folder(folder["id"]))
     return channels
-
-
-def _toggle(selected: list, key, all_keys: list) -> list:
-    """Галочка: key - переключить один пункт, "all" - выбрать все или снять все."""
-    if key == "all":
-        return [] if all(k in selected for k in all_keys) else list(all_keys)
-    return [k for k in selected if k != key] if key in selected else selected + [key]
 
 
 def _selected_names(data: dict) -> list:
@@ -596,7 +580,7 @@ def register(dp: MaxDispatcher) -> None:
         raw = (update.callback_data or "").split("|")[1]
         all_ids = [f["id"] for f in _cities_with_channels()]
         key = raw if raw == "all" else int(raw)
-        data["cities"] = [c for c in _toggle(data["cities"], key, all_ids) if c in all_ids]
+        data["cities"] = [c for c in toggle(data["cities"], key, all_ids) if c in all_ids]
         # Каналы снятых городов больше не выбраны.
         allowed = {ch["channel_id"] for ch in _channels_of(data["cities"])}
         data["channels"] = [ch for ch in data["channels"] if ch in allowed]
@@ -632,7 +616,7 @@ def register(dp: MaxDispatcher) -> None:
             return
         key = (update.callback_data or "").split("|")[1]
         all_ids = [ch["channel_id"] for ch in _channels_of(data["cities"])]
-        data["channels"] = [ch for ch in _toggle(data["channels"], key, all_ids) if ch in all_ids]
+        data["channels"] = [ch for ch in toggle(data["channels"], key, all_ids) if ch in all_ids]
         await _answer(bot, cb_id)
         await _ask_channels(bot, update.chat_id or user_id, user_id)
 

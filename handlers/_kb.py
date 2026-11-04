@@ -97,6 +97,28 @@ def grid(buttons: List[dict], footer_rows: int, columns: int) -> List[List[dict]
     return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
 
 
+def checkbox(label: str, checked: bool) -> str:
+    return f"✓ {label}" if checked else label
+
+
+def pick_kb(items: list, selected: set, prefix: str, footer: List[List[dict]], columns: int = 1) -> list:
+    """Выбор галочками (реклама, города срочных): пункты, "Выбрать все" /
+    "Снять все", под ними ряды footer. items - [(ключ, подпись)], нажатие -
+    f"{prefix}|{ключ}", все сразу - f"{prefix}|all". Пункты - по columns в
+    ряд, а если рядов не хватает (лимит MAX), в несколько столбцов."""
+    buttons = [btn_callback(checkbox(label, key in selected), f"{prefix}|{key}") for key, label in items]
+    all_selected = bool(items) and all(key in selected for key, _ in items)
+    rows = [[btn_callback("Снять все" if all_selected else "Выбрать все", f"{prefix}|all")]] + footer
+    return grid(buttons, len(rows), columns) + rows
+
+
+def toggle(selected: list, key, all_keys: list) -> list:
+    """Галочка: key - переключить один пункт, "all" - выбрать все или снять все."""
+    if key == "all":
+        return [] if all(k in selected for k in all_keys) else list(all_keys)
+    return [k for k in selected if k != key] if key in selected else selected + [key]
+
+
 def city_kb(cities: List[dict], footer: List[dict] = None) -> List[List[dict]]:
     """Города в 2 столбца, под ними управляющие кнопки по одной в ряд."""
     footer = footer or []

@@ -16,6 +16,10 @@
      проверка - bots-core/docs/maintenance.md; здесь - чтобы не ждать месяц).
   7. Кнопки админов: нажатия по кнопкам, через сколько менялся экран, худшие
      случаи, повторные нажатия во время действия (max_api/press.py).
+  8. Срочные (#81): где включены, путь найденных по городам (на экран,
+     опубликовано, «Далее», дубль, отказ ИИ, без медиа, без ответа ИИ,
+     истекли), от новости до
+     экрана, модель не ответила, уведомления, почему не загрузилось медиа.
 
 Только чтение: база открывается mode=ro, логи читаются. Исключение из правила
 "весь SQL в database.py" - то же, что у where_is_post.py: импорт database.py
@@ -257,6 +261,48 @@ def section_cleaner(conn, since: str) -> list:
     return out
 
 
+def _moment(value: str) -> datetime:
+    return datetime.fromisoformat(str(value)[:19])
+
+
+URGENT_STATES = (("found", "найдено"), ("ready", "на экран"), ("published", "опубликовано"),
+                 ("skipped", "«Далее»"), ("duplicate", "дубль"), ("rejected", "отказ ИИ"),
+                 ("no_media", "без медиа"), ("unchecked", "без ответа ИИ"), ("expired", "истекли"))
+
+
+def section_urgent(conn, records: list, since: str, names: dict) -> list:
+    """Срочные (#81): включённые города, путь найденных за промежуток по
+    городам, через сколько новость доходит до экрана, итоги [URGENT] и
+    причины, по которым медиа не загрузилось."""
+    out = ["8. Срочные"]
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'urgent_posts'").fetchone():
+        return out + ["   таблицы срочных ещё нет (бот не перезапущен с #81)"]
+    on = [r[0] for r in conn.execute("SELECT folder_id FROM urgent_cities WHERE mode <> 'off' ORDER BY folder_id")]
+    out.append("   включены: " + (", ".join(str(names.get(f, f)) for f in on) or "нигде"))
+    rows = conn.execute(
+        "SELECT folder_id, COUNT(*) AS found, SUM(ready_at IS NOT NULL) AS ready, "
+        + ", ".join(f"SUM(status = '{key}') AS {key}" for key, _ in URGENT_STATES[2:])
+        + " FROM urgent_posts WHERE queued_at >= ? GROUP BY folder_id ORDER BY folder_id", (since,)).fetchall()
+    for r in rows:
+        out.append(f"   {r['folder_id']:3d} {str(names.get(r['folder_id'], '?'))[:18]:18s} "
+                   + ", ".join(f"{label} {r[key]}" for key, label in URGENT_STATES))
+    delays = sorted((_moment(r[0]) - _moment(r[1])).total_seconds() for r in conn.execute(
+        "SELECT ready_at, news_at FROM urgent_posts WHERE queued_at >= ? AND ready_at IS NOT NULL", (since,)))
+    if delays:
+        out.append(f"   от новости до экрана: медиана {delays[len(delays) // 2] / 60:.0f} мин, "
+                   f"дольше всех {delays[-1] / 60:.0f} мин")
+    totals = Counter()
+    for r in records:
+        if r[3].startswith("[URGENT] queued="):
+            totals.update({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", r[3].split(" now:")[0])})
+    out.append(f"   модель не ответила: {totals['noverdict']}, уведомлений: {totals['notices']}")
+    media = [r for r in records if r[3].startswith("[URGENT]") and "медиа не загрузилось" in r[3]]
+    out.append(f"   медиа не загрузилось: {len(media)}")
+    for r in media[:SHOW]:
+        out.append(f"       {r[0][5:16]}  {_short(r[3][9:])}")
+    return out
+
+
 def report(db_path: Path, log_dir: Path, hours: float, now: datetime) -> str:
     since = (now - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
     until = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -271,7 +317,8 @@ def report(db_path: Path, log_dir: Path, hours: float, now: datetime) -> str:
                  *section_collection(records), "",
                  *section_ai(conn, records, since, names), "",
                  *section_cleaner(conn, since), "",
-                 *section_buttons(records)]
+                 *section_buttons(records), "",
+                 *section_urgent(conn, records, since, names)]
     finally:
         conn.close()
     return "\n".join(parts)

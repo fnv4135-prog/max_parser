@@ -159,17 +159,9 @@ def register(dp: MaxDispatcher) -> None:
     async def cb_menu_urgent(update: Update, bot) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        cb_id   = update.callback_id
-        msg_mid = update.message_id
-        chat_id = update.chat_id or user_id
-        from handlers.urgent import _show_next_urgent, _ensure_defaults
-        _ensure_defaults()
-        count = db.get_urgent_count()
-        if count == 0:
-            await bot.answer_callback(cb_id, "Нет срочных новостей")
-            return
-        await bot.answer_callback(cb_id)
-        await _show_next_urgent(bot, chat_id, msg_mid=msg_mid)
+        from handlers.urgent import show_home
+        await bot.answer_callback(update.callback_id)
+        await show_home(bot, update.chat_id or user_id, user_id, update.message_id)
 
     @dp.on_callback("menu_today")
     async def cb_menu_today(update: Update, bot) -> None:
