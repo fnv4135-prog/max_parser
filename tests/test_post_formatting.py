@@ -285,8 +285,7 @@ def test_replacing_a_slot_takes_the_new_posts_formatting():
 
 def test_replace_button_takes_the_new_posts_formatting(admin, monkeypatch):
     """"Заменить" in the plan: the slot gets the other post's text and its formatting."""
-    import utils.ai_filter as ai_filter
-    monkeypatch.setattr(ai_filter, "ENABLED_FOLDER_IDS", set())          # no model in this test
+    db.set_ai_city(1, by=1, mode="off")                                   # no model in this test
     old = _post("Старая новость", key="vk_-1_1")
     sid = _slot(old)
     db.update_scheduled_text(sid, "Правка старой", json.dumps([{"type": "underline", "from": 0, "length": 6}]))

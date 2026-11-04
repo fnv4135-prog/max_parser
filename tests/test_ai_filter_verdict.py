@@ -11,6 +11,7 @@ import asyncio
 import pytest
 
 from utils import ai_filter as af
+from filter_fixtures import settings as S  # noqa: E402
 
 
 def run(coro):
@@ -45,48 +46,48 @@ def city_answer(is_ad=False, is_wrong_region=False):
 ])
 def test_reason_says_why(model, is_ad, wrong, passed, reason):
     model["answer"] = city_answer(is_ad, wrong)
-    r = run(af.classify_post("Пост", folder_id=4, city="Челябинск"))
+    r = run(af.classify_post("Пост", settings=S(4)))
     assert r["passed"] is passed and r["reason"] == reason and r["model"] == af.MODEL
 
 
 def test_source_tag_comes_before_the_label(model):
     model["answer"] = city_answer(is_ad=True)
-    r = run(af.classify_post("Пост", folder_id=4, city="Челябинск", source="замена"))
+    r = run(af.classify_post("Пост", settings=S(4), source="замена"))
     assert r["reason"] == "[замена] реклама: продажа билетов"
 
 
 def test_own_region_in_the_text_overrides_the_model(model):
     model["answer"] = city_answer(is_wrong_region=True)
-    r = run(af.classify_post("В Челябинске открыли мост", folder_id=4, city="Челябинск"))
+    r = run(af.classify_post("В Челябинске открыли мост", settings=S(4)))
     assert r["passed"] is True and r["reason"] == "ок"
 
 
 def test_aggregator_rejection_is_labelled_as_ad(model):
     model["answer"] = {"reason": "скидка в магазине", "passed": False}
-    r = run(af.classify_post("Скидка 50%", folder_id=14))
+    r = run(af.classify_post("Скидка 50%", settings=S(14)))
     assert r["passed"] is False and r["reason"] == "реклама: скидка в магазине"
 
 
 def test_aggregator_pass_keeps_the_model_reason(model):
     model["answer"] = {"reason": "новость", "passed": True}
-    r = run(af.classify_post("Новость", folder_id=14))
+    r = run(af.classify_post("Новость", settings=S(14)))
     assert r["passed"] is True and r["reason"] == "новость"
 
 
 def test_model_failure_lets_the_post_through(model):
     model["answer"] = TimeoutError("ollama")
-    r = run(af.classify_post("Пост", folder_id=4, city="Челябинск"))
+    r = run(af.classify_post("Пост", settings=S(4)))
     assert r == {"passed": True, "reason": ""}
 
 
 def test_the_bot_sends_the_same_prompt_as_the_check_script(model):
     model["answer"] = city_answer()
-    run(af.classify_post("Пост про мост", folder_id=4, city="Челябинск"))
-    assert model["prompts"] == [af.ad_check("Пост про мост", 4)[0]]          # what the script sends
+    run(af.classify_post("Пост про мост", settings=S(4)))
+    assert model["prompts"] == [af.ad_check("Пост про мост", S(4))[0]]          # what the script sends
 
 
 def test_prompt_keeps_native_ads_and_drops_price_as_a_sign():
-    prompt = af.city_prompt("Пост", 4)
+    prompt = af.city_prompt("Пост", S(4))
     assert "— нативная:" in prompt
     kinds = af.AD_DEFINITION[af.AD_DEFINITION.index("Виды рекламы"):af.AD_DEFINITION.index("Не реклама")]
     for word in ("цен", "контакт", "адрес"):                # not signs of an ad (#65)

@@ -57,11 +57,11 @@ def model(monkeypatch):
     with a verdict (True - passes)."""
     state = {"calls": [], "answers": {}}
 
-    async def fake_classify(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def fake_classify(text, *, settings, source="", post_id=None, background=False):
         state["calls"].append(post_id)
         if post_id in state["answers"]:
             ok = state["answers"][post_id]
-            return {"passed": ok, "reason": "ок" if ok else "реклама: тест", "model": "m"}
+            return {"passed": ok, "reason": "ок" if ok else "реклама: тест", "model": "m", "says": () if ok else ("ad",)}
         return {"passed": True, "reason": ""}                  # no verdict
 
     monkeypatch.setattr(af, "classify_post", fake_classify)

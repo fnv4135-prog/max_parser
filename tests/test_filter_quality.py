@@ -23,6 +23,7 @@ import main  # noqa: E402
 from database import MIN_POST_CHARS, REMOVED_BY_ADMIN_DAYS, db  # noqa: E402
 from fakes import Admin, FakeBot  # noqa: E402
 from utils import ai_filter as af  # noqa: E402
+from filter_fixtures import seed_settings, settings as S  # noqa: E402
 
 KALININGRAD, CHELYABINSK = 28, 4
 
@@ -47,8 +48,8 @@ def ids(rows):
 # --- Kaliningrad ------------------------------------------------------------------------------
 
 def test_kaliningrad_has_the_filter_with_its_city_and_region():
-    assert KALININGRAD in af.ENABLED_FOLDER_IDS
-    prompt = af.city_prompt("Новость", KALININGRAD)
+    assert KALININGRAD in set(seed_settings())
+    prompt = af.city_prompt("Новость", S(KALININGRAD))
     assert "Город канала: Калининград" in prompt
     assert "Регион канала: Калининградская область" in prompt
 
@@ -60,7 +61,7 @@ def test_kaliningrad_has_the_filter_with_its_city_and_region():
     "Полесск без воды", "Ладушкин", "В Славске открыли школу",
 ])
 def test_kaliningrad_words_mark_a_post_as_local(text):
-    assert af.find_region_marker(text, KALININGRAD)
+    assert af.find_region_marker(text, S(KALININGRAD))
 
 
 @pytest.mark.parametrize("text", [
@@ -69,12 +70,12 @@ def test_kaliningrad_words_mark_a_post_as_local(text):
     "Янтарный браслет", "Зеленоградский округ Москвы",
 ])
 def test_words_left_out_do_not_make_a_post_local(text):
-    assert af.find_region_marker(text, KALININGRAD) is None
+    assert af.find_region_marker(text, S(KALININGRAD)) is None
 
 
 def test_the_left_out_words_do_not_steal_other_cities():
-    assert af.find_region_marker("В Гурьевске прорвало трубу", 5)       # still Kemerovo's
-    assert af.find_region_marker("Озерск закрыли", CHELYABINSK)         # still Chelyabinsk's
+    assert af.find_region_marker("В Гурьевске прорвало трубу", S(5))       # still Kemerovo's
+    assert af.find_region_marker("Озерск закрыли", S(CHELYABINSK))         # still Chelyabinsk's
 
 
 # --- Smolensk, Kursk, Pskov, Kazan 16, Rostov-on-Don 2 (22.10) ------------------------------
@@ -87,15 +88,14 @@ NEW_CITIES = {29: ("Смоленск", "Смоленская область"), 3
 @pytest.mark.parametrize("folder_id", sorted(NEW_CITIES))
 def test_new_cities_have_the_filter_with_their_city_and_region(folder_id):
     city, region = NEW_CITIES[folder_id]
-    assert folder_id in af.ENABLED_FOLDER_IDS and folder_id not in af.AD_ONLY_FOLDER_IDS
-    prompt = af.city_prompt("Новость", folder_id)
+    assert folder_id in set(seed_settings()) and folder_id not in {f for f, st in seed_settings().items() if st.is_aggregator}
+    prompt = af.city_prompt("Новость", S(folder_id))
     assert f"Город канала: {city}" in prompt and f"Регион канала: {region}" in prompt
 
 
 def test_second_kazan_and_rostov_share_the_lists_of_the_first():
-    assert af.REGION_MARKERS[32] is af.REGION_MARKERS[8]
-    assert af.REGION_MARKERS[33] is af.REGION_MARKERS[6]
-    assert af.FOLDER_REGIONS[32] == af.FOLDER_REGIONS[8] and af.FOLDER_REGIONS[33] == af.FOLDER_REGIONS[6]
+    assert (S(32).region, S(32).markers) == (S(8).region, S(8).markers)
+    assert (S(33).region, S(33).markers) == (S(6).region, S(6).markers)
 
 
 @pytest.mark.parametrize("folder_id,text", [
@@ -117,7 +117,7 @@ def test_second_kazan_and_rostov_share_the_lists_of_the_first():
     (33, "В Ростове открыли сквер"), (33, "Таганрог"), (33, "В Батайске ремонт"),
 ])
 def test_new_city_words_mark_a_post_as_local(folder_id, text):
-    assert af.find_region_marker(text, folder_id)
+    assert af.find_region_marker(text, S(folder_id))
 
 
 @pytest.mark.parametrize("folder_id,word,stem", [
@@ -171,7 +171,7 @@ def test_new_city_words_mark_a_post_as_local(folder_id, text):
     (31, "Куньинский", "куньинск"),
 ])
 def test_each_new_city_stem_finds_its_place(folder_id, word, stem):
-    assert af.find_region_marker(word, folder_id) == stem
+    assert af.find_region_marker(word, S(folder_id)) == stem
 
 
 @pytest.mark.parametrize("folder_id,text", [
@@ -182,7 +182,7 @@ def test_each_new_city_stem_finds_its_place(folder_id, word, stem):
     (31, "Остров в океане"), (31, "Дно реки"), (31, "Иван Палкин стал чемпионом"),
 ])
 def test_new_cities_left_out_words_do_not_make_a_post_local(folder_id, text):
-    assert af.find_region_marker(text, folder_id) is None
+    assert af.find_region_marker(text, S(folder_id)) is None
 
 
 # --- short posts ------------------------------------------------------------------------------
@@ -297,7 +297,7 @@ def test_copies_are_kept_for_two_weeks():
 # One definition of an ad for both prompts (15.10): the city and ИЗБА texts had
 # drifted apart, and ИЗБА did not know native ads at all.
 
-@pytest.mark.parametrize("prompt", [af.city_prompt("П", CHELYABINSK), af.aggregator_prompt("П")],
+@pytest.mark.parametrize("prompt", [af.city_prompt("П", S(CHELYABINSK)), af.aggregator_prompt("П")],
                          ids=["city", "aggregator"])
 def test_both_prompts_carry_the_one_definition(prompt):
     assert af.AD_DEFINITION in prompt
@@ -339,7 +339,7 @@ def test_the_bot_checks_izba_with_the_aggregator_prompt(monkeypatch):
         return {"reason": "реклама казино", "passed": False}, "m"
 
     monkeypatch.setattr(af, "_enqueue", fake_enqueue)
-    result = asyncio.run(af.classify_post("Бонус за спин", folder_id=14, source="автопилот"))
+    result = asyncio.run(af.classify_post("Бонус за спин", settings=S(14), source="автопилот"))
 
     assert seen == [(af.aggregator_prompt("Бонус за спин"), af.RESPONSE_SCHEMA_AGGREGATOR)]
     assert result["passed"] is False

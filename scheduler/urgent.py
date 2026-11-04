@@ -77,12 +77,11 @@ def notice_key(admin_id: int) -> str:
 def queue_urgent(source_post_id: str, text: str) -> None:
     """Новый пост со срочным словом - в очередь, если город включён и в нём
     есть ИИ-фильтр. Модель не ждём."""
-    from utils.ai_filter import ENABLED_FOLDER_IDS
     word = db.match_urgent_word(text)
     if not word:
         return
     post = db.get_post_by_source_id(source_post_id)
-    if post and post.get('folder_id') in ENABLED_FOLDER_IDS and db.queue_urgent(post['id'], word):
+    if post and db.is_ai_filtered(post.get('folder_id')) and db.queue_urgent(post['id'], word):
         _count("queued")
 
 
@@ -93,23 +92,19 @@ async def _verdict(post: dict) -> tuple:
     from utils.ai_filter import classify_post
     if post.get('ai_model'):
         return not post.get('ai_reject_reason'), False
-    folder = db.get_folder_by_id(post['folder_id'])
-    result = await classify_post(post.get('text') or '', folder_id=post['folder_id'],
-                                 city=folder['name'] if folder else '', source="срочные",
-                                 post_id=post['id'])
+    settings = db.ai_settings(post['folder_id'])
+    if settings is None:                   # фильтр выключили, пока срочная ждала: решения нет
+        return None, False
+    result = await classify_post(post.get('text') or '', settings=settings, source="срочные", post_id=post['id'])
     if not result.get('model'):
         return None, False
     _count("model")
-    fresh = db.get_post_by_id(post['id']) or {}
-    if fresh.get('ai_model'):
-        # Пока модель думала, тот же пост проверила доливка пула: решение одно -
-        # то, что уже в базе (пул его использует), а не перезапись.
-        return not fresh.get('ai_reject_reason'), True
-    db.set_ai_model(post['id'], result['model'])       # вердикт годится и пулу замен
-    if not result['passed']:
-        db.set_ai_reject_reason(post['id'], result['reason'])
-        return False, True
-    return True, True
+    # Вердикт годится и пулу замен. Пока модель думала, тот же пост могла
+    # проверить доливка пула - решение одно, то, что уже в базе; поменялись
+    # настройки города - решения нет (None), пост проверится заново.
+    from scheduler.ai_settings import record_verdict
+    passed = record_verdict(post['id'], settings, result)
+    return passed, passed is not None
 
 
 async def _check_next(bot, folder_id: int, model_answered: bool) -> str:
@@ -194,7 +189,6 @@ def _ready(post: dict, now) -> None:
 async def urgent_pass() -> None:
     """Один обход: срок, повторы медиа, по срочной из каждого города,
     уборка уведомлений."""
-    from utils.ai_filter import ENABLED_FOLDER_IDS
     now = clock.utc_now()
     _count("expired", db.expire_urgent(now))
     bot = get_bot()
@@ -202,7 +196,7 @@ async def urgent_pass() -> None:
         for post in db.urgent_media_due(now, URGENT_MEDIA_PER_PASS):
             await _load_media(bot, post)
     model_answered = False
-    for folder_id in db.urgent_turn(ENABLED_FOLDER_IDS):
+    for folder_id in db.urgent_turn(db.ai_filtered_folders()):
         outcome = await _check_next(bot, folder_id, model_answered)
         if outcome == "silent":
             break                          # скорее всего, модель недоступна: следующий обход
@@ -215,9 +209,10 @@ def drop_cities_without_filter() -> None:
     """Город, у которого убрали ИИ-фильтр, выключается: срочные - только в
     городах с фильтром, и выключить такой город на экране нельзя (его там
     нет). Одно правило для отбора, экрана и уведомления. Список городов с
-    фильтром - в коде, поэтому достаточно проверить при старте."""
-    from utils.ai_filter import ENABLED_FOLDER_IDS
-    lost = [f for f, mode in db.urgent_modes().items() if mode != URGENT_OFF and f not in ENABLED_FOLDER_IDS]
+    фильтром меняет владелец в боте (#26): проверяется при старте и после
+    каждой правки режима города (handlers/ai_filter.py)."""
+    filtered = db.ai_filtered_folders()
+    lost = [f for f, mode in db.urgent_modes().items() if mode != URGENT_OFF and f not in filtered]
     if lost:
         db.set_urgent_mode(lost, URGENT_OFF)
         log.warning(f"[URGENT] срочные выключены в городах без ИИ-фильтра: {sorted(lost)}")

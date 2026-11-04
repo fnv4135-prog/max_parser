@@ -14,6 +14,7 @@ from utils import llm_api
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import ai_filter_check as check  # noqa: E402
+from filter_fixtures import seed_settings, settings as S  # noqa: E402
 
 CASES = [
     {"id": 1, "folder_id": 7, "expected": "news", "note": "robots", "text": "ROBOTS"},
@@ -43,7 +44,7 @@ def classifier(answers, cost=None):
 
 def run(answers, cost=None):
     lines = []
-    code = check.run(CASES, classifier(answers, cost), out=lines.append)
+    code = check.run(CASES, classifier(answers, cost), seed_settings(), out=lines.append)
     return code, "\n".join(lines)
 
 
@@ -92,15 +93,15 @@ def test_the_prompts_are_the_bot_prompts():
     seen = []
     check.run(CASES[:1], lambda p, schema: seen.append((p, schema)) or llm_api.Reply(
         data=verdict(False) if schema is check.af.RESPONSE_SCHEMA_CITY else {"reason": "r", "passed": True}),
-        out=lambda s: None)
-    assert seen == [(check.af.city_prompt("ROBOTS", 7), check.af.RESPONSE_SCHEMA_CITY),
+        seed_settings(), out=lambda s: None)
+    assert seen == [(check.af.city_prompt("ROBOTS", S(7)), check.af.RESPONSE_SCHEMA_CITY),
                     (check.af.aggregator_prompt("ROBOTS"), check.af.RESPONSE_SCHEMA_AGGREGATOR)]
 
 
 def test_an_aggregator_post_goes_only_through_the_aggregator_prompt():
     case = {"id": 9, "folder_id": 14, "expected": "ad", "note": "casino", "text": "CASINO"}
     lines = []
-    code = check.run([case], classifier({"CASINO": True}), out=lines.append)
+    code = check.run([case], classifier({"CASINO": True}), seed_settings(), out=lines.append)
     text = "\n".join(lines)
     assert code == 0
     assert "== город: 0" in text and "== ИЗБА: 1" in text and "ok   #9" in text
@@ -126,7 +127,9 @@ def no_run(monkeypatch):
     got = {}
     monkeypatch.setattr(check, "load_cases", lambda: CASES)
     monkeypatch.setattr(check, "api_classifier", lambda model, key: got.update(model=model, key=key) or "api")
-    monkeypatch.setattr(check, "run", lambda cases, classify: got.update(classify=classify) or 0)
+    monkeypatch.setattr(check, "run", lambda cases, classify, settings: got.update(classify=classify) or 0)
+    monkeypatch.setattr(check, "load_settings", lambda path: seed_settings())
+    monkeypatch.setattr(check, "DB_PATH", ROOT)                    # exists
     return got
 
 
@@ -167,7 +170,7 @@ def test_local_model_answer_is_checked_by_the_same_schema(monkeypatch):
 def test_local_model_broken_answer_is_err_not_a_crash(monkeypatch):
     monkeypatch.setattr(check.af, "_classify_sync", lambda prompt, schema: ["not", "a", "dict"])
     lines = []
-    code = check.run(CASES, check.ollama_classify, out=lines.append)
+    code = check.run(CASES, check.ollama_classify, seed_settings(), out=lines.append)
     assert code == 1
     assert "no answer: 3" in "\n".join(lines)
 
@@ -186,3 +189,34 @@ def test_key_with_bad_characters_stops_and_is_not_printed(monkeypatch, no_run, c
     assert check.main(["--model", "m"]) == 2
     assert "classify" not in no_run
     assert key not in capsys.readouterr().out
+
+
+def test_settings_come_from_the_bot_database_read_only(tmp_path):
+    """The script reads the same settings the bot uses (#26), without database.py."""
+    from database import Database
+    import sqlite3
+    path = tmp_path / "news.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.executemany("INSERT INTO folders (id, name) VALUES (?, ?)", [(7, "Т"), (14, "И"), (2, "Без фильтра")])
+    conn.commit()
+    conn.close()
+    Database(str(path))
+    got = check.load_settings(path)
+    assert got == {7: S(7), 14: S(14)}
+
+
+def test_no_database_stops_before_any_call(monkeypatch, tmp_path):
+    monkeypatch.setattr(check, "DB_PATH", tmp_path / "none.db")
+    monkeypatch.setattr(check, "run", lambda *a: pytest.fail("must not run"))
+    assert check.main([]) == 2
+
+
+def test_a_database_from_before_the_settings_stops_before_any_call(monkeypatch, tmp_path):
+    import sqlite3
+    path = tmp_path / "news.db"
+    sqlite3.connect(path).execute("CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT)").connection.close()
+    monkeypatch.setattr(check, "DB_PATH", path)
+    monkeypatch.setattr(check, "run", lambda *a: pytest.fail("must not run"))
+    assert check.load_settings(path) is None
+    assert check.main([]) == 2

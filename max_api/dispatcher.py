@@ -68,6 +68,7 @@ class MaxDispatcher:
         self._message_handlers: List[Tuple[Optional[str], Handler]] = []
         self._callback_handlers: List[Tuple[Optional[str], Handler]] = []
         self._started_handlers: List[Handler] = []
+        self._press_listeners: List[Callable[[Update], None]] = []
         self._marker: Optional[int] = None
         self._tasks: set = set()      # events in progress (a task needs a reference to live)
         self._pressing: dict = {}     # user_id -> the Press being handled for that admin
@@ -85,6 +86,22 @@ class MaxDispatcher:
             self._callback_handlers.append((prefix, func))
             return func
         return decorator
+
+    def on_any_press(self, func: Callable[[Update], None]) -> Callable[[Update], None]:
+        """func(update) runs before the handler of every press, whatever the
+        button: a screen that started text input learns that the admin left it
+        with another button (handlers/ai_filter.py). Must be quick and sync;
+        its error is logged and does not stop the press."""
+        self._press_listeners.append(func)
+        return func
+
+    def _notify_press(self, update: Update) -> None:
+        for listener in self._press_listeners:
+            try:
+                listener(update)
+            except Exception as exc:
+                log.error(f"[MAX] press listener {getattr(listener, '__name__', listener)}: "
+                          f"{type(exc).__name__}: {exc}")
 
     def on_bot_started(self):
         def decorator(func: Handler) -> Handler:
@@ -108,6 +125,7 @@ class MaxDispatcher:
                 await self._first(self._message_handlers, update,
                                   lambda c: update.text == c or update.text.startswith(c + " "))
             elif update.type == "message_callback":          # no callback_id: nothing to answer
+                self._notify_press(update)
                 payload = update.callback_data or ""
                 await self._first(self._callback_handlers, update, payload.startswith)
             elif update.type == "bot_started":
@@ -142,6 +160,7 @@ class MaxDispatcher:
             with press.PressScope(current):
                 failed = False
                 try:
+                    self._notify_press(update)
                     payload = update.callback_data or ""
                     await self._first(self._callback_handlers, update, payload.startswith)
                 except Exception as exc:

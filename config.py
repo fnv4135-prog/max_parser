@@ -5,6 +5,9 @@
 Переменные окружения (.env):
     MAX_TOKEN   — токен бота MAX (обязательно)
     ADMIN_ID    — user_id администратора в MAX (можно несколько через запятую)
+    OWNER_ID    — user_id владельца (можно несколько через запятую): только он
+                  меняет настройки ИИ-фильтра в боте (#26). Должен быть и в
+                  ADMIN_ID. Пусто - настройки видны, но менять их некому
     VK_TOKEN    — сервисный ключ VK API
     VIDEO_FOLDERS — для каких папок брать видео из VK и Telegram (#24, #96):
                   "1,3" - эти папки, "*" - все, пусто - ни одной. Правило -
@@ -27,6 +30,7 @@ MAX_TOKEN = os.getenv("MAX_TOKEN")
 _admin_raw = os.getenv("ADMIN_ID", "0")
 ADMIN_IDS = [int(x.strip()) for x in _admin_raw.split(",") if x.strip().isdigit()]
 ADMIN_ID = ADMIN_IDS[0] if ADMIN_IDS else 0   # первый админ для совместимости со старым кодом
+OWNER_IDS = [int(x.strip()) for x in os.getenv("OWNER_ID", "").split(",") if x.strip().isdigit()]
 
 # ==================== VK ====================
 

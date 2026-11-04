@@ -11,7 +11,8 @@
   3. Задержка событий MAX ([MAX_DELAY]): сколько и самая долгая.
   4. Сбор: циклы VK и Telegram, зависания цикла, предохранители.
   5. ИИ-фильтр по городам: постов, проверено, отказов (реклама, чужой регион),
-     запасная модель.
+     запасная модель; города с автопилотом без фильтра, правки настроек
+     фильтра (#26), непроверенные посты плана, заменённые при отправке.
   6. Очистка: строки с признаками мусора в текстах новых постов (ежемесячная
      проверка - bots-core/docs/maintenance.md; здесь - чтобы не ждать месяц).
   7. Кнопки админов: нажатия по кнопкам, через сколько менялся экран, худшие
@@ -245,6 +246,28 @@ def section_ai(conn, records: list, since: str, names: dict) -> list:
                    f"(реклама {r['ads']}, чужой регион {r['region']})")
     fallback = sum(1 for r in records if "[AI_FALLBACK]" in r[3])
     out.append(f"   запасная модель вместо внешней [AI_FALLBACK]: {fallback}")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'folder_ai_settings'").fetchone():
+        # #26: автопилот без фильтра шлёт посты без проверки (29.09, Воронеж) - сразу видно.
+        unfiltered = [r[0] for r in conn.execute(
+            "SELECT a.folder_id FROM autopilot_settings a WHERE a.is_enabled = 1 AND a.folder_id NOT IN "
+            "(SELECT folder_id FROM folder_ai_settings WHERE mode <> 'off') ORDER BY a.folder_id")]
+        out.append("   автопилот без ИИ-фильтра: "
+                   + (", ".join(f"{f} {names.get(f, '?')}" for f in unfiltered) or "нет"))
+        changes = conn.execute("SELECT COUNT(*) FROM ai_settings_log WHERE at >= ?", (since,)).fetchone()[0]
+        out.append(f"   правок настроек фильтра: {changes}")
+    # Пост плана без одобрения ИИ-фильтра при отправке (scheduler/delivery):
+    # заменён одобренным, ждал вердикта (повтор каждые 3 мин - считаются слоты),
+    # слот не отправлен (ERROR). Остальное - "уже в части каналов, не дослан".
+    unchecked = [r for r in records if "[SCHED_UNCHECKED]" in r[3]]
+    if unchecked:
+        def slots(rows):
+            return len({m.group(1) for r in rows if (m := re.search(r"слот id=(\d+)", r[3]))})
+        swapped = [r for r in unchecked if "в слот поставлен" in r[3]]
+        waited = [r for r in unchecked if "ждёт вердикта" in r[3]]
+        failed = [r for r in unchecked if r[1] == "ERROR"]
+        partial = [r for r in unchecked if r not in swapped and r not in waited and r not in failed]
+        out.append(f"   пост плана без одобрения ИИ-фильтра [SCHED_UNCHECKED]: заменён {slots(swapped)}, "
+                   f"ждал вердикта {slots(waited)}, не дослан {slots(partial)}, слот не отправлен {slots(failed)}")
     return out
 
 

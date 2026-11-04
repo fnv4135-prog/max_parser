@@ -12,10 +12,11 @@ import sys
 import pytest
 
 from utils import ai_filter as af
+from filter_fixtures import seed_settings, settings as S  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CASES = json.loads((ROOT / "tests" / "data" / "ai_filter_cases.json").read_text(encoding="utf-8"))
-CITY_FOLDERS = af.ENABLED_FOLDER_IDS - af.AD_ONLY_FOLDER_IDS
+CITY_FOLDERS = {f for f, st in seed_settings().items() if not st.is_aggregator}
 
 
 def test_both_kinds_of_cases_are_present():
@@ -31,19 +32,19 @@ def test_ids_are_unique():
 @pytest.mark.parametrize("case", CASES, ids=lambda c: str(c["id"]))
 def test_case_is_complete_and_its_prompt_builds(case):
     assert case["expected"] in ("ad", "news")
-    assert case["folder_id"] in af.ENABLED_FOLDER_IDS
+    assert case["folder_id"] in set(seed_settings())
     assert case["note"].strip() and case["text"].strip()
-    prompt, schema = af.ad_check(case["text"], case["folder_id"])
+    prompt, schema = af.ad_check(case["text"], S(case["folder_id"]))
     assert case["text"] in prompt
     if case["folder_id"] in CITY_FOLDERS:
-        assert af.FOLDER_CITIES[case["folder_id"]] in prompt and schema is af.RESPONSE_SCHEMA_CITY
+        assert S(case["folder_id"]).city in prompt and schema is af.RESPONSE_SCHEMA_CITY
     else:
         assert schema is af.RESPONSE_SCHEMA_AGGREGATOR
 
 
 def test_aggregator_cases_are_present():
     """ИЗБА has its own prompt: the set has ads posted there (15.10)."""
-    assert sum(c["folder_id"] in af.AD_ONLY_FOLDER_IDS and c["expected"] == "ad" for c in CASES) >= 2
+    assert sum(c["folder_id"] in {f for f, st in seed_settings().items() if st.is_aggregator} and c["expected"] == "ad" for c in CASES) >= 2
 
 
 def test_check_script_reads_the_same_set():

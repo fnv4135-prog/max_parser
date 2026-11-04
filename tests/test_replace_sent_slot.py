@@ -33,6 +33,7 @@ from handlers.autopilot import SLOT_GONE  # noqa: E402
 from fakes import Admin, FakeBot  # noqa: E402
 from scheduler import autopilot_jobs as aj  # noqa: E402
 from utils import ai_filter as af  # noqa: E402
+from filter_fixtures import settings as S  # noqa: E402
 
 CHELYABINSK, NO_FILTER = 4, 17     # 17 has no AI filter
 DAY = "2030-01-01"
@@ -61,13 +62,13 @@ def model(monkeypatch):
     """Passes every post; hooks run inside the check (the model is thinking)."""
     state = {"calls": [], "during": [], "down": False}
 
-    async def fake_classify(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def fake_classify(text, *, settings, source="", post_id=None, background=False):
         state["calls"].append(post_id)
         for hook in state["during"]:
             hook()
         if state["down"]:
             return {"passed": True, "reason": ""}
-        return {"passed": True, "reason": "ок", "model": "m"}
+        return {"passed": True, "reason": "ок", "model": "m", "says": ()}
 
     monkeypatch.setattr(af, "classify_post", fake_classify)
     monkeypatch.setattr(aj, "classify_post", fake_classify)
@@ -315,7 +316,7 @@ def test_filter_without_a_verdict_does_not_promise_to_let_the_post_through(monke
         raise TimeoutError("ollama")
 
     monkeypatch.setattr(af, "_enqueue", down)
-    result = asyncio.run(af.classify_post("Новость", folder_id=CHELYABINSK, city="Челябинск",
+    result = asyncio.run(af.classify_post("Новость", settings=S(CHELYABINSK),
                                           source="срочные", post_id=7))
 
     assert "model" not in result

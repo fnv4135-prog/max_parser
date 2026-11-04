@@ -42,6 +42,10 @@ log = logging.getLogger(__name__)
 MAX_TRIES = 3                 # попыток на слот, включая первую
 RETRY_SECONDS = 60            # пауза до повтора (задача идёт раз в минуту)
 LATE_MINUTES = 15             # опоздавшая новость не уходит: missed
+# Пост плана без вердикта (правка настроек фильтра сбросила) и без одобренной
+# замены: слот ждёт, пока доливка его проверит, но не дольше UNCHECKED_WAIT.
+UNCHECKED_WAIT = timedelta(minutes=30)
+UNCHECKED_RETRY = timedelta(minutes=3)
 RECONCILE_LEAD = timedelta(minutes=1)   # запас сверки по краям окна (часы бота и MAX)
 RECONCILE_COUNT = 100         # сообщений канала на сверку (за минуты слота их единицы)
 FINGERPRINT_CHARS = 60        # сколько букв и цифр начала текста сравнивает сверка
@@ -263,15 +267,14 @@ async def _replace_broken_post(bot, sch: dict, broken: dict) -> tuple:
     замена в слоте). Замена остаётся в слоте, если ушла хоть куда-то или её
     исход неизвестен (срок, обрыв, 5xx): дальше слот идёт обычным путём -
     повтор и сверка по её тексту (ревью 22.10). Иначе в слоте снова его пост."""
-    from utils.ai_filter import ENABLED_FOLDER_IDS
-
     folder_id = sch.get('folder_id')     # None (слот без города) - кандидатов нет
+    filtered = db.is_ai_filtered(folder_id)
     failed = [broken]
     for _ in range(SCHED_REPLACE_TRIES):
         tried = {f['id'] for f in failed if f['id']}
         candidate = next((c for c in db.get_posts_for_replacement(
                               folder_id, limit=len(tried) + 1,
-                              checked_only=folder_id in ENABLED_FOLDER_IDS)
+                              checked_only=filtered)
                           if c['id'] not in tried), None)
         if candidate is None:
             break
@@ -314,6 +317,34 @@ async def _replace_broken_post(bot, sch: dict, broken: dict) -> tuple:
     log.error(f"[SCHED_REPLACE] слот id={sch['id']} город={folder_id}: не ушла ни одна замена, "
               f"посты {[f['id'] for f in failed]} не удалены - похоже на сбой хранилища фото или MAX")
     return [], {}, False
+
+
+def _approved(post: dict) -> bool:
+    """Модель проверила пост и не отклонила (вердикт по нынешним настройкам:
+    правка настроек сбрасывает или пересчитывает вердикты, database.py)."""
+    return bool(post.get('ai_model')) and not post.get('ai_reject_reason')
+
+
+def _swap_unchecked(sch: dict, post: dict) -> dict | None:
+    """Правило при отправке (#26): в городе с ИИ-фильтром пост плана без
+    одобрения модели (_approved) в канал не идёт. Так бывает, если фильтр
+    включили после того, как план собран, или правка настроек сбросила
+    вердикт поста либо сделала его отказом: проверка на отправке закрывает
+    все такие пути одним правилом. В слот ставится
+    одобренный пост города - тот же, что дала бы "Заменить"; его нет -
+    None, слот не отправляется. Текст, который правил админ, не трогается -
+    это решение админа (вызывающий код проверяет)."""
+    folder_id = sch.get('folder_id')
+    candidate = next((c for c in db.get_posts_for_replacement(folder_id, limit=5, checked_only=True)
+                      if c['id'] != post['id'] and c.get('text')), None)
+    if candidate is None:
+        return None
+    db.update_scheduled_post(sch['id'], post_id=candidate['id'], text=candidate.get('text'),
+                             image_url=candidate.get('image_url'), media_list=candidate.get('media_urls'),
+                             text_markup=candidate.get('text_markup'))
+    log.warning(f"[SCHED_UNCHECKED] слот id={sch['id']} город={folder_id}: пост {post['id']} не одобрен "
+                f"ИИ-фильтром - в слот поставлен одобренный {candidate['id']}")
+    return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +393,37 @@ async def _attempt_inner(bot, sch: dict, resumed: bool) -> dict:
                     f"пока слот ждал повтора - не отправлен")
         return {"status": "cancelled", "sent": [], "errors": {}}
     unknown = {str(ch) for ch in sch.get('unknown_channels') or []}
+    # #26: пост плана без одобрения модели в городе с фильтром в канал не
+    # уходит - не проверен (фильтр включили после сборки плана, правка
+    # настроек сбросила вердикт) или отклонён (правка слов региона).
+    # Ещё ни разу не мог уйти - в слот ставится одобренный; мог уйти (исход
+    # прошлой попытки неизвестен, слот брошен прошлым процессом) - заменять
+    # нельзя, сверка решит: в канале - доставлен, нет - не шлём.
+    hold_unchecked = False
+    if (sch.get('origin') == ORIGIN_PLAN and not sch.get('is_ad') and post and not _approved(post)
+            and not done and not _edited_by_admin(sch, post) and db.is_ai_filtered(sch.get('folder_id'))):
+        if resumed or unknown:
+            hold_unchecked = True
+        else:
+            swapped = _swap_unchecked(sch, post)
+            if swapped is None:
+                waited = clock.utc_now() - _when(sch['scheduled_at'])
+                refilled = (db.get_autopilot_settings(sch.get('folder_id')) or {}).get('is_enabled')
+                if not post.get('ai_model') and refilled and waited < UNCHECKED_WAIT:
+                    # Вердикта нет - сбросила правка настроек, и пул ещё пуст: доливка
+                    # (она работает в городах с автопилотом) проверит пост плана
+                    # первым, ближайший слот - первым. Слот ждёт, не тратя попыток.
+                    db.defer_slot(slot_id, clock.utc_now() + UNCHECKED_RETRY, "unchecked: waiting for a verdict")
+                    mark_hungry(sch.get('folder_id'))
+                    log.warning(f"[SCHED_UNCHECKED] слот id={slot_id}: пост {post['id']} ждёт вердикта ИИ-фильтра, "
+                                f"одобренного на замену нет - повтор через {UNCHECKED_RETRY.seconds // 60} мин")
+                    return {"status": "pending", "sent": [], "errors": {}}
+                db.finish_slot(slot_id, "failed", "unchecked: no checked post to put instead")
+                log.error(f"[SCHED_UNCHECKED] слот id={slot_id}: пост {post['id']} не одобрен ИИ-фильтром, "
+                          f"одобренного на замену нет - слот не отправлен")
+                return {"status": "failed", "sent": [], "errors": {}}
+            sch, post = db.get_scheduled_by_id(slot_id), swapped
+            publish = _slot_post(sch, post)
     todo = [ch for ch in sch['channel_ids'] if str(ch) not in done]
     errors: dict = {}
     reached: list = []
@@ -384,6 +446,16 @@ async def _attempt_inner(bot, sch: dict, resumed: bool) -> dict:
             log.warning(f"[SCHED_RECONCILE] слот id={slot_id} канал={ch}: пост уже в канале, "
                         f"повторно не шлём")
     todo = [ch for ch in todo if ch not in reached and ch not in errors]
+
+    if hold_unchecked and todo:
+        if not reached:
+            db.finish_slot(slot_id, "failed", "unchecked: not in the channel after an unknown outcome, not sent")
+            log.error(f"[SCHED_UNCHECKED] слот id={slot_id}: пост {post['id']} не одобрен ИИ-фильтром, исход "
+                      f"прошлой попытки неизвестен, в канале его нет - не отправлен")
+            return {"status": "failed", "sent": [], "errors": {}}
+        log.warning(f"[SCHED_UNCHECKED] слот id={slot_id}: пост {post['id']} не одобрен ИИ-фильтром, но уже "
+                    f"в каналах {reached} - в остальные {todo} не шлём")
+        todo = []
 
     late = _is_late(sch)
     if late:

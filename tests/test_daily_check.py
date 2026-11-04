@@ -200,3 +200,35 @@ def test_urgent_section_reads_the_real_line():
     from database import db
     text = "\n".join(daily_check.section_urgent(daily_check._ro(Path(db.db_path)), records, "2026-10-22", {}))
     assert "модель не ответила: 3, уведомлений: 2" in text and "включены: нигде" in text
+
+
+def test_the_ai_section_names_cities_with_autopilot_and_no_filter(tmp_path):
+    """#26: a city whose autopilot sends posts with no check at all is seen at once."""
+    import sqlite3
+    db_file = tmp_path / "news.db"
+    db = Database(str(db_file))
+    for name in ("Без фильтра", "С фильтром"):
+        db.add_folder(name)
+    off, on = (f["id"] for f in db.get_folders())
+    region = db.ai_regions()[0]["id"]
+    db.set_ai_city(on, by=1, region_id=region, city="Город", mode="region")
+    db.set_ai_city(off, by=1, mode="off")                                 # switched off explicitly
+    for folder in (off, on):
+        db.save_autopilot_settings(folder, is_enabled=1, posts_per_day=2, slots=["10:00"])
+    records = [("2026-10-22 06:00:00", "WARNING", "scheduler.delivery",
+                "[SCHED_UNCHECKED] слот id=5 город=1: пост 7 не одобрен ИИ-фильтром - в слот поставлен одобренный 9"),
+               ("2026-10-22 07:00:00", "ERROR", "scheduler.delivery",
+                "[SCHED_UNCHECKED] слот id=6 город=1: пост 8 не одобрен ИИ-фильтром, а одобренного на замену нет"),
+               ("2026-10-22 08:00:00", "ERROR", "scheduler.delivery",
+                "[SCHED_UNCHECKED] слот id=7: пост 9 не одобрен ИИ-фильтром, исход прошлой попытки неизвестен"),
+               ("2026-10-22 08:10:00", "WARNING", "scheduler.delivery",
+                "[SCHED_UNCHECKED] слот id=8: пост 10 ждёт вердикта ИИ-фильтра, одобренного на замену нет"),
+               ("2026-10-22 08:13:00", "WARNING", "scheduler.delivery",
+                "[SCHED_UNCHECKED] слот id=8: пост 10 ждёт вердикта ИИ-фильтра, одобренного на замену нет"),
+               ("2026-10-22 08:20:00", "WARNING", "scheduler.delivery",
+                "[SCHED_UNCHECKED] слот id=9: пост 11 не одобрен ИИ-фильтром, но уже в каналах [1]")]
+    conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    text = "\n".join(daily_check.section_ai(conn, records, "2000-01-01 00:00:00", {off: "Без фильтра"}))
+    assert f"автопилот без ИИ-фильтра: {off} Без фильтра" in text
+    assert "правок настроек фильтра: 3" in text and "[SCHED_UNCHECKED]: заменён 1, ждал вердикта 1, не дослан 1, слот не отправлен 2" in text    # the move and two changes

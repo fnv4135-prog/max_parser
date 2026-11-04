@@ -127,7 +127,7 @@ def classify(folder_id, monkeypatch, source="замена"):
         monkeypatch.setattr(af, "_QUEUE", asyncio.PriorityQueue())
         monkeypatch.setattr(af, "_worker_task", None)
         try:
-            return await af.classify_post("Пост", folder_id=folder_id, city="Город", source=source, post_id=7)
+            return await af.classify_post("Пост", settings=S(folder_id), source=source, post_id=7)
         finally:
             if af._worker_task:                  # no local check, no worker
                 af._worker_task.cancel()
@@ -163,7 +163,7 @@ def test_both_models_failing_still_lets_the_post_through(models, monkeypatch):
 # --- the prompt ----------------------------------------------------------------------------------
 
 def test_film_and_music_selections_are_ads_in_the_prompt():
-    prompt = af.city_prompt("текст", 4)
+    prompt = af.city_prompt("текст", S(4))
     assert "подборки фильмов, сериалов, музыки, концертов" in " ".join(prompt.split())   # owner's rule (#84)
 
 
@@ -215,8 +215,8 @@ def test_half_open_asks_the_api_once_and_doubles_the_pause(models):
 def test_aggregator_folder_uses_its_own_schema_through_the_api(models, monkeypatch):
     monkeypatch.setenv(af.API_SWITCH, "*")
     models["api"] = {"passed": False, "reason": "продажа курсов"}
-    r = classify(next(iter(af.AD_ONLY_FOLDER_IDS)), monkeypatch)
-    assert r == {"passed": False, "reason": "[замена] реклама: продажа курсов", "model": af.API_MODEL}
+    r = classify(next(iter({f for f, st in seed_settings().items() if st.is_aggregator})), monkeypatch)
+    assert r == {"passed": False, "reason": "[замена] реклама: продажа курсов", "model": af.API_MODEL, "says": ("ad",)}
 
 
 def test_empty_switch_never_touches_the_breaker(models, monkeypatch):
@@ -239,6 +239,7 @@ def test_empty_switch_never_touches_the_breaker(models, monkeypatch):
 import re  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
+from filter_fixtures import seed_settings, settings as S  # noqa: E402
 
 
 def run_checks(monkeypatch, *checks):
@@ -251,7 +252,7 @@ def run_checks(monkeypatch, *checks):
         monkeypatch.setattr(af, "_worker_task", None)
 
         async def one(i, folder_id, source):
-            r = await af.classify_post(f"Пост {i}", folder_id=folder_id, city="Город", source=source, post_id=i)
+            r = await af.classify_post(f"Пост {i}", settings=S(folder_id), source=source, post_id=i)
             finished.append(i)
             return r
         try:
@@ -275,10 +276,10 @@ def test_api_check_does_not_wait_for_a_busy_local_model(models, monkeypatch):
         monkeypatch.setattr(af, "_QUEUE", asyncio.PriorityQueue())
         monkeypatch.setattr(af, "_worker_task", None)
         try:
-            urgent = asyncio.create_task(af.classify_post("Срочный", folder_id=7, city="Г", source="срочные"))
+            urgent = asyncio.create_task(af.classify_post("Срочный", settings=S(7), source="срочные"))
             await asyncio.sleep(0.05)                    # the local model is busy with it
             replace = await asyncio.wait_for(
-                af.classify_post("Замена", folder_id=4, city="Г", source="замена"), timeout=2)
+                af.classify_post("Замена", settings=S(4), source="замена"), timeout=2)
             busy = not urgent.done()
             local_free.set()
             return replace, busy, await urgent
@@ -308,11 +309,11 @@ def test_check_the_api_did_not_answer_keeps_its_priority_in_the_local_queue(mode
         monkeypatch.setattr(af, "_QUEUE", asyncio.PriorityQueue())
         monkeypatch.setattr(af, "_worker_task", None)
         try:
-            first = asyncio.create_task(af.classify_post("Первый", folder_id=7, city="Г", source="срочные"))
+            first = asyncio.create_task(af.classify_post("Первый", settings=S(7), source="срочные"))
             await asyncio.sleep(0.05)
-            urgent = asyncio.create_task(af.classify_post("Срочный", folder_id=7, city="Г", source="срочные"))
+            urgent = asyncio.create_task(af.classify_post("Срочный", settings=S(7), source="срочные"))
             await asyncio.sleep(0.05)
-            replace = asyncio.create_task(af.classify_post("Замена", folder_id=4, city="Г", source="замена"))
+            replace = asyncio.create_task(af.classify_post("Замена", settings=S(4), source="замена"))
             for _ in range(200):                 # until the API failed and "Заменить" is in the queue
                 if af._QUEUE.qsize() == 2:
                     break

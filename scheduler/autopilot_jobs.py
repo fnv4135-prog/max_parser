@@ -9,7 +9,8 @@ from utils import clock
 from bot_instance import get_bot
 from max_api import Markup, message_id_of
 from config import ADMIN_IDS, admin_notices_enabled
-from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
+from utils.ai_filter import classify_post
+from scheduler.ai_settings import record_verdict
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +48,8 @@ async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name
     заполнены - фон. Пустые слоты проверяются живым запросом к БД на каждой
     итерации, а не по счётчику needed, посчитанному один раз в начале.
     """
-    reserve_multiplier = 3 if folder_id in ENABLED_FOLDER_IDS else 5
+    settings = db.ai_settings(folder_id)          # одни настройки фильтра на всю сборку
+    reserve_multiplier = 3 if settings else 5
     candidates = db.get_posts_for_autopilot(folder_id, limit=needed * reserve_multiplier)
     seen = set()
     selected = []
@@ -65,8 +67,13 @@ async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name
             continue
 
         passed = True
-        if folder_id in ENABLED_FOLDER_IDS:
-            if post.get('ai_model'):
+        if settings:
+            # Список кандидатов прочитан в начале сборки, а вердикт поста могла
+            # тем временем сбросить или сделать отказом правка настроек фильтра.
+            now_post = db.get_post_by_id(post['id'])
+            if not now_post or now_post.get('is_posted') or now_post.get('ai_reject_reason'):
+                continue
+            if now_post.get('ai_model'):
                 passed = True  # уже проверен ранее и прошёл
             elif in_a_row >= NO_VERDICT_LIMIT:
                 no_verdict += 1
@@ -76,16 +83,23 @@ async def _build_plan(folder_id: int, needed: int, slots: List[str], folder_name
                 if posts_per_day is not None and date_str is not None:
                     occupied_now = db.get_scheduled_slots_today(folder_id, target_date=date_str)
                     background = (len(occupied_now) + len(selected)) >= posts_per_day
-                result = await classify_post(post.get('text') or '', folder_id=folder_id, city=folder_name, source="автопилот", post_id=post['id'], background=background)
+                result = await classify_post(post.get('text') or '', settings=settings, source="автопилот",
+                                             post_id=post['id'], background=background)
                 if not result.get('model'):
                     no_verdict += 1
                     in_a_row += 1
                     continue     # заголовок не занят: дубль, у которого вердикт есть, ещё может пройти
                 in_a_row = 0
-                db.set_ai_model(post['id'], result['model'])
-                passed = result['passed']
-                if not passed:
-                    db.set_ai_reject_reason(post['id'], result['reason'])
+                passed = record_verdict(post['id'], settings, result)
+                if passed is None:
+                    # Настройки города поменялись во время сборки: этот вердикт не
+                    # нужен, дальше - по новым (иначе модель зря проверяла бы
+                    # каждый оставшийся пост). Фильтр выключили - проверять нечем.
+                    no_verdict += 1
+                    settings = db.ai_settings(folder_id)
+                    if settings is None:
+                        break
+                    continue
 
         seen.add(norm)
         if passed:
@@ -390,14 +404,15 @@ def pool_target(settings: dict) -> int:
 def mark_hungry(folder_id: int) -> None:
     """В городе нажали "Заменить": доливка обслужит его раньше очереди.
     Повторные нажатия не плодят работу - город просто остаётся в списке."""
-    if folder_id in ENABLED_FOLDER_IDS:
+    if db.is_ai_filtered(folder_id):
         _hungry[folder_id] = None
 
 
 def _pool_folders() -> list:
     """Города с автопилотом и ИИ-фильтром, по номеру папки, начиная со
     следующего после последнего обслуженного."""
-    folders = sorted((s for s in db.get_all_autopilot_settings() if s['folder_id'] in ENABLED_FOLDER_IDS),
+    filtered = db.ai_filtered_folders()
+    folders = sorted((s for s in db.get_all_autopilot_settings() if s['folder_id'] in filtered),
                      key=lambda s: s['folder_id'])
     if _pool_cursor is None:
         return folders
@@ -413,6 +428,9 @@ async def _refill_batch(settings: dict, *, first: bool = False) -> tuple:
     missing = pool_target(settings) - db.get_ai_pool_count(folder_id)
     if missing <= 0:
         return 0, False
+    filter_settings = db.ai_settings(folder_id)
+    if filter_settings is None:
+        return 0, False                     # фильтр выключили, пока шла очередь городов
     candidates = db.get_unclassified_posts_for_autopilot(folder_id, limit=min(POOL_BATCH, missing))
     if not candidates:
         return 0, False
@@ -421,14 +439,14 @@ async def _refill_batch(settings: dict, *, first: bool = False) -> tuple:
     stats = _pool_hour.setdefault(folder_id, {"checked": 0, "rejected": 0, "first": 0})
     verdicts = 0
     for post in candidates:
-        # Пока доливка ждала модель, "Заменить" мог проверить этот пост на лету
-        # и поставить в план: вторая проверка - лишние деньги и риск чужого
-        # вердикта у поста в плане.
+        # Пока доливка ждала модель, пост мог проверить другой путь ("Заменить",
+        # срочные): вторая проверка - лишние деньги. Пост плана без вердикта
+        # доливка проверяет первым (get_unclassified_posts_for_autopilot).
         current = db.get_post_by_id(post['id'])
-        if not current or current.get('ai_model') or db.is_post_scheduled(post['id']):
+        if not current or current.get('ai_model'):
             continue
         try:
-            result = await classify_post(post.get('text') or '', folder_id=folder_id, city=folder_name,
+            result = await classify_post(post.get('text') or '', settings=filter_settings,
                                          source="автопилот", post_id=post['id'], background=True)
         except Exception as e:
             log.error(f"Пул ИИ-фильтра [{folder_name}]: ошибка классификации поста {post['id']}: {e}")
@@ -437,19 +455,22 @@ async def _refill_batch(settings: dict, *, first: bool = False) -> tuple:
             # Вердикта нет (модели недоступны) - сохранять нечего;
             # пост останется непроверенным и придёт в следующий раз.
             continue
-        current = db.get_post_by_id(post['id'])
-        if not current or current.get('ai_model') or db.is_post_scheduled(post['id']):
-            # Пока пост ждал в очереди к модели, "Заменить" проверил его сам и
-            # поставил в план: его вердикт главный, наш не записываем.
+        if not db.save_ai_verdict(post['id'], filter_settings, result):
+            # Пока пост ждал в очереди к модели, его проверил другой путь (его
+            # вердикт главный), или настройки города поменялись (вердикт по
+            # старым не нужен): не записываем. Если
+            # поменялись - остаток порции не проверяется по старым: следующая
+            # порция прочитает новые.
+            now_settings = db.ai_settings(folder_id)
+            if now_settings is None or now_settings.version != filter_settings.version:
+                return verdicts, True
             continue
-        db.set_ai_model(post['id'], result['model'])
         stats["checked"] += 1
         if first:
             stats["first"] += 1
         verdicts += 1
         if not result['passed']:
             stats["rejected"] += 1
-            db.set_ai_reject_reason(post['id'], result['reason'])
     return verdicts, True
 
 
@@ -519,14 +540,15 @@ def ai_pool_line() -> str:
     час по всем источникам; api/fallback - ответы внешней модели и запасной
     вместо неё, api_avg - среднее время ответа внешней без очереди (14.10),
     cost - рубли за ответы внешней (#53). Обнуляет счётчики часа."""
-    from utils.ai_filter import FOLDER_CITIES, take_latency, take_model_stats
+    from utils.ai_filter import take_latency, take_model_stats
     parts = []
+    filtered = db.ai_filtered_folders()
     for settings in sorted(db.get_all_autopilot_settings(), key=lambda s: s['folder_id']):
         folder_id = settings['folder_id']
-        if folder_id not in ENABLED_FOLDER_IDS:
+        if folder_id not in filtered:
             continue
         folder = db.get_folder_by_id(folder_id)
-        name = FOLDER_CITIES.get(folder_id) or (folder['name'] if folder else f"#{folder_id}")
+        name = db.ai_city(folder_id)['city'] or (folder['name'] if folder else f"#{folder_id}")
         stats = _pool_hour.get(folder_id, {"checked": 0, "rejected": 0, "first": 0})
         first = f" first={stats['first']}" if stats.get('first') else ""
         parts.append(f"{folder_id} {name} {db.get_ai_pool_count(folder_id)}/"

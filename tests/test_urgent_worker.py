@@ -63,14 +63,14 @@ def world(monkeypatch, now):
     Yaroslavl have urgent posts on."""
     state = {"calls": [], "down": False, "broken": set(), "uploads": []}
 
-    async def fake_classify(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def fake_classify(text, *, settings, source="", post_id=None, background=False):
         state["calls"].append(post_id)
         assert source == "срочные" and not background
         if state["down"]:
             return {"passed": True, "reason": ""}                    # fail open: no "model"
         if "реклама" in text:
-            return {"passed": False, "reason": "реклама: тест", "model": "m"}
-        return {"passed": True, "reason": "ок", "model": "m"}
+            return {"passed": False, "reason": "реклама: тест", "model": "m", "says": ("ad",)}
+        return {"passed": True, "reason": "ок", "model": "m", "says": ()}
 
     async def fake_upload_all(bot, media, keep_photo_tokens=True, session_factory=None):
         state["keep_photo_tokens"] = keep_photo_tokens

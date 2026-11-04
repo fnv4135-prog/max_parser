@@ -43,6 +43,7 @@ from utils.loop_watchdog import LoopWatchdog
 # Хэндлеры — импортируем после логирования и конфига
 import handlers.autopilot as autopilot
 import handlers.urgent as urgent
+import handlers.ai_filter as ai_filter
 import handlers.stopwords as stopwords
 from handlers import (
     start,
@@ -70,6 +71,12 @@ def _check_config() -> None:
         for e in errors:
             log.critical(e)
         sys.exit(1)
+    from config import ADMIN_IDS, OWNER_IDS
+    if not OWNER_IDS:
+        log.warning("OWNER_ID не задан в .env: настройки ИИ-фильтра в боте видны, но менять их некому")
+    elif set(OWNER_IDS) - set(ADMIN_IDS):
+        log.warning(f"OWNER_ID {sorted(set(OWNER_IDS) - set(ADMIN_IDS))} нет в ADMIN_ID: "
+                    f"такой владелец не откроет ни одного экрана")
 
 
 def _build_dispatcher(bot: MaxBot) -> MaxDispatcher:
@@ -105,6 +112,7 @@ def _build_dispatcher(bot: MaxBot) -> MaxDispatcher:
     publish_channels.register(dp)
     sources.register(dp)
     folders.register(dp)
+    ai_filter.register(dp)
     parse_now.register(dp)
     urgent.register(dp)
     stopwords.register(dp)
