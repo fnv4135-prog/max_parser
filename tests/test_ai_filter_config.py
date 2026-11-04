@@ -1,34 +1,32 @@
-"""AI filter settings stay consistent (issue #27).
+"""AI filter settings stay consistent (issue #27; in the database since #26).
 
-A city folder is filtered only when it is in ENABLED_FOLDER_IDS and has a
-region, a clean city name and region marker stems. Missing one of them does
-not crash anything: the folder is just filtered worse, silently. These tests
-turn that into a CI failure.
-"""
+A city folder is filtered well only with a region, a clean city name and
+region words. Missing one of them does not crash anything: the folder is just
+filtered worse, silently. These tests check the settings the move from the
+code into the database makes (tests/filter_fixtures.py)."""
 import pytest
 
 from utils import ai_filter as af
+from filter_fixtures import seed_settings, settings as S  # noqa: E402
 
-REGIONAL = af.ENABLED_FOLDER_IDS - af.AD_ONLY_FOLDER_IDS
+REGIONAL = {f for f, st in seed_settings().items() if not st.is_aggregator}
 
 
-def test_every_regional_folder_has_region_city_and_markers():
-    assert set(af.FOLDER_REGIONS) == REGIONAL
-    assert set(af.FOLDER_CITIES) == REGIONAL
-    assert set(af.REGION_MARKERS) == REGIONAL
+@pytest.mark.parametrize("folder_id", sorted(REGIONAL))
+def test_every_regional_folder_has_region_city_and_markers(folder_id):
+    st = S(folder_id)
+    assert st.region and st.city and st.markers
 
 
 @pytest.mark.parametrize("folder_id", sorted(REGIONAL))
 def test_marker_stems_are_clean(folder_id):
-    stems = af.REGION_MARKERS[folder_id]
-    assert stems, "no stems"
-    assert all(s == s.lower() and s.strip() == s for s in stems)
+    stems = S(folder_id).markers
+    assert all(s == s.lower() and s.strip() == s and "ё" not in s and " " not in s for s in stems)
     assert len(stems) == len(set(stems)), "duplicate stems"
 
 
-def test_both_tyumen_folders_share_one_list():
-    assert af.REGION_MARKERS[25] is af.REGION_MARKERS[7]
-    assert af.FOLDER_REGIONS[25] == af.FOLDER_REGIONS[7]
+def test_both_tyumen_folders_share_one_region():
+    assert (S(25).region, S(25).markers) == (S(7).region, S(7).markers)
 
 
 @pytest.mark.parametrize("text,stem", [
@@ -38,11 +36,11 @@ def test_both_tyumen_folders_share_one_list():
     ("Ишимские школьники победили на олимпиаде", "ишим"),
 ])
 def test_tyumen_72_finds_its_region(text, stem):
-    assert af.find_region_marker(text, 25) == stem
+    assert af.find_region_marker(text, S(25)) == stem
 
 
 def test_tyumen_72_does_not_take_other_regions():
-    assert af.find_region_marker("В Воронеже открыли парк", 25) is None
+    assert af.find_region_marker("В Воронеже открыли парк", S(25)) is None
 
 
 # --- Ярославль (folder 26, 05.10) ------------------------------------------------------
@@ -59,7 +57,7 @@ def test_tyumen_72_does_not_take_other_regions():
     ("Жители Пошехонья ждут новый мост", "пошехонь"),
 ])
 def test_yaroslavl_finds_its_region(text, stem):
-    assert af.find_region_marker(text, 26) == stem
+    assert af.find_region_marker(text, S(26)) == stem
 
 
 @pytest.mark.parametrize("text", [
@@ -69,20 +67,18 @@ def test_yaroslavl_finds_its_region(text, stem):
     "Любимый парк горожан закрыли на ремонт",
 ])
 def test_yaroslavl_does_not_take_names_and_other_regions(text):
-    assert af.find_region_marker(text, 26) is None
+    assert af.find_region_marker(text, S(26)) is None
 
 
 def test_yaroslavl_prompt_names_the_city_and_region():
-    prompt = af.city_prompt("Пост", 26)
+    prompt = af.city_prompt("Пост", S(26))
     assert "Ярославль" in prompt and "Ярославская область" in prompt
 
 
 # --- Москва 77 (folder 27, 05.10) -----------------------------------------------------
 
-def test_both_moscow_folders_share_one_list():
-    assert af.REGION_MARKERS[27] is af.REGION_MARKERS[22]
-    assert af.FOLDER_REGIONS[27] == af.FOLDER_REGIONS[22]
-    assert af.FOLDER_CITIES[27] == af.FOLDER_CITIES[22]
+def test_both_moscow_folders_share_one_region():
+    assert (S(27).region, S(27).city, S(27).markers) == (S(22).region, S(22).city, S(22).markers)
 
 
 @pytest.mark.parametrize("text,stem", [
@@ -93,8 +89,8 @@ def test_both_moscow_folders_share_one_list():
     ("В Химках отремонтировали дорогу", "химк"),
 ])
 def test_moscow_77_finds_its_region(text, stem):
-    assert af.find_region_marker(text, 27) == stem
+    assert af.find_region_marker(text, S(27)) == stem
 
 
 def test_moscow_77_does_not_take_other_regions():
-    assert af.find_region_marker("В Ярославле открыли новую школу", 27) is None
+    assert af.find_region_marker("В Ярославле открыли новую школу", S(27)) is None

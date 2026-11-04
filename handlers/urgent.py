@@ -53,8 +53,8 @@ def _ensure_defaults():
 def _urgent_folders() -> list:
     """Города, где срочные можно включить: с ИИ-фильтром, в порядке списка
     городов."""
-    from utils.ai_filter import ENABLED_FOLDER_IDS
-    return [f for f in db.get_folders() if f['id'] in ENABLED_FOLDER_IDS]
+    filtered = db.ai_filtered_folders()
+    return [f for f in db.get_folders() if f['id'] in filtered]
 
 
 def _enabled(folders: list) -> set:

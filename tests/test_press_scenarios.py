@@ -52,10 +52,10 @@ def slow_model(monkeypatch):
     """The model takes 50 ms per post and passes it."""
     calls = []
 
-    async def classify(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def classify(text, *, settings, source="", post_id=None, background=False):
         calls.append(post_id)
         await asyncio.sleep(0.05)
-        return {"passed": True, "reason": "ок", "model": "m"}
+        return {"passed": True, "reason": "ок", "model": "m", "says": ()}
     monkeypatch.setattr(af, "classify_post", classify)
     monkeypatch.setattr(aj, "classify_post", classify)
     return calls

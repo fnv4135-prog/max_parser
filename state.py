@@ -59,6 +59,12 @@ class UrgentStates:
     waiting_edit_text = "UrgentStates:waiting_edit_text"  # Редактирование текста срочного поста
 
 
+class AiFilterStates:
+    waiting_city   = "AiFilterStates:waiting_city"     # Название города для модели
+    waiting_region = "AiFilterStates:waiting_region"   # Название нового региона
+    waiting_words  = "AiFilterStates:waiting_words"    # Слова региона: добавить или убрать
+
+
 class AutopilotStates:
     waiting_slots     = "AutopilotStates:waiting_slots"      # Ввод слотов времени
     waiting_posts_per_day = "AutopilotStates:waiting_posts_per_day"  # Кол-во постов в день
@@ -157,6 +163,11 @@ user_ad_data: Dict[int, dict] = {}
 # {user_id: scheduled_post_id} — какой отложенный пост редактируем
 user_editing_scheduled_id: Dict[int, int] = {}
 user_editing_urgent_id: Dict[int, dict] = {}
+# Экраны ИИ-фильтра (#26): что ждём от владельца ({'folder_id', 'region_id',
+# 'kind', 'add', 'mid'}) и разобранные слова до "Сохранить" ({'region_id',
+# 'kind', 'add', 'words', 'version', 'folder_id'}).
+user_ai_input: Dict[int, dict] = {}
+user_ai_pending: Dict[int, dict] = {}
 
 # ---------------------------------------------------------------------------
 # Вспомогательные данные для SourceStates / ChannelStates / FolderStates

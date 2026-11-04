@@ -718,9 +718,9 @@ def test_two_plan_builds_at_once_do_not_double_the_slots(monkeypatch):
     conn.commit()
     conn.close()
 
-    async def slow(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def slow(text, *, settings, source="", post_id=None, background=False):
         await asyncio.sleep(0.02)
-        return {"passed": True, "reason": "ок", "model": "m"}
+        return {"passed": True, "reason": "ок", "model": "m", "says": ()}
     monkeypatch.setattr(af, "classify_post", slow)
     monkeypatch.setattr(aj, "classify_post", slow)
     bot = FakeBot()
@@ -752,13 +752,13 @@ def test_a_post_taken_meanwhile_by_another_slot_is_not_planned_twice(monkeypatch
     conn.close()
     taken = []
 
-    async def slow(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def slow(text, *, settings, source="", post_id=None, background=False):
         if not taken:
             taken.append(post_id)
             db.add_scheduled_post(post_id, ["-501"], datetime(2026, 10, 9, 12, 0), text=text,
                                   folder_id=1, origin="admin")
         await asyncio.sleep(0.01)
-        return {"passed": True, "reason": "ок", "model": "m"}
+        return {"passed": True, "reason": "ок", "model": "m", "says": ()}
     monkeypatch.setattr(af, "classify_post", slow)
     monkeypatch.setattr(aj, "classify_post", slow)
     bot = FakeBot()

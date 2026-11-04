@@ -61,10 +61,13 @@ def clean_state_and_db():
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
                   "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers",
                   "urgent_posts", "urgent_cities", "urgent_admins",
+                  "ai_regions", "ai_region_words", "folder_ai_settings", "ai_settings_log",
                   "rejected_posts", "post_fingerprints", "plan_state",
                   "bot_messages", "autopilot_summary_messages"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
+    from filter_fixtures import copy_seed_into
+    copy_seed_into(conn)                     # ИИ-фильтр в городах 1-33, как на сервере (#26)
     conn.executemany(
         "INSERT INTO publish_channels (folder_id, channel_id, channel_name, signature) VALUES (1, ?, ?, ?)",
         [("-501", "Канал А", "Подпись А"), ("-502", "Канал Б", None)],

@@ -6,7 +6,7 @@
 """
 from typing import List, Optional
 from max_api import Markup, Update, btn_callback, message_id_of
-from config import ADMIN_IDS
+from config import ADMIN_IDS, OWNER_IDS
 
 
 # ---------------------------------------------------------------------------
@@ -15,6 +15,11 @@ from config import ADMIN_IDS
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
+
+
+def is_owner(user_id: int) -> bool:
+    """Владелец: меняет настройки ИИ-фильтра (#26). Только среди админов."""
+    return user_id in OWNER_IDS and user_id in ADMIN_IDS
 
 
 # ---------------------------------------------------------------------------

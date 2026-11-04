@@ -11,6 +11,8 @@ from typing import List, Optional, Dict
 from pathlib import Path
 
 from utils import clock
+from database_read import read_ai_settings
+from utils.filter_settings import EXCLUDE, MARKER, MODEL_AD, MODEL_FOREIGN
 
 # Время в базе - UTC строкой 'YYYY-MM-DD HH:MM:SS' (docs/time.md, #18). Явные
 # адаптеры вместо стандартных, устаревших в Python 3.12: datetime с поясом
@@ -85,6 +87,8 @@ _HELD = "status IN ('pending', 'sending')"
 #   'now'   - "Опубликовать" (срочные, /posts, реклама "сейчас"): уходит сразу,
 #             в план не входит.
 ORIGIN_PLAN, ORIGIN_ADMIN, ORIGIN_NOW = 'plan', 'admin', 'now'
+# Слово региона ИИ-фильтра: слово своего региона или фраза-исключение (#26).
+AI_MARKER, AI_EXCLUDE = MARKER, EXCLUDE
 
 _TIMED = "origin IN ('plan', 'admin')"     # слот занимает время в плане города
 
@@ -303,6 +307,7 @@ class Database:
             self._migrate_tg_invite_peers(cursor)
             self._migrate_urgent_posts(cursor)
             self._migrate_folder_position(cursor)
+            self._migrate_ai_settings(cursor)
             # Срочные, которые публиковали в момент остановки бота (claim_urgent) -
             # после всех миграций: нужны колонки слотов (#81).
             self._resolve_urgent(cursor)
@@ -539,11 +544,11 @@ class Database:
         # 13.10: в городе с ИИ-фильтром - только одобренные ИИ: здесь нельзя
         # проверить пост на лету, а непроверенный мог уйти в канал рекламой.
         # Свежих одобренных нет - слот удаляется, а не заполняется старой новостью.
-        from utils.ai_filter import ENABLED_FOLDER_IDS
         handled = 0
+        filtered = self.ai_filtered_folders()
         for scheduled_id, folder_id in rows:
             candidates = self.get_posts_for_replacement(
-                folder_id, limit=20, checked_only=folder_id in ENABLED_FOLDER_IDS)
+                folder_id, limit=20, checked_only=folder_id in filtered)
             replacement = next((c for c in candidates if c.get('text')), None)
             if replacement:
                 self.update_scheduled_post(
@@ -1188,11 +1193,14 @@ class Database:
         return deleted
 
     def set_ai_reject_reason(self, post_id: int, reason: str):
+        """Отказ с причиной (для тестов и ручных правок); ответ модели
+        (ai_model_says) - по меткам причины ("реклама:", "чужой регион:"), как
+        у переноса старых отказов. Вердикт модели пишет save_ai_verdict."""
+        says = ",".join(k for k, label in ((MODEL_AD, "реклама:"), (MODEL_FOREIGN, "чужой регион:"))
+                        if label in (reason or "")) or None
         with self.connect() as conn:
-            conn.execute(
-                "UPDATE posts SET ai_reject_reason=? WHERE id=?",
-                (reason, post_id)
-            )
+            conn.execute("UPDATE posts SET ai_reject_reason = ?, ai_model_says = ? WHERE id = ?",
+                         (reason, says, post_id))
             conn.commit()
 
     def set_ai_model(self, post_id: int, model: str):
@@ -1758,14 +1766,23 @@ class Database:
         """Посты, которые ИИ-фильтр ещё вообще не видел (ai_model IS NULL) -
         отдельно от get_posts_for_autopilot, чтобы фоновая доливка пула
         (ai_pool_worker) не тратила выборку на уже одобренные посты,
-        которые и так уже учтены в get_ai_pool_count. Новые первыми."""
+        которые и так уже учтены в get_ai_pool_count. Первыми - посты плана
+        без вердикта, ближайший слот первым (#26: правка настроек сбросила
+        вердикт, а без него пост плана не уйдёт), потом новые."""
         with self.connect() as conn:
             cursor = conn.cursor()
+            cursor.execute(
+                "SELECT p.* FROM posts p JOIN scheduled_posts s ON s.post_id = p.id "
+                "WHERE s.folder_id = ? AND s.status = 'pending' AND s.origin = ? AND COALESCE(s.is_ad, 0) = 0 "
+                "AND p.ai_model IS NULL AND p.is_posted = 0 AND p.text IS NOT NULL "
+                "ORDER BY s.scheduled_at LIMIT ?", (folder_id, ORIGIN_PLAN, limit))
+            columns = [desc[0] for desc in cursor.description]
+            rows = cursor.fetchall()
             cursor.execute("SELECT * FROM posts" + self._UNCLASSIFIED_WHERE +
                            " ORDER BY COALESCE(published_at, parsed_at) DESC LIMIT ?",
                            (folder_id, _fresh_since(), limit))
-            columns = [desc[0] for desc in cursor.description]
-            rows = cursor.fetchall()
+            planned = {r[0] for r in rows}
+            rows += [r for r in cursor.fetchall() if r[0] not in planned][:max(0, limit - len(rows))]
         result = []
         for row in rows:
             item = dict(zip(columns, row))
@@ -2032,10 +2049,327 @@ class Database:
             cursor.execute("DELETE FROM autopilot_summary_messages WHERE folder_id = ?", (folder_id,))
             cursor.execute("DELETE FROM publish_channels WHERE folder_id = ?", (folder_id,))
             cursor.execute("DELETE FROM scheduled_posts WHERE folder_id = ?", (folder_id,))
+            cursor.execute("DELETE FROM urgent_cities WHERE folder_id = ?", (folder_id,))
+            cursor.execute("DELETE FROM folder_ai_settings WHERE folder_id = ?", (folder_id,))
             cursor.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
             conn.commit()
         for line in deleted_lines:
             log.info(line)
+
+    # ==================== ИИ-ФИЛЬТР (#26) ====================
+    # Настройки фильтра по городам. Регион - то, что модель знает о месте
+    # (название в промпте), его слова и фразы-исключения; несколько городов
+    # могут ссылаться на один регион (Ростов и Ростов-на-Дону): слово,
+    # добавленное региону, работает во всех его городах. Город - режим
+    # (utils/filter_settings.MODES), регион, название для модели. Нет строки -
+    # фильтр выключен. Меняет владелец (handlers/ai_filter.py), каждая правка -
+    # строка ai_settings_log. Читается один раз на операцию (проверка поста,
+    # сборка плана, обход срочных): кеша нет, таблицы маленькие.
+
+    def ai_settings(self, folder_id: int):
+        """FilterSettings города или None - фильтр выключен."""
+        if folder_id is None:
+            return None
+        with self.connect() as conn:
+            return read_ai_settings(conn, [folder_id]).get(folder_id)
+
+    def save_ai_verdict(self, post_id: int, settings, result: dict) -> bool:
+        """Вердикт модели - в пост (ai_model, причина отказа, что ответила
+        модель - ai_model_says), одной
+        операцией и только если (1) пост ещё не проверен - иначе его тем
+        временем проверил другой путь (доливка, "Заменить", срочные), и его
+        вердикт главный; (2) настройки города не менялись с тех пор, как их
+        прочитали (settings.version): вердикт по старому промпту или старым
+        словам не нужен - пост проверится заново. False - не записано."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = read_ai_settings(conn, [settings.folder_id]).get(settings.folder_id)
+            if current is None or current.version != settings.version:
+                conn.rollback()
+                return False
+            rejected = not result['passed']
+            cursor = conn.execute(
+                "UPDATE posts SET ai_model = ?, ai_reject_reason = ?, ai_model_says = ? "
+                "WHERE id = ? AND ai_model IS NULL",
+                (result['model'], result['reason'] if rejected else None, ",".join(result['says']), post_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def ai_filtered_folders(self) -> set:
+        """Города, где фильтр включён (в любом режиме, кроме выключенного)."""
+        from utils.filter_settings import MODE_OFF
+        with self.connect() as conn:
+            return {r[0] for r in conn.execute("SELECT folder_id FROM folder_ai_settings WHERE mode <> ?",
+                                               (MODE_OFF,))}
+
+    def is_ai_filtered(self, folder_id) -> bool:
+        return folder_id is not None and folder_id in self.ai_filtered_folders()
+
+    def ai_city(self, folder_id: int) -> Dict:
+        """Настройка города для экрана: mode, region_id, city, version."""
+        from utils.filter_settings import MODE_OFF
+        with self.connect() as conn:
+            return self._ai_city(conn, folder_id, MODE_OFF)
+
+    @staticmethod
+    def _ai_city(conn, folder_id: int, mode_off: str) -> Dict:
+        row = conn.execute("SELECT mode, region_id, city, version FROM folder_ai_settings WHERE folder_id = ?",
+                           (folder_id,)).fetchone()
+        if row is None:
+            return {"mode": mode_off, "region_id": None, "city": "", "version": 0}
+        return {"mode": row[0], "region_id": row[1], "city": row[2] or "", "version": row[3]}
+
+    def set_ai_city(self, folder_id: int, by: int, **changes) -> tuple:
+        """Меняет режим, регион или название города (changes: mode, region_id,
+        city). Возвращает (как было, сколько вердиктов сброшено).
+
+        Одной транзакцией с правкой - и это главное - сбрасываются вердикты
+        модели всех неотправленных постов города, если поменялся вопрос к
+        модели: режим, а в режиме "регион" - регион или название (у "только
+        реклама" они в промпт не входят). Посты плана тоже: правило при
+        отправке (scheduler/delivery) не пустит в канал пост без вердикта.
+        Не трогаются только посты, которые прямо сейчас отправляются. Номер
+        правки (version) растёт всегда: вердикт, который модель считала по
+        старым настройкам, не запишется (save_ai_verdict).
+
+        Сочетание проверяет база: у режима "регион" должны быть регион и
+        название (CHECK) - иначе ValueError, ничего не записано. TypeError -
+        вызов с чужим полем."""
+        from utils.filter_settings import MODE_OFF, MODE_REGION
+        allowed = {"mode", "region_id", "city"}
+        if not changes or set(changes) - allowed:
+            raise TypeError(f"нечего менять или чужое поле: {sorted(changes)}")
+        now = clock.utc_now()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = self._ai_city(conn, folder_id, MODE_OFF)
+            new = {k: old[k] for k in allowed} | changes
+            try:
+                conn.execute(
+                    "INSERT INTO folder_ai_settings (folder_id, mode, region_id, city, version, updated_at, updated_by) "
+                    "VALUES (?, ?, ?, ?, 1, ?, ?) ON CONFLICT(folder_id) DO UPDATE SET mode = excluded.mode, "
+                    "region_id = excluded.region_id, city = excluded.city, version = version + 1, "
+                    "updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                    (folder_id, new["mode"], new["region_id"], new["city"], now, by))
+            except sqlite3.IntegrityError as e:
+                conn.rollback()
+                raise ValueError(f"город {folder_id}: {new} не годится ({e})") from None
+            question_changed = new["mode"] != old["mode"] or (
+                new["mode"] == MODE_REGION and (new["region_id"], new["city"]) != (old["region_id"], old["city"]))
+            reset = 0
+            if question_changed:
+                ids = [r[0] for r in conn.execute(
+                    "UPDATE posts SET ai_model = NULL, ai_reject_reason = NULL, ai_model_says = NULL "
+                    "WHERE folder_id = ? AND ai_model IS NOT NULL AND " + self._AI_UNSENT + " RETURNING id",
+                    (folder_id,)).fetchall()]
+                reset = len(ids)
+                self._urgent_recheck(conn, ids)
+            self._ai_log(conn, now, by, f"city:{folder_id}", "set",
+                         json.dumps({k: old[k] for k in changes}, ensure_ascii=False),
+                         json.dumps(changes | ({"reset": reset} if reset else {}), ensure_ascii=False))
+            conn.commit()
+        return {k: old[k] for k in ("mode", "region_id", "city")}, reset
+
+    def ai_regions(self) -> List[Dict]:
+        """Регионы по названию: id, name, folders - города, которые на него ссылаются."""
+        with self.connect() as conn:
+            regions = conn.execute("SELECT id, name FROM ai_regions ORDER BY name").fetchall()
+            links = conn.execute("SELECT region_id, folder_id FROM folder_ai_settings "
+                                 "WHERE region_id IS NOT NULL ORDER BY folder_id").fetchall()
+        return [{"id": rid, "name": name, "folders": [f for r, f in links if r == rid]} for rid, name in regions]
+
+    def ai_region(self, region_id: int) -> Optional[Dict]:
+        """Регион для экрана: name, note, markers, excludes, folders, version."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT name, note, version FROM ai_regions WHERE id = ?", (region_id,)).fetchone()
+            if row is None:
+                return None
+            words = conn.execute("SELECT kind, word FROM ai_region_words WHERE region_id = ? ORDER BY word",
+                                 (region_id,)).fetchall()
+            folders = [r[0] for r in conn.execute(
+                "SELECT folder_id FROM folder_ai_settings WHERE region_id = ? ORDER BY folder_id", (region_id,))]
+        return {"id": region_id, "name": row[0], "note": row[1], "version": row[2], "folders": folders,
+                "markers": [w for k, w in words if k == AI_MARKER],
+                "excludes": [w for k, w in words if k == AI_EXCLUDE]}
+
+    def add_ai_region(self, name: str, by: int) -> int:
+        """Новый регион без слов. ValueError - такой уже есть."""
+        now = clock.utc_now()
+        with self.connect() as conn:
+            try:
+                cursor = conn.execute("INSERT INTO ai_regions (name, updated_at, updated_by) VALUES (?, ?, ?)",
+                                      (name, now, by))
+            except sqlite3.IntegrityError:
+                raise ValueError(f"регион «{name}» уже есть") from None
+            self._ai_log(conn, now, by, f"region:{cursor.lastrowid}", "add", None, name)
+            conn.commit()
+            return cursor.lastrowid
+
+    def set_ai_region_words(self, region_id: int, kind: str, words: List[str], present: bool, by: int,
+                            version: int = None) -> Optional[Dict]:
+        """Добавляет (present=True) или убирает слова региона (kind AI_MARKER)
+        или исключения (AI_EXCLUDE) и пересчитывает вердикты неотправленных
+        постов его городов в режиме "регион". Слова уже нормализованы и
+        проверены (utils/filter_settings). version - номер правки региона,
+        который видел владелец: изменился (или настройки его городов
+        поменялись во время пересчёта) - ничего не записано, None.
+
+        Пересчёт - без модели: её ответ о посте хранится (ai_model_says), что
+        меняет правка - utils/filter_settings.review_verdict. Слово добавили -
+        отказ "чужой регион" снимается, если слово теперь находится; убрали
+        (или добавили исключение) - одобрение, которое держалось только на
+        слове, становится отказом, пост плана в канал не уйдёт (правило при
+        отправке). Одобренные до #26 (ответ модели не известен), которые
+        держались на слове, - на перепроверку моделью. Срочные этих постов
+        возвращаются на проверку (_urgent_recheck).
+
+        Долгая часть (поиск слов по постам недели - секунды на большом
+        регионе) идёт без блокировки базы; под блокировкой - короткая запись,
+        и посты, вердикт которых поменялся за это время, пересчитываются там
+        же. Вызывать не из цикла событий (экран - через executor).
+
+        Возвращает {"changed": [слова], "lifted": n, "revoked": n,
+        "recheck": n}."""
+        from dataclasses import replace
+
+        from utils.filter_settings import LIFT, MODE_REGION, RECHECK, REVOKE, review_verdict, says_from
+        if kind not in (AI_MARKER, AI_EXCLUDE):
+            raise ValueError(f"неизвестный вид слова: {kind!r}")
+        words = list(dict.fromkeys(words))
+        result = {"changed": [], "lifted": 0, "revoked": 0, "recheck": 0}
+
+        def state(conn):
+            row = conn.execute("SELECT version FROM ai_regions WHERE id = ?", (region_id,)).fetchone()
+            folders = [r[0] for r in conn.execute(
+                "SELECT folder_id FROM folder_ai_settings WHERE region_id = ? AND mode = ? ORDER BY folder_id",
+                (region_id, MODE_REGION))]
+            return (row[0] if row else None), read_ai_settings(conn, folders)
+
+        def verdicts(conn, folders) -> dict:
+            """{пост: (город, причина отказа, ответ модели)} - проверенные неотправленные."""
+            if not folders:
+                return {}
+            return {r[0]: r[1:] for r in conn.execute(
+                "SELECT id, folder_id, ai_reject_reason, ai_model_says FROM posts WHERE folder_id IN "
+                f"({','.join('?' * len(folders))}) AND ai_model IS NOT NULL AND " + self._AI_UNSENT, folders)}
+
+        def decide_all(conn, rows: dict, before: dict, after: dict) -> dict:
+            texts = {}
+            for part in _chunks(list(rows)):
+                texts.update(conn.execute(f"SELECT id, text FROM posts WHERE id IN ({','.join('?' * len(part))})",
+                                          part).fetchall())
+            actions = {}
+            for post_id, (folder_id, reason, says) in rows.items():
+                action = review_verdict(texts.get(post_id) or "", bool(reason), None if says is None
+                                        else says_from(says), before[folder_id], after[folder_id])
+                if action:
+                    actions[post_id] = action
+            return actions
+
+        # 1. Без блокировки: что изменится и что это делает с вердиктами.
+        with self.connect() as conn:
+            seen, before = state(conn)
+            if seen is None or (version is not None and seen != version):
+                return None
+            have = {r[0] for r in conn.execute("SELECT word FROM ai_region_words WHERE region_id = ? AND kind = ?",
+                                               (region_id, kind))}
+            changed = [w for w in words if (w in have) != present]
+            if not changed:
+                return result
+            new_words = (have | set(changed)) if present else (have - set(changed))
+            field = "markers" if kind == AI_MARKER else "excludes"
+            after = {f: replace(st, **{field: tuple(sorted(new_words))}) for f, st in before.items()}
+            rows = verdicts(conn, list(before))
+            actions = decide_all(conn, rows, before, after)
+
+        # 2. Короткая запись под блокировкой.
+        now = clock.utc_now()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            seen_now, before_now = state(conn)
+            if seen_now != seen or before_now.keys() != before.keys() or any(
+                    before_now[f].version != before[f].version for f in before):
+                conn.rollback()
+                return None
+            for word in changed:
+                if present:
+                    conn.execute("INSERT INTO ai_region_words (region_id, kind, word) VALUES (?, ?, ?)",
+                                 (region_id, kind, word))
+                else:
+                    conn.execute("DELETE FROM ai_region_words WHERE region_id = ? AND kind = ? AND word = ?",
+                                 (region_id, kind, word))
+                self._ai_log(conn, now, by, f"region:{region_id}", ("add_" if present else "remove_") + kind,
+                             None if present else word, word if present else None)
+            conn.execute("UPDATE ai_regions SET version = version + 1, updated_at = ?, updated_by = ? WHERE id = ?",
+                         (now, by, region_id))
+            rows_now = verdicts(conn, list(before))
+            moved = {pid: row for pid, row in rows_now.items() if rows.get(pid) != row}
+            actions = {pid: a for pid, a in actions.items() if pid in rows_now and pid not in moved}
+            actions.update(decide_all(conn, moved, before, after))       # проверенные за время пересчёта
+            for action, sql in ((LIFT, "UPDATE posts SET ai_reject_reason = NULL WHERE id IN ({})"),
+                                (REVOKE, "UPDATE posts SET ai_reject_reason = ? WHERE id IN ({})"),
+                                (RECHECK, "UPDATE posts SET ai_model = NULL WHERE id IN ({})")):
+                ids = [pid for pid, a in actions.items() if a == action]
+                for part in _chunks(ids):
+                    args = ([f"чужой регион: модель - чужой, слова своего региона в тексте больше нет "
+                             f"(правка слов {now:%d.%m %H:%M} UTC)"] if action == REVOKE else []) + part
+                    conn.execute(sql.format(",".join("?" * len(part))), args)
+                result[{LIFT: "lifted", REVOKE: "revoked", RECHECK: "recheck"}[action]] = len(ids)
+            self._urgent_recheck(conn, list(actions))
+            conn.commit()
+        result["changed"] = changed
+        if actions:
+            log.info(f"[AI_SETTINGS] регион {region_id}: пересчёт вердиктов городов {sorted(before)}: снят отказ "
+                     f"{result['lifted']}, отказ {result['revoked']}, на перепроверку {result['recheck']}")
+        return result
+
+    @staticmethod
+    def _urgent_recheck(conn, post_ids: List[int]) -> None:
+        """Вердикт поста поменялся из-за правки настроек фильтра: его срочная,
+        если ещё ждёт (или отклонена фильтром), - снова на проверку. Обход
+        срочных (scheduler/urgent) решит по новому вердикту поста, а сброшенный
+        спросит у модели."""
+        for part in _chunks(list(post_ids)):
+            conn.execute(
+                "UPDATE urgent_posts SET status = 'check', check_tries = 0, retry_at = NULL, ready_at = NULL, "
+                "decided_at = NULL, note = 'ИИ-фильтр: настройки изменились' "
+                f"WHERE status IN ('media', 'ready', 'rejected') AND post_id IN ({','.join('?' * len(part))})", part)
+
+    def ai_word_regions(self, word: str, kind: str = None) -> List[int]:
+        """В каких регионах уже есть это слово."""
+        kind = kind or AI_MARKER
+        with self.connect() as conn:
+            return [r[0] for r in conn.execute(
+                "SELECT region_id FROM ai_region_words WHERE word = ? AND kind = ?", (word, kind))]
+
+    def ai_settings_log(self, limit: int = 20) -> List[Dict]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT at, by_user, target, action, old, new FROM ai_settings_log "
+                                "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(zip(("at", "by", "target", "action", "old", "new"), r)) for r in rows]
+
+    def _ai_log(self, conn, at, by, target: str, action: str, old, new) -> None:
+        conn.execute("INSERT INTO ai_settings_log (at, by_user, target, action, old, new) VALUES (?, ?, ?, ?, ?, ?)",
+                     (at, by, target, action, old, new))
+
+    # Посты, чей вердикт пересматривается после правки настроек (set_ai_city,
+    # set_ai_region_words): не опубликованы и не отправляются прямо сейчас.
+    # Окна пула нет: пост плана или старый пост, которого нет в пуле, тоже
+    # может уйти в канал (сборка плана берёт и их).
+    _AI_UNSENT = ("is_posted = 0 AND id NOT IN (SELECT post_id FROM scheduled_posts "
+                  "WHERE status = 'sending' AND post_id IS NOT NULL)")
+
+    def ai_posts_for_measure(self, days: int) -> List[Dict]:
+        """Посты за days дней (id, folder_id, text) городов, где фильтр
+        проверяет регион, - для замера нового слова: где оно сработало бы.
+        Посты других городов слово региона не трогает."""
+        from utils.filter_settings import MODE_REGION
+        since = clock.utc_now() - timedelta(days=days)
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, folder_id, text FROM posts WHERE parsed_at >= ? AND text IS NOT NULL AND folder_id IN "
+                "(SELECT folder_id FROM folder_ai_settings WHERE mode = ?)", (since, MODE_REGION)).fetchall()
+        return [{"id": r[0], "folder_id": r[1], "text": r[2]} for r in rows]
 
     # ==================== ИСТОЧНИКИ ====================
     def add_source(self, folder_id: int, source_type: str, value: str, name: str = None) -> int:
@@ -2281,6 +2615,17 @@ class Database:
             cursor.execute("UPDATE scheduled_posts SET status = 'pending', attempts = attempts + 1, "
                            "next_try_at = ?, outcome = ?, unknown_channels = ? WHERE id = ? AND status = 'sending'",
                            (next_try_at, outcome, json.dumps([str(c) for c in unknown_channels]), scheduled_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def defer_slot(self, scheduled_id: int, next_try_at: datetime, outcome: str) -> bool:
+        """sending -> pending до next_try_at, без попытки: слот ничего не
+        отправлял, он ждёт (вердикта ИИ-фильтра). attempts не растёт - для
+        остального кода attempts > 0 значит "пост, возможно, уже в каналах", и
+        запас повторов при сбоях сети остаётся целым."""
+        with self.connect() as conn:
+            cursor = conn.execute("UPDATE scheduled_posts SET status = 'pending', next_try_at = ?, outcome = ? "
+                                  "WHERE id = ? AND status = 'sending'", (next_try_at, outcome, scheduled_id))
             conn.commit()
             return cursor.rowcount == 1
 
@@ -2756,6 +3101,111 @@ class Database:
                 cursor.execute(f"ALTER TABLE posts DROP COLUMN {column}")
             log.info(f"[URGENT] миграция: перенесено незавершённых срочных {moved}, старые поля поста удалены")
         cursor.execute("DROP TABLE IF EXISTS urgent_city_rounds")
+
+    def _migrate_ai_settings(self, cursor):
+        """Настройки ИИ-фильтра в базе (#26, 04.11). Таблицы создаются всегда;
+        перенос настроек из кода (utils/ai_filter_seed.py) - один раз, в
+        пустые таблицы и только для городов, которые есть в базе: на новой
+        установке городов ещё нет, и все они начинают с выключенным фильтром.
+        Слова при переносе нормализуются (utils/filter_settings): "ё" -> "е",
+        повторы убираются, фраза из нескольких слов не переносится (в тексте
+        она не находилась никогда) - что изменилось, пишется в лог."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS ai_regions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                note TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TIMESTAMP,
+                updated_by INTEGER
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS ai_region_words (
+                region_id INTEGER NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('marker', 'exclude')),
+                word TEXT NOT NULL,
+                PRIMARY KEY (region_id, kind, word)
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS folder_ai_settings (
+                folder_id INTEGER PRIMARY KEY,
+                mode TEXT NOT NULL CHECK (mode IN ('off', 'region', 'ad_only')),
+                region_id INTEGER,
+                city TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TIMESTAMP,
+                updated_by INTEGER,
+                CHECK (mode <> 'region' OR (region_id IS NOT NULL AND city <> ''))
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS ai_settings_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TIMESTAMP NOT NULL,
+                by_user INTEGER,
+                target TEXT NOT NULL,
+                action TEXT NOT NULL,
+                old TEXT,
+                new TEXT
+            )
+        """)
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(posts)")}
+        if "ai_model_says" not in columns:
+            # Что ответила модель (реклама, чужой регион) до поправки словами
+            # региона: правка слов пересчитывает по нему вердикт без модели.
+            # У старых отказов - по меткам причины; у старых одобренных не
+            # известно (NULL): поправка словами могла быть, а могла не быть.
+            cursor.execute("ALTER TABLE posts ADD COLUMN ai_model_says TEXT")
+        # Каждый старт, а не только вместе с колонкой: старт, прерванный между
+        # ними, не оставит старые отказы без ответа модели. Новые вердикты
+        # пишут ответ всегда - находятся только старые.
+        cursor.execute("""
+            UPDATE posts SET ai_model_says = CASE
+                WHEN ai_reject_reason LIKE '%реклама:%' AND ai_reject_reason LIKE '%чужой регион:%'
+                    THEN '{MODEL_AD},{MODEL_FOREIGN}'
+                WHEN ai_reject_reason LIKE '%реклама:%' THEN '{MODEL_AD}'
+                WHEN ai_reject_reason LIKE '%чужой регион:%' THEN '{MODEL_FOREIGN}' END
+            WHERE ai_model IS NOT NULL AND ai_model_says IS NULL AND ai_reject_reason IS NOT NULL
+              AND ai_reject_reason <> '' AND (ai_reject_reason LIKE '%реклама:%'
+                                              OR ai_reject_reason LIKE '%чужой регион:%')
+        """.format(MODEL_AD=MODEL_AD, MODEL_FOREIGN=MODEL_FOREIGN))
+        if cursor.execute("SELECT EXISTS (SELECT 1 FROM ai_regions) OR EXISTS (SELECT 1 FROM folder_ai_settings)"
+                          ).fetchone()[0]:
+            return
+        from utils import ai_filter_seed as seed
+        from utils.filter_settings import normalize_phrase, normalize_word
+        now = clock.utc_now()
+        region_ids, changed = {}, []
+        for name, markers, excludes, note in seed.REGIONS:
+            cursor.execute("INSERT INTO ai_regions (name, note, updated_at) VALUES (?, ?, ?)", (name, note, now))
+            region_ids[name] = cursor.lastrowid
+            words = []
+            for raw in markers:
+                word = normalize_word(raw)
+                if " " in word:
+                    changed.append(f"{name}: «{raw}» не перенесено (из нескольких слов не находилось)")
+                    continue
+                if word != raw:
+                    changed.append(f"{name}: «{raw}» -> «{word}»")
+                words.append((AI_MARKER, word))
+            words += [(AI_EXCLUDE, normalize_phrase(p)) for p in excludes]
+            cursor.executemany("INSERT OR IGNORE INTO ai_region_words (region_id, kind, word) VALUES (?, ?, ?)",
+                               [(cursor.lastrowid, k, w) for k, w in words])
+        existing = {r[0] for r in cursor.execute("SELECT id FROM folders")}
+        moved = 0
+        for folder_id, (mode, region, city) in seed.FOLDERS.items():
+            if folder_id not in existing:
+                continue
+            cursor.execute("INSERT INTO folder_ai_settings (folder_id, mode, region_id, city, updated_at) "
+                           "VALUES (?, ?, ?, ?, ?)", (folder_id, mode, region_ids.get(region), city, now))
+            moved += 1
+        cursor.execute("INSERT INTO ai_settings_log (at, target, action, new) VALUES (?, 'all', 'seed', ?)",
+                       (now, json.dumps({"regions": len(region_ids), "cities": moved, "changed": changed},
+                                        ensure_ascii=False)))
+        log.info(f"[AI_SETTINGS] перенос из кода: регионов {len(region_ids)}, городов {moved}; "
+                 f"слова: {'; '.join(changed) or 'без изменений'}")
 
     def _migrate_tg_invite_peers(self, cursor):
         """Канал по приглашению, однажды найденный, читается напрямую, без

@@ -31,6 +31,7 @@ def _cities_kb(folders: list) -> list:
 
 def _city_actions_kb(city_id: int) -> list:
     return build_list_kb([], [
+        btn_callback("ИИ-фильтр",        f"aif|city|{city_id}"),
         btn_callback("✏️ Переименовать", f"edit_city_{city_id}"),
         btn_callback("🗑 Удалить",        f"del_city_{city_id}"),
         btn_back("◀ Назад",              "back_to_cities_main"),

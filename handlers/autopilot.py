@@ -14,6 +14,8 @@ from state import (
 
 log = logging.getLogger(__name__)
 REVIEW_PREVIEW_CHARS = 800   # сколько текста слота видно на экране плана
+NO_FILTER_WARNING = ("В этом городе выключен ИИ-фильтр: посты пойдут в канал без проверки на рекламу "
+                     "и чужой регион. Включить автопилот?")
 # ---------------------------------------------------------------------------
 # Клавиатуры
 # ---------------------------------------------------------------------------
@@ -32,6 +34,8 @@ def _city_text(folder_id: int, fname: str) -> "str | Markup":
     if not s:
         return f"Автопилот — {fname}\n\nНе настроен."
     status     = "Включён" if s['is_enabled'] else "Выключен"
+    from utils.filter_settings import MODE_NAMES
+    ai_mode    = MODE_NAMES[db.ai_city(folder_id)['mode']]
     slots_str  = ", ".join(s['slots']) if s.get('slots') else "не заданы"
     ppd        = s.get('posts_per_day', 5)
     plan_time  = s.get('plan_time', '08:00')
@@ -39,11 +43,12 @@ def _city_text(folder_id: int, fname: str) -> "str | Markup":
     return Markup(
         "<b>Автопилот — {fname}</b>\n\n"
         "Статус: {status}\n"
+        "ИИ-фильтр: {ai_mode}\n"
         "Постов в день: {ppd}\n"
         "Слоты: {slots}\n"
         "Формирование плана: {plan_time} МСК\n"
         "Утренняя сводка: {report_time} МСК"
-    ).format(fname=fname, status=status, ppd=ppd, slots=slots_str, plan_time=plan_time,
+    ).format(fname=fname, status=status, ai_mode=ai_mode, ppd=ppd, slots=slots_str, plan_time=plan_time,
              report_time=report_time)
 
 
@@ -406,6 +411,15 @@ def register(dp: MaxDispatcher) -> None:
         if not s or not s.get('slots'):
             await bot.answer_callback(cb_id, "Сначала задайте слоты")
             return
+        if not db.is_ai_filtered(folder_id) and payload.split("|")[2:3] != ["yes"]:
+            # #26: без фильтра посты идут в канал без проверки (29.09, Воронеж) -
+            # только явным решением.
+            if msg_mid:
+                await bot.edit_message(msg_mid, NO_FILTER_WARNING, attachments=[inline_keyboard([
+                    [btn_callback("Да, включить без фильтра", f"ap_enable|{folder_id}|yes")],
+                    [btn_callback("Отмена", f"ap_city|{folder_id}")]])])
+            await bot.answer_callback(cb_id)
+            return
         db.save_autopilot_settings(folder_id, is_enabled=1)
         folder = db.get_folder_by_id(folder_id)
         fname  = folder['name'] if folder else f"Город #{folder_id}"
@@ -727,13 +741,12 @@ def register(dp: MaxDispatcher) -> None:
         seen_post_id = (int(parts[5]) if len(parts) > 5 and parts[5].isdigit()
                         else (db.get_scheduled_by_id(scheduled_id) or {}).get('post_id'))
         candidates   = db.get_posts_for_replacement(folder_id, limit=100)
-        from utils.ai_filter import classify_post, ENABLED_FOLDER_IDS
+        from utils.ai_filter import classify_post
         replacement  = None
         no_verdict   = False
         checking     = False      # модель зовётся - экран уже показывает "⏳"
-        if folder_id in ENABLED_FOLDER_IDS:
-            folder = db.get_folder_by_id(folder_id)
-            folder_name = folder['name'] if folder else ''
+        filter_settings = db.ai_settings(folder_id)
+        if filter_settings:
             # get_posts_for_replacement отдаёт свежих проверенных (ai_model заполнен)
             # первыми, самые новые впереди - в обычном случае первый же кандидат
             # такой, обращения к модели не будет. Проверенные кончились - самый
@@ -750,16 +763,19 @@ def register(dp: MaxDispatcher) -> None:
                 if not checking:
                     checking = True
                     await press.progress(bot, "Ищу замену: проверяю пост…")
-                result = await classify_post(c['text'], folder_id=folder_id, city=folder_name, source="замена", post_id=c['id'])
+                result = await classify_post(c['text'], settings=filter_settings, source="замена", post_id=c['id'])
                 if not result.get('model'):
                     no_verdict = True
                     log.warning(f"[AI-фильтр] пост {c['id']}: вердикта нет, на замену не ставится")
                     break
-                db.set_ai_model(c['id'], result['model'])
-                if result['passed']:
+                from scheduler.ai_settings import record_verdict
+                passed = record_verdict(c['id'], filter_settings, result)
+                if passed is None:
+                    no_verdict = True           # настройки города поменялись во время проверки
+                    break
+                if passed:
                     replacement = c
                     break
-                db.set_ai_reject_reason(c['id'], result['reason'])
             # 13.10: пул города убывает - доливка восполнит его раньше очереди.
             # После выбора замены, чтобы доливка не взяла тот же пост, который
             # здесь проверялся на лету.

@@ -21,6 +21,7 @@ sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 from database import db  # noqa: E402
 from scheduler import autopilot_jobs as aj  # noqa: E402
 from utils import ai_filter as af  # noqa: E402
+from filter_fixtures import settings as S  # noqa: E402
 
 HARD, EASY, OTHER = 1, 4, 3          # folder ids with the AI filter on
 
@@ -31,13 +32,14 @@ def model(monkeypatch):
     Records each call as (folder_id, source, background)."""
     state = {"calls": [], "down": False}
 
-    async def fake_classify(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def fake_classify(text, *, settings, source="", post_id=None, background=False):
+        folder_id = settings.folder_id
         state["calls"].append((folder_id, source, background))
         if state["down"]:
             return {"passed": True, "reason": ""}                # fail open, no verdict
         if folder_id == HARD:
-            return {"passed": False, "reason": "чужой регион: тест", "model": "m"}
-        return {"passed": True, "reason": "ок", "model": "m"}
+            return {"passed": False, "reason": "чужой регион: тест", "model": "m", "says": ("region",)}
+        return {"passed": True, "reason": "ок", "model": "m", "says": ()}
 
     monkeypatch.setattr(aj, "classify_post", fake_classify)
     monkeypatch.setattr(aj, "_pool_cursor", None)
@@ -197,8 +199,8 @@ def test_model_checks_are_timed_for_the_line(monkeypatch):
         return {"ad_reason": "-", "is_ad": False, "region_reason": "-", "is_wrong_region": False}, af.MODEL
     monkeypatch.setattr(af, "_enqueue", fake_enqueue)
     monkeypatch.setattr(af, "_latency", {"count": 0, "seconds": 0.0})
-    asyncio.run(af.classify_post("Пост", folder_id=4, city="Челябинск"))
-    asyncio.run(af.classify_post("Пост", folder_id=4, city="Челябинск"))
+    asyncio.run(af.classify_post("Пост", settings=S(4)))
+    asyncio.run(af.classify_post("Пост", settings=S(4)))
     count, seconds = af.take_latency()
     assert count == 2 and seconds >= 0
     assert af.take_latency() == (0, 0.0)

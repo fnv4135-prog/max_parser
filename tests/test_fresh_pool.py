@@ -43,13 +43,14 @@ def model(monkeypatch):
     Records (folder_id, post_id, source) of each call."""
     state = {"calls": [], "down": False, "reject": set()}
 
-    async def fake_classify(text, *, folder_id, city="", source="", post_id=None, background=False):
+    async def fake_classify(text, *, settings, source="", post_id=None, background=False):
+        folder_id = settings.folder_id
         state["calls"].append((folder_id, post_id, source))
         if state["down"]:
             return {"passed": True, "reason": ""}                 # fail open, no verdict
         if folder_id in state["reject"]:
-            return {"passed": False, "reason": "реклама: тест", "model": "m"}
-        return {"passed": True, "reason": "ок", "model": "m"}
+            return {"passed": False, "reason": "реклама: тест", "model": "m", "says": ("ad",)}
+        return {"passed": True, "reason": "ок", "model": "m", "says": ()}
 
     monkeypatch.setattr(aj, "classify_post", fake_classify)
     monkeypatch.setattr(af, "classify_post", fake_classify)       # "Заменить" imports it at the call
@@ -281,8 +282,9 @@ def test_refill_skips_a_post_replace_has_just_checked(model, monkeypatch):
         result = await real(text, **kw)
         if len(model["calls"]) == 1:
             db.set_ai_model(ids[1], "m")                      # checked by "Заменить"
+            db.set_ai_model(ids[2], "m")                      # checked by "Заменить" and put into the plan
             db.add_scheduled_post(post_id=ids[2], channel_ids=["-501"], scheduled_at=datetime(2030, 1, 1),
-                                  text="t", folder_id=CHELYABINSK)   # put into the plan
+                                  text="t", folder_id=CHELYABINSK)
         return result
 
     monkeypatch.setattr(aj, "classify_post", replace_meanwhile)
@@ -296,7 +298,7 @@ def test_refill_does_not_overwrite_the_verdict_of_a_post_replace_took_meanwhile(
     (here: rejected) must not land on a post that is already in the plan."""
     model["reject"].add(CHELYABINSK)
     setup_city(CHELYABINSK, "Челябинск")
-    pid = post(CHELYABINSK, "x", 1)
+    pid = post(CHELYABINSK, "x", 1)                          # the first verdict wins: save_ai_verdict
     real = aj.classify_post
 
     async def replace_while_queued(text, **kw):
@@ -351,3 +353,16 @@ def test_pool_line_shows_checks_out_of_turn(model):
     asyncio.run(aj.refill_round())
     line = aj.ai_pool_line()
     assert "4 Челябинск 2/2 +2 first=2 rej=0 wait=3;" in line
+
+
+def test_a_planned_post_without_a_verdict_is_checked_first(model):
+    """A settings change reset the verdict of a planned post: the refill checks
+    it before the pool, the nearest slot first - without a verdict it would
+    not go out."""
+    setup_city(CHELYABINSK, "Челябинск")
+    pool = [post(CHELYABINSK, f"n{i}", 1 + i / 10) for i in range(2)]
+    later, sooner = post(CHELYABINSK, "p1", 30), post(CHELYABINSK, "p2", 30)    # old: out of the pool window
+    for pid, at in ((later, datetime(2030, 1, 1, 12)), (sooner, datetime(2030, 1, 1, 9))):
+        db.add_scheduled_post(post_id=pid, channel_ids=["-501"], scheduled_at=at, text="t", folder_id=CHELYABINSK)
+    asyncio.run(aj.refill_round())
+    assert [c[1] for c in model["calls"]][:3] == [sooner, later, pool[0]]       # POOL_BATCH = 3
