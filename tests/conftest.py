@@ -59,13 +59,18 @@ def clean_state_and_db():
         urgent._hour.clear()
         import asyncio
         urgent._publish_all_lock = asyncio.Lock()    # a lock is bound to the loop of the test that waited on it
+    owner = sys.modules.get("scheduler.owner_report")
+    if owner is not None:                    # signals caught from the log, not yet in the base
+        owner._pending.clear()
+        import asyncio
+        owner._lock = asyncio.Lock()
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
                   "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers",
                   "urgent_posts", "urgent_cities", "urgent_admins", "urgent_words",
                   "ai_regions", "ai_region_words", "folder_ai_settings", "ai_settings_log",
                   "rejected_posts", "post_fingerprints", "plan_state",
-                  "bot_messages", "autopilot_summary_messages"):
+                  "bot_messages", "autopilot_summary_messages", "owner_alerts", "monitor_state"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
     from filter_fixtures import copy_seed_into

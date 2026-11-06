@@ -134,7 +134,7 @@ CITIES_TEXT = Markup("<b>Срочные: города</b>\n\nОтметьте г
 def _cities_kb() -> list:
     folders = _urgent_folders()
     items = [(f['id'], short_city_name(f['name'])) for f in folders]
-    return pick_kb(items, _enabled(folders), "urg_cty", [[btn_callback("Готово", "urg_settings")]], CITY_COLUMNS)
+    return pick_kb(items, _enabled(folders), "urg_cty", [[btn_callback("Готово", "urg_settings"), btn_callback("Главное меню", "back_to_main_menu")]], CITY_COLUMNS)
 
 
 # --- срочная -----------------------------------------------------------------------

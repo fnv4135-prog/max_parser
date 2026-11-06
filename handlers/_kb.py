@@ -171,7 +171,7 @@ def post_preview_kb(post_id: int, prev_id: int = None, next_id: int = None) -> l
     if next_id:
         nav.append(btn_callback("След. ▶", f"post|{next_id}"))
     rows.append(nav)
-    rows.append([btn_callback("❌ Отмена", f"cancel_publish|{pid}")])
+    rows.append([btn_callback("◀ Главное меню", "cancel_posts")])        # «К списку» - выше
     return rows
 
 
@@ -371,5 +371,6 @@ async def open_menu(bot, update: Update, user_id: int,
 
 
 def post_restart_kb() -> list:
-    """Кнопка для выхода из тупика — перезапуск /posts."""
-    return [[btn_callback("📰 Открыть /posts", "restart_posts")]]
+    """Выход из пустого списка постов: /posts заново или главное меню."""
+    return [[btn_callback("📰 Открыть /posts", "restart_posts")],
+            [btn_callback("◀ Главное меню", "back_to_main_menu")]]

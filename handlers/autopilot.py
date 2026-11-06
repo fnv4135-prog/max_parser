@@ -70,7 +70,7 @@ def _city_kb(folder_id: int) -> list:
         [btn_callback(f"Время сводки: {report_time}",       f"ap_set_report_time|{folder_id}")],
         [btn_callback("Посты на сегодня",                   f"ap_plan|{folder_id}")],
         [btn_callback("Пересформировать план",               f"ap_rebuild|{folder_id}")],
-        [btn_callback("Назад",                              "ap_back_to_cities")],
+        [btn_callback("Назад", "ap_back_to_cities"), btn_callback("Главное меню", "back_to_main_menu")],
     ]
 
 
@@ -89,6 +89,7 @@ def _slots_kb(folder_id: int, selected: list) -> list:
     rows.append([
         btn_callback("Сохранить", f"ap_slots_save|{folder_id}"),
         btn_callback("Назад",     f"ap_city|{folder_id}"),
+        btn_callback("Главное меню", "back_to_main_menu"),
     ])
     return rows
 
@@ -103,7 +104,7 @@ def _ppd_kb(folder_id: int) -> list:
             row = []
     if row:
         rows.append(row)
-    rows.append([btn_callback("Назад", f"ap_city|{folder_id}")])
+    rows.append([btn_callback("Назад", f"ap_city|{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")])
     return rows
 
 
@@ -118,7 +119,7 @@ def _time_kb(folder_id: int, cb_prefix: str) -> list:
             row = []
     if row:
         rows.append(row)
-    rows.append([btn_callback("Назад", f"ap_city|{folder_id}")])
+    rows.append([btn_callback("Назад", f"ap_city|{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")])
     return rows
 
 
@@ -384,11 +385,10 @@ def register(dp: MaxDispatcher) -> None:
     async def cmd_autopilot(update: Update, bot) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        chat_id = update.chat_id or user_id
         clear_state(user_id)
         folders = db.get_folders()
         if not folders:
-            await bot.send_message(chat_id=chat_id, text="Нет городов.")
+            await open_menu(bot, update, user_id, "Нет городов.", [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
             return
         await open_menu(bot, update, user_id, Markup("<b>Автопилот</b>\n\nВыберите город:"), _cities_kb(folders))
 
@@ -706,7 +706,7 @@ def register(dp: MaxDispatcher) -> None:
         kb = [
             [btn_callback(f"Сегодня {today_label} ({today_count})", f"{cb_prefix}_review|{folder_id}|{today_str}|0")],
             [btn_callback(f"Завтра {tomorrow_label} ({tomorrow_count})", f"{cb_prefix}_review|{folder_id}|{tomorrow_str}|0")],
-            [btn_callback("Назад", _back_target(cb_prefix, folder_id))],
+            [btn_callback("Назад", _back_target(cb_prefix, folder_id)), btn_callback("Главное меню", "back_to_main_menu")],
         ]
         if msg_mid:
             try:
@@ -1074,10 +1074,9 @@ def register(dp: MaxDispatcher) -> None:
     async def cmd_today(update: Update, bot) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        chat_id = update.chat_id or user_id
         kb = _today_cities_kb()
         if kb is None:
-            await bot.send_message(chat_id=chat_id, text="Нет городов с включённым автопилотом.")
+            await open_menu(bot, update, user_id, "Нет городов с включённым автопилотом.", [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
             return
         await open_menu(bot, update, user_id, "Выберите город для просмотра плана:", kb)
 
@@ -1109,7 +1108,8 @@ def register(dp: MaxDispatcher) -> None:
 
         if not _slot_waiting(scheduled_id):
             # Пока админ писал текст, пост ушёл в канал: правка ни на что не повлияет.
-            await bot.send_message(chat_id=chat_id, text=f"{SLOT_GONE}. Правка не применена.")
+            await bot.send_message(chat_id=chat_id, text=f"{SLOT_GONE}. Правка не применена.",
+                                   attachments=[inline_keyboard([[btn_callback("◀ Главное меню", "back_to_main_menu")]])])
         else:
             try:
                 db.update_scheduled_text(scheduled_id, text, dump_markup(markup))

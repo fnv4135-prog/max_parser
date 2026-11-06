@@ -9,14 +9,14 @@
   канала напрямую. Бот должен быть добавлен в канал как администратор.
 """
 import logging
-from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard
+from handlers._kb import (is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb,
+                          with_note)
 from database import db
 from state import (
     ChannelStates, set_state, clear_state, in_state,
     user_target_folder, user_editing_channel,
 )
-from utils.delete_utils import delete_message_later
 from utils.message_text import admin_html, signature_too_long
 
 log = logging.getLogger(__name__)
@@ -25,7 +25,8 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _folders_kb(folders: list, cb_prefix: str, cancel_payload: str) -> list:
-    return city_kb([city_button(f, f"{cb_prefix}{f['id']}") for f in folders], [btn_cancel(cancel_payload)])
+    return city_kb([city_button(f, f"{cb_prefix}{f['id']}") for f in folders],
+                   [btn_callback("◀ Главное меню", cancel_payload)])      # этот выход ведёт в главное меню
 
 
 def _channels_list_kb(channels: list, folder_id: int) -> list:
@@ -39,6 +40,7 @@ def _channels_list_kb(channels: list, folder_id: int) -> list:
     extra = [
         btn_callback("➕ Добавить канал", f"addch_city_{folder_id}"),
         btn_back("◀ Назад", "back_to_cities_channels"),
+        btn_callback("◀ Главное меню", "back_to_main_menu"),
     ]
     return build_list_kb(items, extra)
 
@@ -48,6 +50,7 @@ def _ch_action_kb(ch_id: int, folder_id: int) -> list:
         btn_callback("✏️ Изменить подпись", f"ch_sig_{ch_id}"),
         btn_callback("🗑 Удалить канал",     f"ch_del_{ch_id}"),
         btn_back("◀ Назад",                f"ch_list_{folder_id}"),
+        btn_callback("◀ Главное меню", "back_to_main_menu"),
     ])
 
 
@@ -68,6 +71,28 @@ def _confirm_del_ch_kb(ch_db_id: int, folder_id: int) -> list:
 def _get_channel_row(channel_db_id: int) -> dict:
     """Строка канала по id записи."""
     return db.get_publish_channel(channel_db_id)
+
+
+def _list_screen(folder_id: int, note: str | None = None) -> tuple:
+    """Каналы города; note - итог действия первой строкой (07.11: после
+    действия - экран, откуда пришли, а не сообщение без кнопок)."""
+    channels = db.get_publish_channels_by_folder(folder_id)
+    folder = db.get_folder_by_id(folder_id) or {"name": f"#{folder_id}"}
+    text = (f"📢 Каналы для публикации в городе «{folder['name']}»:" if channels else
+            f"📭 В городе «{folder['name']}» нет каналов.\n\nНажмите «➕ Добавить канал»:")
+    return with_note(note, text), _channels_list_kb(channels, folder_id)
+
+
+def _channel_screen(ch_db_id: int, note: str | None = None) -> tuple:
+    ch = _get_channel_row(ch_db_id)
+    if not ch:
+        return with_note(note, "Канал не найден."), [[btn_callback("◀ Главное меню", "back_to_main_menu")]]
+    folder = db.get_folder_by_id(ch['folder_id']) or {"name": "?"}
+    signature = ch.get('signature')
+    sig_text = Markup(signature) if signature else "❌ не задана"     # stored as HTML (#28)
+    text = Markup("📢 Канал: {}\n👤 Username: {}\n🏙 Город: {}\n\n📝 Подпись:\n{}").format(
+        ch['channel_name'], ch.get('channel_username', ''), folder['name'], sig_text)
+    return with_note(note, text), _ch_action_kb(ch_db_id, ch['folder_id'])
 
 
 # ---------------------------------------------------------------------------
@@ -227,19 +252,13 @@ def register(dp: MaxDispatcher) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id = update.callback_id
         payload = update.callback_data or ""
         ch_db_id = int(payload.split("_")[2])
 
         clear_state(user_id)
         user_editing_channel.pop(user_id, None)
         db.update_publish_channel_signature(ch_db_id, None)
-
-        msg_mid = update.message_id
-        if msg_mid:
-            try: await bot.edit_message(msg_mid, "✅ Подпись очищена.")
-            except Exception: pass
-        await bot.answer_callback(cb_id)
+        await open_menu(bot, update, user_id, *_channel_screen(ch_db_id, "✅ Подпись очищена."))
 
     # ------------------------------------------------------------------
     # Отмена редактирования подписи
@@ -250,8 +269,11 @@ def register(dp: MaxDispatcher) -> None:
         if not user_id or not is_admin(user_id):
             return
         clear_state(user_id)
-        user_editing_channel.pop(user_id, None)
-        await show_main(bot, update, user_id)
+        ch_db_id = user_editing_channel.pop(user_id, None)
+        if ch_db_id and str(ch_db_id).isdigit() and _get_channel_row(int(ch_db_id)):
+            await open_menu(bot, update, user_id, *_channel_screen(int(ch_db_id)))      # обратно к каналу
+        else:
+            await show_main(bot, update, user_id)
 
     # ------------------------------------------------------------------
     # Удалить канал — подтверждение
@@ -293,13 +315,13 @@ def register(dp: MaxDispatcher) -> None:
         payload = update.callback_data or ""
         ch_db_id = int(payload.split("_")[3])
 
+        ch = _get_channel_row(ch_db_id)
         db.delete_publish_channel(ch_db_id)
-
-        msg_mid = update.message_id
-        if msg_mid:
-            try: await bot.edit_message(msg_mid, "✅ Канал удалён.")
-            except Exception: pass
-        await bot.answer_callback(cb_id)
+        if ch:
+            await open_menu(bot, update, user_id, *_list_screen(ch['folder_id'], "✅ Канал удалён."))
+        else:
+            await bot.answer_callback(cb_id, "Канал уже удалён")
+            await show_main(bot, update, user_id)
 
     # ------------------------------------------------------------------
     # Закрыть список каналов
@@ -391,7 +413,8 @@ def register(dp: MaxDispatcher) -> None:
 
             problem = signature_too_long(signature)
             if problem:                      # state is kept: the admin sends a shorter one
-                await bot.send_message(chat_id=chat_id, text=problem)
+                await bot.send_message(chat_id=chat_id, text=problem,
+                                       attachments=[inline_keyboard([[btn_cancel("cancel_signature")]])])
                 return True
 
             ch_db_id_str = user_editing_channel.pop(user_id, None)
@@ -400,14 +423,12 @@ def register(dp: MaxDispatcher) -> None:
             if ch_db_id_str:
                 db.update_publish_channel_signature(int(ch_db_id_str), signature)
 
-            # Подпись целиком, как в канале: обрезка HTML ломала бы теги (#28).
-            resp = await bot.send_message(
-                chat_id=chat_id,
-                text=Markup("✅ Подпись сохранена!\n\n📝 ") + signature,
-            )
-            confirm_mid = message_id_of(resp)
-            if confirm_mid:
-                delete_message_later(bot, confirm_mid, delay=15)
+            # Итог - на экране канала, подпись там целиком, как в канале: обрезка
+            # HTML ломала бы теги (#28). Раньше - сообщение, пропадавшее через 15 с.
+            if ch_db_id_str:
+                await open_menu(bot, update, user_id, *_channel_screen(int(ch_db_id_str), "✅ Подпись сохранена."))
+            else:
+                await show_main(bot, update, user_id)
             return True
 
         # FSM: ввод chat_id нового канала
@@ -421,6 +442,7 @@ def register(dp: MaxDispatcher) -> None:
                 await bot.send_message(
                     chat_id=chat_id,
                     text=Markup("❌ Введите числовой chat_id канала.\n\nПример: <code>-1002501421021</code>"),
+                    attachments=[inline_keyboard([[btn_cancel("cancel_add_channel")]])],
                 )
                 return True
 
@@ -443,19 +465,8 @@ def register(dp: MaxDispatcher) -> None:
                 channel_username=channel_id,
                 signature=None,
             )
-            folder = db.get_folder_by_id(folder_id)
-
-            resp = await bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"✅ Канал добавлен!\n\n"
-                    f"📢 ID: {channel_id}\n"
-                    f"📛 Название: {channel_name}\n"
-                    f"🏙 Город: {folder['name']}\n\n"
-                    f"💡 Настройте подпись через /channels"
-                ),
-            )
-            confirm_mid = message_id_of(resp)
-            if confirm_mid:
-                delete_message_later(bot, confirm_mid, delay=15)
+            # Итог - на списке каналов города, там же «Изменить подпись» (07.11).
+            await open_menu(bot, update, user_id, *_list_screen(
+                folder_id, f"✅ Канал добавлен: {channel_name} (ID {channel_id})."))
+            return True
         return None  # не наше состояние

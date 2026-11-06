@@ -58,6 +58,7 @@ def _channels_kb(channels: list, selected: set, post_id: int) -> list:
     extra = [
         btn_callback("✅ Готово",  f"pub_ch_done|{post_id}"),
         btn_callback("❌ Отмена", f"cancel_publish|{post_id}"),
+        btn_callback("◀ Главное меню", "cancel_posts"),
     ]
     return build_list_kb(items, extra)
 
@@ -115,13 +116,15 @@ def register(dp: MaxDispatcher) -> None:
         folders = db.get_folders()
         if not folders:
             if msg_mid:
-                try: await bot.edit_message(msg_mid, "📭 Нет добавленных городов. Создайте город через /cities.")
+                try: await bot.edit_message(msg_mid, "📭 Нет добавленных городов. Создайте город через /cities.",
+                                            attachments=[inline_keyboard([[btn_callback("◀ Главное меню", "back_to_main_menu")]])])
                 except Exception: pass
             await bot.answer_callback(cb_id)
             return
 
         items = [city_button(f, f"pub_city|{f['id']}|{post['id']}") for f in folders]
-        kb    = city_kb(items, [btn_callback("❌ Отмена", f"cancel_publish|{post['id']}")])
+        kb    = city_kb(items, [btn_callback("❌ Отмена", f"cancel_publish|{post['id']}"),
+                                btn_callback("◀ Главное меню", "cancel_posts")])
 
         if msg_mid:
             try:

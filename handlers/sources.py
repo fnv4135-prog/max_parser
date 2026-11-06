@@ -12,13 +12,13 @@ import logging
 import aiohttp
 import ssl
 from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb
+from handlers._kb import (is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb,
+                          set_screen, with_note)
 from database import db
 from state import (
     SourceStates, set_state, clear_state, in_state,
     user_target_folder, user_source_type,
 )
-from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
 _TYPE_ICONS = {"vk": "📘 VK", "telegram": "✈️ TG", "rss": "📰 RSS"}
@@ -85,7 +85,8 @@ async def _validate_rss_url(url: str) -> tuple:
 # ---------------------------------------------------------------------------
 
 def _folders_kb(folders: list, cb_prefix: str, cancel_payload: str) -> list:
-    return city_kb([city_button(f, f"{cb_prefix}{f['id']}") for f in folders], [btn_cancel(cancel_payload)])
+    return city_kb([city_button(f, f"{cb_prefix}{f['id']}") for f in folders],
+                   [btn_callback("◀ Главное меню", cancel_payload)])      # этот выход ведёт в главное меню
 
 
 def _sources_list_kb(sources: list, folder_id: int,
@@ -127,7 +128,7 @@ def _sources_list_kb(sources: list, folder_id: int,
 
     # Управление
     rows.append([btn_callback("➕ Добавить источник", f"addsrc_city_{folder_id}")])
-    rows.append([btn_back("◀ Назад к городам", "back_to_cities_sources")])
+    rows.append([btn_back("◀ Назад к городам", "back_to_cities_sources"), btn_callback("◀ Главное меню", "back_to_main_menu")])
 
     return rows
 
@@ -145,6 +146,7 @@ def _src_action_kb(source_id: int, folder_id: int) -> list:
     return build_list_kb([], [
         btn_callback("🗑 Удалить источник", f"del_source_{source_id}"),
         btn_back("◀ Назад",               f"src_list_{folder_id}"),
+        btn_callback("◀ Главное меню", "back_to_main_menu"),
     ])
 
 
@@ -181,6 +183,29 @@ def _sources_text(folder: dict, sources: list, type_filter: str, page: int) -> s
     return (f"📡 Источники «{folder['name']}» ({stats})\n"
             f"Показано: {type_filter if type_filter != 'all' else 'все'}, "
             f"{total} из {total_all}{page_info}")
+
+
+def _list_screen(folder_id: int, note: str | None = None) -> tuple:
+    """Источники города, итог действия - первой строкой (07.11)."""
+    sources = db.get_sources_by_folder(folder_id)
+    folder = db.get_folder_by_id(folder_id) or {"name": f"#{folder_id}"}
+    return with_note(note, _sources_text(folder, sources, 'all', 0)), _sources_list_kb(sources, folder_id)
+
+
+async def _finish(bot, update: Update, user_id: int, wait_mid, text, kb, mark=None) -> None:
+    """Итог ввода: в сообщение «⏳ Проверяю…», если оно есть (оно и становится
+    экраном, если админ за время проверки ничего не нажимал и не писал),
+    иначе новым экраном внизу чата."""
+    if wait_mid:
+        from max_api.dispatcher import activity
+        try:
+            await bot.edit_message(wait_mid, text, attachments=[inline_keyboard(kb)])
+            if activity(user_id) == mark:
+                await set_screen(bot, user_id, wait_mid)
+            return
+        except Exception as e:
+            log.warning(f"[SRC] итог не встал в «Проверяю»: {type(e).__name__}: {e}")
+    await open_menu(bot, update, user_id, text, kb)
 
 
 # ---------------------------------------------------------------------------
@@ -576,10 +601,12 @@ def register(dp: MaxDispatcher) -> None:
         value = update.text.strip()
         chat_id = update.chat_id or user_id
 
+        cancel = [[btn_cancel("cancel_add_source")]]
         if not value:
             await bot.send_message(
                 chat_id=chat_id,
-                text="❌ Значение не может быть пустым. Попробуйте ещё раз:"
+                text="❌ Значение не может быть пустым. Попробуйте ещё раз:",
+                attachments=[inline_keyboard(cancel)],
             )
             return True
 
@@ -591,7 +618,8 @@ def register(dp: MaxDispatcher) -> None:
         # user_target_folder общий со сценарием каналов), запись в базу упала бы
         # на NOT NULL и оставила бы базу заблокированной на запись (#42).
         if folder_id is None or source_type is None:
-            await bot.send_message(chat_id=chat_id, text="⚠️ Данные потеряны. Начните заново через /add_source")
+            await open_menu(bot, update, user_id, "⚠️ Данные потеряны. Начните заново через /add_source",
+                            [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
             return True
 
         # Нормализация RSS
@@ -604,37 +632,37 @@ def register(dp: MaxDispatcher) -> None:
             # Лимит 10 RSS на город
             rss_count = db.get_rss_sources_count(folder_id)
             if rss_count >= 10:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text="❌ Достигнут лимит RSS источников (10) для этого города.",
-                )
+                await open_menu(bot, update, user_id,
+                                *_list_screen(folder_id, "❌ Достигнут лимит RSS источников (10) для этого города."))
                 return True
 
-            # Валидация RSS
+            # Валидация RSS: «⏳ Проверяю…» потом становится итоговым экраном (07.11)
+            from max_api.dispatcher import activity
+            from state import get_state
+            mark = activity(user_id)
             wait_msg = await bot.send_message(chat_id=chat_id, text="⏳ Проверяю RSS ленту...")
             wait_mid = message_id_of(wait_msg)
             ok, err = await _validate_rss_url(value)
-            if wait_mid:
-                try: await bot.delete_message(wait_mid)
-                except Exception: pass
             if not ok:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=f"❌ Не удалось подключиться к RSS ленте:\n{err}\n\nПроверьте ссылку и попробуйте снова.",
-                )
+                # Ввод ждёт исправленную ссылку, «Отмена» - выход. Админ за время
+                # проверки начал другой ввод - его не перебиваем.
+                if get_state(user_id) is None and activity(user_id) == mark:
+                    user_target_folder[user_id] = folder_id
+                    user_source_type[user_id] = source_type
+                    set_state(user_id, SourceStates.waiting_value)
+                await _finish(bot, update, user_id, wait_mid,
+                              f"❌ Не удалось подключиться к RSS ленте:\n{err}\n\nПроверьте ссылку и пришлите снова.",
+                              cancel, mark)
                 return True
+        else:
+            wait_mid = mark = None
 
         db.add_source(folder_id, source_type, value, value)
-        folder = db.get_folder_by_id(folder_id)
         type_name = _TYPE_NAMES.get(source_type, source_type)
         icon = _TYPE_ICONS.get(source_type, '')
-
-        resp = await bot.send_message(
-            chat_id=chat_id,
-            text=Markup("✅ <b>Источник добавлен!</b>\n\n{} Тип: {}\n📁 Город: {}\n🔗 {}").format(
-                icon, type_name, folder['name'], value),
-        )
-        confirm_mid = message_id_of(resp)
-        if confirm_mid:
-            delete_message_later(bot, confirm_mid, delay=15)
+        # Итог - на списке источников города (раньше - сообщение без кнопок,
+        # пропадавшее через 15 с).
+        await _finish(bot, update, user_id, wait_mid,
+                      *_list_screen(folder_id, f"✅ Источник добавлен: {icon} {value}" if icon
+                                    else f"✅ Источник добавлен ({type_name}): {value}"), mark=mark)
         return True

@@ -181,7 +181,8 @@ def test_channel_signature_keeps_the_admins_formatting(admin):
     admin.say(text, markup=markup)
     expected = f'<a href="{JOIN}"><u>{text}</u></a>'
     assert db.get_publish_channel(channel)["signature"] == expected
-    assert admin.bot.calls[-1][2] == f"✅ Подпись сохранена!\n\n📝 {expected}"   # whole, as in the channel
+    shown = admin.bot.calls[-1][2]                     # the channel's screen, the result on top (07.11)
+    assert shown.startswith("✅ Подпись сохранена.") and shown.endswith(f"📝 Подпись:\n{expected}")   # whole
 
 
 def test_post_signature_keeps_links_and_formatting(admin):

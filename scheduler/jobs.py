@@ -21,6 +21,7 @@ from datetime import UTC, datetime as _dt, time as _time, timedelta as _td
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot_instance import get_bot
+from scheduler import owner_report
 from config import MAX_POSTS_PER_SOURCE, MEDIA_PATH, MEDIA_PATH_VK, MEDIA_PATH_TG
 from database import db
 from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
@@ -682,6 +683,9 @@ async def preload_media() -> None:
 
 def setup_scheduler() -> None:
     _start = clock.utc_now() + _td(minutes=30)
+    # Мониторинг владельца (#16): сигналы из лога ловятся с этого момента, в
+    # том числе «Планировщик запущен» ниже.
+    owner_report.install()
     scheduler.add_job(parse_vk_and_save,       'cron', minute=30, id='parse_vk',  max_instances=1, misfire_grace_time=300)
     scheduler.add_job(parse_telegram_and_save, 'cron', minute=30, id='parse_tg', max_instances=1, misfire_grace_time=300)
     # 14.08: временно отключено по решению заказчика - парсинг RSS не запускаем
@@ -704,6 +708,14 @@ def setup_scheduler() -> None:
                       max_instances=1, misfire_grace_time=600)
     scheduler.add_job(preload_media, 'interval', seconds=media_preload.PASS_SECONDS, id='media_preload',
                       max_instances=1, misfire_grace_time=300)
+    # Мониторинг владельца (#16, 07.11): сигналы раз в минуту, сводка в 09:00
+    # Владивостока (23:00 UTC), проверка плана на завтра в 20:00 МСК (17:00 UTC).
+    scheduler.add_job(owner_report.tick,       'interval', seconds=60, id='owner_tick', max_instances=1,
+                      misfire_grace_time=60)
+    scheduler.add_job(owner_report.daily,      'cron', hour=23, minute=0, id='owner_daily', max_instances=1,
+                      misfire_grace_time=3600)
+    scheduler.add_job(owner_report.check_tomorrow_plan, 'cron', hour=17, minute=0, id='owner_plan_check',
+                      max_instances=1, misfire_grace_time=3600)
     scheduler.start()
     # Доливка пула ИИ - постоянная задача-очередь, а не задача по расписанию
     # (#23): круги идут подряд, пока есть работа. Ссылка держится в модуле,

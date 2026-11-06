@@ -45,7 +45,6 @@ from state import (
     user_preview_msg_ids,
 )
 from utils import clock
-from utils.delete_utils import delete_message_later
 from utils.message_text import (admin_html, admin_text, dump_markup, render, signature_preview,
                                 signature_too_long)
 
@@ -150,14 +149,18 @@ def register(dp: MaxDispatcher) -> None:
         text, markup = admin_text(update)
         chat_id = update.chat_id or user_id
 
+        post = user_current_post.get(user_id)
         if not text:
-            await bot.send_message(chat_id=chat_id, text="❌ Текст не может быть пустым. Попробуйте ещё раз:")
+            cancel = [[btn_callback("❌ Отмена", f"cancel_edit_text|{post['id']}")]] if post else [
+                [btn_callback("◀ Главное меню", "back_to_main_menu")]]
+            await bot.send_message(chat_id=chat_id, text="❌ Текст не может быть пустым. Попробуйте ещё раз:",
+                                   attachments=[inline_keyboard(cancel)])
             return True
 
-        post = user_current_post.get(user_id)
         if not post:
             clear_state(user_id)
-            await bot.send_message(chat_id=chat_id, text="❌ Пост не найден в памяти. Начните заново через /posts.")
+            await bot.send_message(chat_id=chat_id, text="❌ Пост не найден в памяти. Начните заново через /posts.",
+                                   attachments=[inline_keyboard([[btn_callback("◀ Главное меню", "back_to_main_menu")]])])
             return True
 
         clear_state(user_id)
@@ -256,16 +259,21 @@ def register(dp: MaxDispatcher) -> None:
 
         text    = update.text.strip()
         chat_id = update.chat_id or user_id
+        waiting_post = user_pending_schedule.get(user_id, {}).get('post_id')
+        cancel = [inline_keyboard([[btn_callback("❌ Отмена", f"cancel_schedule|{waiting_post}")]] if waiting_post
+                                  else [[btn_callback("◀ Главное меню", "back_to_main_menu")]])]
 
         try:
             scheduled_msk = datetime.strptime(text, "%Y-%m-%d %H:%M")
         except ValueError:
             await bot.send_message(chat_id=chat_id,
-                                   text=Markup("❌ Неверный формат. Используйте: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\nПример: <code>2026-05-01 15:30</code>"))
+                                   text=Markup("❌ Неверный формат. Используйте: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\nПример: <code>2026-05-01 15:30</code>"),
+                                   attachments=cancel)
             return True
 
         if scheduled_msk <= clock.msk_now():
-            await bot.send_message(chat_id=chat_id, text="❌ Дата и время должны быть в будущем. Попробуйте ещё раз:")
+            await bot.send_message(chat_id=chat_id, text="❌ Дата и время должны быть в будущем. Попробуйте ещё раз:",
+                                   attachments=cancel)
             return True
 
         scheduled_utc = clock.msk_to_utc(scheduled_msk)
@@ -276,14 +284,16 @@ def register(dp: MaxDispatcher) -> None:
         channel_ids = pending.get('channel_ids', [])
 
         if not post_id or not channel_ids:
-            await bot.send_message(chat_id=chat_id, text="❌ Ошибка: данные поста потеряны. Начните заново через /posts.")
+            await bot.send_message(chat_id=chat_id, text="❌ Ошибка: данные поста потеряны. Начните заново через /posts.",
+                                   attachments=[inline_keyboard([[btn_callback("◀ Главное меню", "back_to_main_menu")]])])
             return True
 
         if db.is_post_publishing_now(post_id):
             # Срочная в очереди «Опубликовать все» (или пост уходит по кнопке):
             # второй слот отправил бы его ещё раз (1.1, ревью 06.11).
             await bot.send_message(chat_id=chat_id, text="⏳ Этот пост уже публикуется или стоит в очереди "
-                                                         "«Опубликовать все». Отложенная публикация не создана.")
+                                                         "«Опубликовать все». Отложенная публикация не создана.",
+                                   attachments=[inline_keyboard([[btn_callback("◀ К постам", "back_to_posts_list")]])])
             return True
 
         for channel_id in channel_ids:
@@ -545,11 +555,18 @@ def register(dp: MaxDispatcher) -> None:
         attachments = update.attachments
         media_atts  = [a for a in attachments if a.get("type") in ("image", "video")]
 
+        post = user_current_post.get(user_id)
+        # «Готово» и «Отмена» - и под подсказкой, и под счётчиком: приглашение
+        # могло уйти вверх по чату (07.11).
+        done_kb = [inline_keyboard([[btn_callback("✅ Готово", f"done_replace_media|{post['id']}")],
+                                    [btn_callback("❌ Отмена", f"cancel_replace_photo|{post['id']}")]] if post
+                                   else [[btn_callback("◀ Главное меню", "back_to_main_menu")]])]
         if not media_atts:
             # Пользователь написал текст — подсказка
             await bot.send_message(
                 chat_id=chat_id,
                 text="📸 Отправьте фото или видео. Когда закончите — нажмите кнопку «Готово».",
+                attachments=done_kb,
             )
             return True
 
@@ -563,13 +580,11 @@ def register(dp: MaxDispatcher) -> None:
                 buf.append({"type": att["type"], "token": token})
 
         count = len(buf)
-        resp  = await bot.send_message(
+        await bot.send_message(
             chat_id=chat_id,
             text=f"📎 Добавлено: {count}/10. Отправьте ещё или нажмите «Готово».",
+            attachments=done_kb,
         )
-        confirm_mid = message_id_of(resp)
-        if confirm_mid:
-            delete_message_later(bot, confirm_mid, delay=4)
 
         return True
 
@@ -636,7 +651,8 @@ def register(dp: MaxDispatcher) -> None:
                         attachments=[inline_keyboard(post_publish_kb(post['id']))],
                     )
                 else:
-                    await bot.edit_message(msg_mid, "✅ Стандартная подпись восстановлена.")
+                    await bot.edit_message(msg_mid, "✅ Стандартная подпись восстановлена.",
+                                           attachments=[inline_keyboard([[btn_callback("◀ Главное меню", "back_to_main_menu")]])])
             except Exception: pass
         await bot.answer_callback(cb_id)
 
@@ -678,12 +694,16 @@ def register(dp: MaxDispatcher) -> None:
         plain     = update.text.strip()
         chat_id   = update.chat_id or user_id
 
+        post = user_current_post.get(user_id)
+        cancel = [inline_keyboard([[btn_callback("❌ Отмена", f"cancel_edit_sig|{post['id']}")]] if post
+                                  else [[btn_callback("◀ Главное меню", "back_to_main_menu")]])]
         if not plain:
-            await bot.send_message(chat_id=chat_id, text="❌ Подпись не может быть пустой. Введите текст или нажмите «Стандартная подпись»:")
+            await bot.send_message(chat_id=chat_id, text="❌ Подпись не может быть пустой. Введите текст или нажмите «Стандартная подпись»:",
+                                   attachments=cancel)
             return True
         problem = signature_too_long(signature)
         if problem:
-            await bot.send_message(chat_id=chat_id, text=problem)
+            await bot.send_message(chat_id=chat_id, text=problem, attachments=cancel)
             return True
 
         clear_state(user_id)

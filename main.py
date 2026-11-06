@@ -44,6 +44,7 @@ from utils.loop_watchdog import LoopWatchdog
 import handlers.autopilot as autopilot
 import handlers.urgent as urgent
 import handlers.urgent_words as urgent_words
+import handlers.owner_report as owner_report_screen
 import handlers.ai_filter as ai_filter
 import handlers.stopwords as stopwords
 from handlers import (
@@ -117,6 +118,7 @@ def _build_dispatcher(bot: MaxBot) -> MaxDispatcher:
     parse_now.register(dp)
     urgent.register(dp)
     urgent_words.register(dp)
+    owner_report_screen.register(dp)
     stopwords.register(dp)
     autopilot.register(dp)
     help.register(dp)

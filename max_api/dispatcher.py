@@ -45,6 +45,15 @@ NEXT_SCREEN_FAILED = "⚠️ Следующий экран не открылся
 SECRET_HEADER = "X-Max-Bot-Api-Secret"
 DELAY_WARN_SECONDS = 2              # an event that took longer to reach the bot is logged ([MAX_DELAY])
 
+_activity: dict = {}                # user_id -> how many events came from that user
+
+
+def activity(user_id) -> int:
+    """How many events (presses, messages) the user has sent. A handler that
+    waits for minutes (/parse_now) compares it before and after: if the
+    admin did something meanwhile, it must not take over their screen."""
+    return _activity.get(user_id, 0)
+
 
 def _log_delay(raw: dict, update: Update) -> None:
     """How long MAX took to hand the event to the bot (#81): a slow button is
@@ -116,6 +125,8 @@ class MaxDispatcher:
             log.warning(f"[MAX] событие не объект, пропущено: {str(raw)[:200]!r}")
             return
         update = Update.parse(raw)
+        if update.user_id:
+            _activity[update.user_id] = _activity.get(update.user_id, 0) + 1
         _log_delay(raw, update)
         if update.type == "message_callback" and update.callback_id:
             await self._press(update)

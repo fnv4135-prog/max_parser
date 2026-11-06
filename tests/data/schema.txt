@@ -9,6 +9,8 @@ table channel_cleanup_log channel_id:TEXT,created_at:TIMESTAMP,error_detail:TEXT
 table circuit_breaker_state consecutive_errors:INTEGER,id:INTEGER,opened_at:TIMESTAMP,pause_seconds:INTEGER,resume_at:TIMESTAMP,source_type:TEXT,state:TEXT,updated_at:TIMESTAMP
 table folder_ai_settings city:TEXT,folder_id:INTEGER,mode:TEXT,region_id:INTEGER,updated_at:TIMESTAMP,updated_by:INTEGER,version:INTEGER
 table folders created_at:TIMESTAMP,id:INTEGER,name:TEXT,position:INTEGER
+table monitor_state key:TEXT,value:TEXT
+table owner_alerts count:INTEGER,detail:TEXT,first_at:TIMESTAMP,kind:TEXT,last_at:TIMESTAMP
 table plan_state ai_down_told:TEXT,attempted_date:TEXT,folder_id:INTEGER,retry_at:TEXT,short:INTEGER
 table post_deletions deleted_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,source:TEXT,source_key:TEXT,was_posted:INTEGER
 table post_fingerprints fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,posted_at:TIMESTAMP
@@ -44,6 +46,8 @@ index sqlite_autoindex_autopilot_settings_1 autopilot_settings
 index sqlite_autoindex_autopilot_summary_messages_1 autopilot_summary_messages
 index sqlite_autoindex_bot_messages_1 bot_messages
 index sqlite_autoindex_circuit_breaker_state_1 circuit_breaker_state
+index sqlite_autoindex_monitor_state_1 monitor_state
+index sqlite_autoindex_owner_alerts_1 owner_alerts
 index sqlite_autoindex_posts_1 posts
 index sqlite_autoindex_rejected_posts_1 rejected_posts
 index sqlite_autoindex_stop_words_1 stop_words

@@ -78,7 +78,7 @@ def _city_screen(folder_id: int, user_id: int, note: str = None) -> tuple:
             kb.append([btn_callback(f"Название: {city['city'] or 'задать'}", f"aif|cityname|{folder_id}")])
     if region:
         kb.append([btn_callback("Слова региона", f"aif|reg|{region['id']}|{folder_id}")])
-    kb.append([btn_callback("Назад", f"city_{folder_id}")])
+    kb.append([btn_callback("Назад", f"city_{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")])
     return text, kb
 
 
@@ -86,13 +86,13 @@ def _modes_kb(folder_id: int) -> list:
     current = db.ai_city(folder_id)['mode']
     rows = [[btn_callback(("● " if mode == current else "") + MODE_NAMES[mode][:1].upper() + MODE_NAMES[mode][1:],
                           f"aif|mode|{folder_id}|{mode}")] for mode in MODES]
-    return rows + [[btn_callback("Назад", f"aif|city|{folder_id}")]]
+    return rows + [[btn_callback("Назад", f"aif|city|{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")]]
 
 
 def _regions_kb(folder_id: int) -> list:
     buttons = [btn_callback(short_city_name(r['name']) if len(r['name']) > 24 else r['name'],
                             f"aif|setreg|{folder_id}|{r['id']}") for r in db.ai_regions()]
-    footer = [[btn_callback("Новый регион", f"aif|newreg|{folder_id}")], [btn_callback("Назад", f"aif|city|{folder_id}")]]
+    footer = [[btn_callback("Новый регион", f"aif|newreg|{folder_id}")], [btn_callback("Назад", f"aif|city|{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")]]
     return grid(buttons, len(footer), CITY_COLUMNS) + footer
 
 
@@ -119,7 +119,7 @@ def _new_region(user_id: int, folder_id: int, name: str) -> tuple:
 def _region_screen(region_id: int, folder_id: int, user_id: int, note: str = None) -> tuple:
     region = db.ai_region(region_id)
     if region is None:
-        return with_note(note, "Регион не найден."), [[btn_callback("Назад", f"aif|city|{folder_id}")]]
+        return with_note(note, "Регион не найден."), [[btn_callback("Назад", f"aif|city|{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")]]
     cities = ", ".join(_folder_name(f) for f in region['folders']) or "ни для одного города"
     parts = [Markup("<b>Регион: {}</b>").format(region['name']),
              Markup("Действует для: {}").format(cities)]
@@ -136,7 +136,7 @@ def _region_screen(region_id: int, folder_id: int, user_id: int, note: str = Non
                 btn_callback("Убрать исключения", f"aif|words|{region_id}|{folder_id}|{AI_EXCLUDE}|del")]]
         if folder_id not in region['folders']:
             kb.append([btn_callback("Выбрать для города", f"aif|setreg|{folder_id}|{region_id}")])
-    kb.append([btn_callback("Назад", f"aif|city|{folder_id}")])
+    kb.append([btn_callback("Назад", f"aif|city|{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")])
     return text, kb
 
 
@@ -188,7 +188,7 @@ async def _preview(user_id: int, region_id: int, folder_id: int, kind: str, add:
     """Разбор присланных слов и замер: что изменится; «Сохранить» - только по
     этому экрану."""
     region = db.ai_region(region_id)
-    back = [[btn_callback("Назад", f"aif|reg|{region_id}|{folder_id}")]]
+    back = [[btn_callback("Назад", f"aif|reg|{region_id}|{folder_id}"), btn_callback("Главное меню", "back_to_main_menu")]]
     if region is None:
         return "Регион не найден.", back
     take, refused = _parse(raw, region, kind, add)
@@ -234,7 +234,7 @@ GONE_FOLDER = "Город не найден - возможно, его удал�
 
 
 async def _folder_gone(bot, chat_id: int, msg_mid) -> None:
-    await _show(bot, chat_id, msg_mid, GONE_FOLDER, [[btn_callback("К городам", "back_to_cities_main")]])
+    await _show(bot, chat_id, msg_mid, GONE_FOLDER, [[btn_callback("К городам", "back_to_cities_main"), btn_callback("Главное меню", "back_to_main_menu")]])
 
 
 def _reset(user_id: int, keep_pending: bool = False) -> None:
