@@ -237,17 +237,33 @@ async def urgent_worker() -> None:
 
 # --- публикация ------------------------------------------------------------------
 
+def for_channel(urgent: dict) -> dict:
+    """Что уйдёт в канал: пост с правкой админа - текстом срочной (если его
+    правили; разметка - своя у каждого текста) и выбранными медиа
+    (media_pick, None - все). Пост в базе не меняется (1.1)."""
+    post = dict(urgent)
+    if urgent.get('urgent_text'):
+        post['text'], post['text_markup'] = urgent['urgent_text'], urgent.get('urgent_text_markup')
+    post['media_pick'] = media_items.load_pick(urgent.get('urgent_media_pick'))
+    return post
+
+
+def _targets(channels: list) -> list:
+    return [(ch['channel_id'], ch.get('signature')) for ch in channels]
+
+
 async def publish_urgent(bot, post_id: int, by: int | None, progress=None) -> dict:
     """Срочная - в каналы её города через общую доставку (сверка, повторы,
-    итог в базе, #81). by - админ (None - без админа, версия 2). progress -
-    что показать, пока идёт отправка: progress(число каналов).
+    итог в базе, #81), с правкой текста и выбором медиа админа (1.1). by -
+    админ (None - без админа, версия 2). progress - что показать, пока идёт
+    отправка: progress(число каналов).
     Итог: {"outcome": missing | no_channels | stale | taken | already |
     failed | published, "channels": N, а для published и failed - sent, retrying,
     failed (как у publish_now) и dismissed - снято копий в других городах}."""
-    post = db.get_post_by_id(post_id)
-    if not post:
+    urgent = db.get_urgent(post_id)
+    if not urgent:
         return {"outcome": "missing", "channels": 0}
-    channels = db.get_publish_channels_by_folder(post['folder_id'])
+    channels = db.get_publish_channels_by_folder(urgent['folder_id'])
     if not channels:
         return {"outcome": "no_channels", "channels": 0}
     # Забрать срочную одной операцией: второй админ или запоздавшее нажатие
@@ -260,8 +276,9 @@ async def publish_urgent(bot, post_id: int, by: int | None, progress=None) -> di
     try:
         if progress is not None:
             await progress(len(channels))
-        result = await publish_now(bot, post, [(ch['channel_id'], ch.get('signature')) for ch in channels],
-                                   folder_id=post['folder_id'])
+        # Правка могла прийти, пока срочную забирали: в канал - то, что в базе сейчас.
+        result = await publish_now(bot, for_channel(db.get_urgent(post_id)), _targets(channels),
+                                   folder_id=urgent['folder_id'])
     except BaseException:
         db.resolve_urgent(post_id)          # не висеть в 'publishing' до перезапуска
         raise
@@ -276,6 +293,104 @@ async def publish_urgent(bot, post_id: int, by: int | None, progress=None) -> di
         return {**summary, "outcome": "failed"}
     db.set_urgent_published(post_id, by)
     return {**summary, "outcome": "published", "dismissed": db.dismiss_duplicate_urgent(post_id)}
+
+
+# «Опубликовать все» (1.1, решение владельца 06.11): в каждом городе срочные
+# от старых к свежим, самая старая уходит сразу, следующие того же города -
+# через URGENT_ALL_GAP одна за другой; города - каждый своей очередью. Путь -
+# слоты «Отложенных» (ORIGIN_ADMIN) и общая доставка: сверка, повторы, без
+# дублей; удалить или перенести такую срочную можно в «Отложенных».
+URGENT_ALL_GAP = timedelta(minutes=10)
+NOT_SENT_NO_CHANNELS = "нет каналов"
+NOT_SENT_TAKEN = "уже забрана другим админом или истекла"
+NOT_SENT_HELD = "пост уже опубликован или стоит в отложенных"
+NOT_SENT_FAILED = "не ушла в каналы"
+
+
+_publish_all_lock = asyncio.Lock()
+
+
+async def publish_all(bot, by: int, progress=None) -> dict:
+    """Все срочные с экрана - в каналы. progress(текст) - пока идёт отправка.
+    Итог: {"published", "queued", "dismissed", "not_sent": {причина: число}}.
+    Два админа сразу - по очереди: каждая срочная и так забирается одной
+    операцией, а очередь города строится от его самой старой срочной - без
+    замка второй заход начал бы её заново (две «сразу» в одном городе)."""
+    async with _publish_all_lock:
+        return await _publish_all(bot, by, progress)
+
+
+async def _publish_all(bot, by: int, progress) -> dict:
+    by_city: dict = {}
+    for urgent in reversed(db.urgent_on_screen()):            # от старых к свежим
+        by_city.setdefault(urgent['folder_id'], []).append(urgent)
+    result = {"published": 0, "queued": 0, "dismissed": 0, "not_sent": {}}
+
+    def not_sent(reason: str, n: int = 1) -> None:
+        result["not_sent"][reason] = result["not_sent"].get(reason, 0) + n
+
+    from scheduler.delivery import deliver_new
+    for number, (folder_id, items) in enumerate(by_city.items(), 1):
+        channels = db.get_publish_channels_by_folder(folder_id)
+        if not channels:
+            not_sent(NOT_SENT_NO_CHANNELS, len(items))
+            continue
+        groups: dict = {}
+        for channel_id, signature in _targets(channels):
+            groups.setdefault(signature, []).append(str(channel_id))
+        if progress is not None:               # до слотов: между созданием слота и его отправкой - без await
+            await progress(f"Публикую срочные: город {number} из {len(by_city)}…")
+        # Очередь города от прошлого захода ещё ждёт или ушла меньше 10 минут
+        # назад - новые встают за ней, через тот же промежуток; сразу ничего не уходит.
+        tail = db.urgent_queue_end(folder_id, sent_since=clock.utc_now() - URGENT_ALL_GAP)
+        start = clock.utc_now() if tail is None else max(clock.utc_now(), tail + URGENT_ALL_GAP)
+        place = 0
+        for urgent in items:
+            media = urgent.get('media_raw')
+            # Текст и выбор медиа - из базы в транзакции очереди: правка, пришедшая
+            # пока шли отправки этого захода, не теряется.
+            slots = [{"channel_ids": ids, "scheduled_at": start + place * URGENT_ALL_GAP, "signature": signature,
+                      "image_url": urgent.get('image_url'), "media_list": media, "folder_id": folder_id}
+                     for signature, ids in groups.items()]
+            slot_ids = db.queue_urgent_slots(urgent['id'], by, slots)
+            if slot_ids == db.QUEUE_HELD:
+                not_sent(NOT_SENT_HELD)
+                continue
+            if slot_ids == db.QUEUE_TAKEN:
+                now = db.get_urgent(urgent['id'])
+                if not (now and now['urgent_status'] == 'duplicate'):
+                    not_sent(NOT_SENT_TAKEN)
+                continue
+            # Решение по срочной снимает её копии в других городах (01.09) - сразу,
+            # а не после отправки: иначе копия ушла бы в этом же заходе.
+            result["dismissed"] += db.dismiss_duplicate_urgent(urgent['id'])
+            if place or tail is not None:
+                result["queued"] += 1
+            else:
+                # Слоты подписей по одному: пока уходит первый, минутная задача может
+                # забрать второй - deliver_new второй раз его не пошлёт.
+                statuses = [(await deliver_new(bot, slot_id))["status"] for slot_id in slot_ids]
+                if "sent" in statuses:
+                    result["published"] += 1
+                elif "pending" in statuses:
+                    result["queued"] += 1          # повтор в ближайшие минуты
+                else:
+                    not_sent(NOT_SENT_FAILED)
+            place += 1
+    log.info(f"[URGENT] админ {by}: опубликовать все - опубликовано {result['published']}, "
+             f"в очереди {result['queued']}, снято дублей {result['dismissed']}, не ушло {result['not_sent']}")
+    return result
+
+
+def publish_all_text(result: dict) -> str:
+    """«Опубликовано 12, в очереди 5, не ушло 1 (нет каналов)»."""
+    text = f"Опубликовано {result['published']}, в очереди {result['queued']}"
+    if result["dismissed"]:
+        text += f", снято дублей {result['dismissed']}"
+    if result["not_sent"]:
+        reasons = ", ".join(f"{reason}: {n}" for reason, n in result["not_sent"].items())
+        text += f", не ушло {sum(result['not_sent'].values())} ({reasons})"
+    return text
 
 
 # --- уведомление -----------------------------------------------------------------

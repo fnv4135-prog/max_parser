@@ -198,18 +198,8 @@ def register(dp: MaxDispatcher) -> None:
         if not user_id or not is_admin(user_id): return
         from handlers.help import _HELP_TEXT
         from handlers._kb import btn_callback
-        from max_api import inline_keyboard as _ik
         kb = [[btn_callback("◀ Главное меню", "back_to_main_menu")]]
-        msg_mid = update.message_id
-        if msg_mid:
-            try:
-                await bot.edit_message(msg_mid, _HELP_TEXT, attachments=[_ik(kb)])
-            except Exception:
-                chat_id = update.chat_id or user_id
-                await bot.send_message(chat_id=chat_id, text=_HELP_TEXT,
-                                       attachments=[_ik(kb)])
-        try: await bot.answer_callback(update.callback_id)
-        except Exception: pass
+        await open_menu(bot, update, user_id, _HELP_TEXT, kb)        # правка или новое + один экран
 
     @dp.on_callback("back_to_main_menu")
     async def cb_back_to_main_menu(update: Update, bot) -> None:

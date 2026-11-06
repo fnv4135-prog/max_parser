@@ -171,8 +171,9 @@ def test_urgent_edit_keeps_formatting_to_the_channel(admin):
     _on_urgent_screen(post["id"])
     admin.press(f"urg_edit|{post['id']}")
     admin.say("  " + TEXT, markup=[{"type": "strong", "from": 2, "length": 9}])    # leading spaces are stripped
-    stored = db.get_post_by_id(post["id"])
-    assert (stored["text"], json.loads(stored["text_markup"])) == (TEXT, BOLD)
+    stored = db.get_urgent(post["id"])                     # the edit is the urgent post's, not the post's (1.1)
+    assert (stored["urgent_text"], json.loads(stored["urgent_text_markup"])) == (TEXT, BOLD)
+    assert db.get_post_by_id(post["id"])["text"] == post["text"]
 
     admin.press(f"urg_pub_confirm|{post['id']}")
     assert admin.bot.sends_to(-501)[0][2] == FORMATTED + "\n\nПодпись А"
@@ -341,7 +342,7 @@ def test_no_screen_shows_a_posts_text_unescaped(admin):
     admin.press(f"edit_post_text|{post['id']}")            # list edit prompt
 
     screens = [t for t in _screens_text(admin.bot) if "ама" in t]
-    for marker in ("СРОЧНАЯ", "Город</b> — пост", "Отложенный пост", "Предпросмотр поста"):
+    for marker in ("Срочная 1/1 · Город", "Город</b> — пост", "Отложенный пост", "Предпросмотр поста"):
         assert any(marker in t for t in screens), (marker, screens)       # each kind of screen was shown
     assert sum(t.startswith(SHOWN) for t in screens) >= 3                 # the three edit prompts (plan, urgent, list)
     assert all(SHOWN in t and RAW not in t for t in screens), screens

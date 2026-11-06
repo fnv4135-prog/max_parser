@@ -288,9 +288,12 @@ def _moment(value: str) -> datetime:
     return datetime.fromisoformat(str(value)[:19])
 
 
+# skipped - «Удалить» (до 1.1 - «Далее»); queued - ждут слота «Опубликовать все»,
+# failed / missed - их слот не ушёл (срочные 1.1).
 URGENT_STATES = (("found", "найдено"), ("ready", "на экран"), ("published", "опубликовано"),
-                 ("skipped", "«Далее»"), ("duplicate", "дубль"), ("rejected", "отказ ИИ"),
-                 ("no_media", "без медиа"), ("unchecked", "без ответа ИИ"), ("expired", "истекли"))
+                 ("queued", "в очереди"), ("skipped", "удалено"), ("duplicate", "дубль"),
+                 ("rejected", "отказ ИИ"), ("no_media", "без медиа"), ("unchecked", "без ответа ИИ"),
+                 ("expired", "истекли"), ("failed", "не ушли"), ("missed", "пропущены"))
 
 
 def section_urgent(conn, records: list, since: str, names: dict) -> list:

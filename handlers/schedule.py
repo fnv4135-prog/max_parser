@@ -12,7 +12,7 @@ import logging
 from datetime import datetime
 
 from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import is_admin, build_list_kb, btn_back, btn_close, edit_or_send, city_button, city_kb
+from handlers._kb import forget_screen, is_admin, open_menu, build_list_kb, btn_back, btn_close, edit_or_send, city_button, city_kb
 from database import db
 from state import (
     ScheduleEditStates, set_state, clear_state, in_state,
@@ -58,7 +58,8 @@ def _sched_list_kb(scheduled: list) -> list:
             label = f"📢 {date_str} {time_str} | {preview}..."
         else:
             post = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
-            preview = (post['text'][:20] if post and post.get('text') else "Пост")
+            text = sch.get('text') or (post.get('text') if post else None)    # уйдёт текст слота (правка админа)
+            preview = text[:20] if text else "Пост"
             label = f"📰 {date_str} {time_str} | {preview}..."
         items.append(btn_callback(label, f"view_scheduled|{sch['id']}"))
     extra = [
@@ -78,8 +79,7 @@ def _sched_post_kb(sched_id: int) -> list:
 
 async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
     """Рендерит список отложенных постов. mid — редактирует, иначе отправляет (fallback при неудаче edit).
-    Всегда обновляет user_main_msg_id[user_id] финальным mid. Возвращает финальный mid."""
-    from state import user_main_msg_id
+    Финальный mid становится рабочим экраном админа (set_screen). Возвращает его."""
     if folder_id == "all":
         scheduled = db.get_all_scheduled()
         title = "Все города"
@@ -111,7 +111,8 @@ async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
             final_mid = message_id_of(resp)
 
     if final_mid:
-        user_main_msg_id[user_id] = final_mid
+        from handlers._kb import set_screen
+        await set_screen(bot, user_id, final_mid)        # новое или кнопка на другом сообщении - прежний убрать
     return final_mid
 
 
@@ -121,7 +122,7 @@ async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
 
 async def _show_scheduled_for_user(bot, update: Update, user_id: int) -> None:
     """Общая логика показа отложенных — вызывается из cmd_scheduled и menu_scheduled."""
-    from state import clear_state, user_main_msg_id
+    from state import clear_state
     from handlers._kb import open_menu, btn_callback
     clear_state(user_id)
     chat_id = update.chat_id or user_id
@@ -134,9 +135,8 @@ async def _show_scheduled_for_user(bot, update: Update, user_id: int) -> None:
         return
     if len(folder_counts) == 1:
         folder_id = list(folder_counts.keys())[0]
-        msg_mid = update.message_id
-        old_mid = user_main_msg_id.get(user_id)
-        target_mid = msg_mid or old_mid
+        # Кнопка - правим её сообщение; команда - новый экран внизу чата (1.1).
+        target_mid = update.message_id if update.callback_id else None
         await _show_list(bot, target_mid, folder_id, user_id, chat_id=chat_id)
         return
     kb = city_kb(_city_buttons(folder_counts), [btn_callback("◀ Главное меню", "back_to_main_menu")])
@@ -171,11 +171,8 @@ def register(dp: MaxDispatcher) -> None:
             await _show_list(bot, None, folder_id, user_id, chat_id=chat_id)
             return
 
-        await bot.send_message(
-            chat_id=chat_id,
-            text=f"📋 Запланированных постов: {total}\n\nВыберите город:",
-            attachments=[inline_keyboard(_cities_kb(folder_counts, total))],
-        )
+        await open_menu(bot, update, user_id, f"📋 Запланированных постов: {total}\n\nВыберите город:",
+                        _cities_kb(folder_counts, total))
 
     @dp.on_callback("sched_city|")
     async def cb_sched_city(update: Update, bot) -> None:
@@ -264,6 +261,7 @@ def register(dp: MaxDispatcher) -> None:
 
         final_mid = await edit_or_send(bot, msg_mid, chat_id, "❌ Редактирование отменено.")
         if final_mid:
+            forget_screen(user_id, final_mid)                    # бот удалит его сам
             delete_message_later(bot, final_mid, delay=3)
         await bot.answer_callback(cb_id)
 
@@ -309,6 +307,7 @@ def register(dp: MaxDispatcher) -> None:
                     else "⚠️ Пост уже отправлен или отправляется - из расписания не удалён.")
             try: await bot.edit_message(msg_mid, text)
             except Exception: pass
+            forget_screen(user_id, msg_mid)                          # бот удалит его сам
             delete_message_later(bot, msg_mid, delay=3)
         await bot.answer_callback(cb_id)
 

@@ -192,17 +192,21 @@ def _get_neighbors(user_id: int, post_id: int):
 async def _cleanup_all(bot, chat_id: int, user_id: int,
                        except_mid: str = None,
                        keep_list: bool = False) -> None:
-    """Удаляет превью. keep_list=True — список постов не трогаем."""
+    """Удаляет превью. keep_list=True — список постов не трогаем. Удалённый
+    рабочий экран забывается: следующий экран его ещё раз не удаляет (1.1)."""
+    from handlers._kb import forget_screen
     for mid in user_preview_msg_ids.pop(user_id, []):
         if str(mid) == str(except_mid):
             continue
         try: await bot.delete_message(str(mid))
         except Exception: pass
+        forget_screen(user_id, mid)
     if not keep_list:
         list_mid = user_list_msg_id.pop(user_id, None)
         if list_mid and str(list_mid) != str(except_mid):
             try: await bot.delete_message(str(list_mid))
             except Exception: pass
+            forget_screen(user_id, list_mid)
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +215,7 @@ async def _cleanup_all(bot, chat_id: int, user_id: int,
 
 async def _show_posts_for_user(bot, update: Update, user_id: int) -> None:
     """Общая логика показа постов — вызывается из cmd_posts и menu_posts."""
-    from state import clear_state, user_main_msg_id
+    from state import clear_state
     clear_state(user_id)
     user_posts_cache.pop(user_id, None)
     user_pages.pop(user_id, None)
@@ -233,15 +237,15 @@ async def _show_posts_for_user(bot, update: Update, user_id: int) -> None:
                 "📭 Нет постов. Запустите /parse_now.",
                 [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
             return
-        msg_mid = update.message_id
-        old_mid = user_main_msg_id.get(user_id)
-        target = msg_mid or old_mid
+        # Кнопка - правим её сообщение; команда - новый экран внизу чата (1.1).
+        target = update.message_id if update.callback_id else None
         if target:
             try:
                 await bot.edit_message(target, text,
                     attachments=[inline_keyboard(kb)])
                 user_list_msg_id[user_id] = target
-                user_main_msg_id[user_id] = target
+                from handlers._kb import set_screen
+                await set_screen(bot, user_id, target)       # кнопка на другом сообщении - прежний экран убрать
                 return
             except Exception:
                 pass
@@ -249,7 +253,8 @@ async def _show_posts_for_user(bot, update: Update, user_id: int) -> None:
                                       attachments=[inline_keyboard(kb)])
         mid = message_id_of(resp)
         user_list_msg_id[user_id] = mid
-        user_main_msg_id[user_id] = mid
+        from handlers._kb import set_screen
+        await set_screen(bot, user_id, mid)
         return
     # Несколько городов — показываем выбор
     await open_menu(bot, update, user_id, "🏙 Выберите город:", _cities_kb(folders))
@@ -276,6 +281,7 @@ def register(dp: MaxDispatcher) -> None:
             log.info(f"/posts from user_id={user_id}")
 
             clear_state(user_id)
+            from handlers._kb import set_screen
 
             # Чистим старые сообщения из предыдущей сессии
             await _cleanup_all(bot, chat_id, user_id)
@@ -300,6 +306,7 @@ def register(dp: MaxDispatcher) -> None:
                         attachments=[inline_keyboard(post_restart_kb())],
                     )
                     user_list_msg_id[user_id] = message_id_of(resp)
+                    await set_screen(bot, user_id, user_list_msg_id[user_id])
                     return
                 text, rows = _source_stats_kb(folder['id'])
                 resp = await bot.send_message(
@@ -308,6 +315,7 @@ def register(dp: MaxDispatcher) -> None:
                     attachments=[inline_keyboard(rows)],
                 )
                 user_list_msg_id[user_id] = message_id_of(resp)
+                await set_screen(bot, user_id, user_list_msg_id[user_id])
                 return
 
             # Несколько городов — выбор
@@ -318,6 +326,7 @@ def register(dp: MaxDispatcher) -> None:
                 attachments=[inline_keyboard(rows)],
             )
             user_list_msg_id[user_id] = message_id_of(resp)
+            await set_screen(bot, user_id, user_list_msg_id[user_id])     # один экран (1.1)
 
         except Exception as e:
             log.exception(f"[POSTS] Ошибка в cmd_posts: {e}")

@@ -1,7 +1,7 @@
 # handlers/help.py
 import logging
 from max_api import Markup, MaxDispatcher, Update
-from handlers._kb import is_admin
+from handlers._kb import btn_callback, is_admin, open_menu
 
 log = logging.getLogger(__name__)
 
@@ -46,8 +46,7 @@ def register(dp: MaxDispatcher) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = update.chat_id or user_id
         log.info(f"/help from user_id={user_id}")
 
 
-        await bot.send_message(chat_id=chat_id, text=_HELP_TEXT)
+        await open_menu(bot, update, user_id, _HELP_TEXT, [[btn_callback("◀ Главное меню", "back_to_main_menu")]])

@@ -406,12 +406,12 @@ def _media_payloads(call):
 
 
 def test_urgent_screen_repeats_a_refused_token_from_the_source():
-    from handlers.urgent import ALL, _render_card
+    from handlers.urgent import _render_card
     bot = RefusingBot({"dead"})
     post = _stale_photo_post()
     db.set_urgent_mode([1], "manual")
     assert db.queue_urgent(post["id"], "пожар")
-    run(_render_card(bot, CHAT, ADMIN, db.get_urgent(post["id"]), ALL, msg_mid=BOT_MESSAGE))
+    run(_render_card(bot, CHAT, ADMIN, db.get_urgent(post["id"]), msg_mid=BOT_MESSAGE))
     assert bot.attempts == 2 and _media_payloads(bot.calls[-1]) == [{"url": URL1}]
 
 

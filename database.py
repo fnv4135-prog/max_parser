@@ -1,6 +1,5 @@
 import sqlite3
 import json
-import re
 import os
 import logging
 from contextlib import contextmanager
@@ -355,7 +354,10 @@ class Database:
         for column, ddl in (("origin", "TEXT DEFAULT 'plan'"), ("attempts", "INTEGER DEFAULT 0"),
                             ("next_try_at", "TIMESTAMP"), ("sending_at", "TIMESTAMP"),
                             ("sent_channels", "TEXT DEFAULT '[]'"), ("unknown_channels", "TEXT DEFAULT '[]'"),
-                            ("finished_at", "TIMESTAMP"), ("outcome", "TEXT")):
+                            ("finished_at", "TIMESTAMP"), ("outcome", "TEXT"),
+                            # Выбор медиа админом (#81, 1.1): номера элементов медиа
+                            # слота, JSON; NULL - все (utils/media_items.load_pick).
+                            ("media_pick", "TEXT")):
             if column not in columns:
                 cursor.execute(f"ALTER TABLE scheduled_posts ADD COLUMN {column} {ddl}")
         cursor.execute("UPDATE scheduled_posts SET status = 'sent' WHERE status = 'done'")
@@ -518,7 +520,13 @@ class Database:
             # Пост ушёл в канал (план, /posts, срочные) - срочная по нему решена.
             cursor.execute(f"UPDATE urgent_posts SET status = 'published', decided_at = ? "
                            f"WHERE post_id = ? AND status IN {_URGENT_ACTIVE_SQL}", (clock.utc_now(), post_id))
+            # Срочная из очереди «Опубликовать все» ушла своим слотом (1.1).
+            cursor.execute("UPDATE urgent_posts SET status = 'published', decided_at = ? "
+                           "WHERE post_id = ? AND status = 'queued'", (clock.utc_now(), post_id))
+            queued_sent = cursor.rowcount == 1
             conn.commit()
+        if queued_sent:
+            self.dismiss_duplicate_urgent(post_id)
         if fp_row:
             self._save_fingerprint(fp_row[0], fp_row[1])
         self.replace_scheduled_by_post(post_id)
@@ -804,12 +812,32 @@ class Database:
         """)
 
     def _migrate_urgent(self, cursor):
+        """Срочные слова и исключения (#81, срочные 1.1): один список на все
+        города, вид - слово или исключение (utils/urgent_words.py). До 1.1
+        таблица была без вида, а 15 слов по умолчанию код клал при каждом
+        показе экрана, если список пуст. Теперь они переносятся один раз -
+        здесь, когда таблица создаётся или перестраивается: удалённые админами
+        слова сами не возвращаются. Слова старой таблицы нормализуются
+        («ё» -> «е»), как их теперь ищет отбор."""
+        from utils.urgent_words import DEFAULT_WORDS, KIND_WORD, normalize
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(urgent_words)")}
+        if "kind" in columns:
+            return
         cursor.execute("""
-            CREATE TABLE IF NOT EXISTS urgent_words (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                word TEXT UNIQUE NOT NULL
+            CREATE TABLE urgent_words_new (
+                kind TEXT NOT NULL CHECK (kind IN ('word', 'exclude')),
+                word TEXT NOT NULL,
+                PRIMARY KEY (kind, word)
             )
         """)
+        old = [row[0] for row in cursor.execute("SELECT word FROM urgent_words")] if columns else []
+        words = [w for w in dict.fromkeys(normalize(w) for w in old) if w] or list(DEFAULT_WORDS)
+        cursor.executemany("INSERT OR IGNORE INTO urgent_words_new (kind, word) VALUES (?, ?)",
+                           [(KIND_WORD, w) for w in words])
+        cursor.execute("DROP TABLE IF EXISTS urgent_words")
+        cursor.execute("ALTER TABLE urgent_words_new RENAME TO urgent_words")
+        log.info(f"[URGENT_WORDS] миграция: слов {len(words)} "
+                 f"({'из старой таблицы' if old else 'по умолчанию'})")
 
     def _migrate_ai_model(self, cursor):
         """Отметка, каким ИИ-классификатором проверен пост - в отличие от
@@ -1168,29 +1196,46 @@ class Database:
                 pass
         return item
 
-    def get_urgent_words(self) -> List[str]:
+    def get_urgent_words(self, kind: str = "word") -> List[str]:
+        """Срочные слова (kind="word") или исключения ("exclude"), по алфавиту."""
         with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT word FROM urgent_words ORDER BY word")
-            rows = cursor.fetchall()
-        return [r[0] for r in rows]
+            return [r[0] for r in conn.execute("SELECT word FROM urgent_words WHERE kind = ? ORDER BY word",
+                                               (kind,)).fetchall()]
 
-    def add_urgent_word(self, word: str) -> bool:
+    def add_urgent_words(self, words, kind: str = "word") -> List[str]:
+        """Добавляет слова (уже нормализованные, utils/urgent_words.normalize);
+        возвращает добавленные - кроме тех, что уже были."""
+        added = []
         with self.connect() as conn:
-            try:
-                conn.execute("INSERT INTO urgent_words (word) VALUES (?)", (word.lower().strip(),))
-                conn.commit()
-                return True
-            except Exception:
-                return False
-
-    def remove_urgent_word(self, word: str) -> bool:
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM urgent_words WHERE word = ?", (word.lower().strip(),))
+            for word in words:
+                cursor = conn.execute("INSERT OR IGNORE INTO urgent_words (kind, word) VALUES (?, ?)", (kind, word))
+                if cursor.rowcount == 1:
+                    added.append(word)
             conn.commit()
-            deleted = cursor.rowcount > 0
-        return deleted
+        return added
+
+    def add_urgent_word(self, word: str, kind: str = "word") -> bool:
+        from utils.urgent_words import normalize
+        return bool(self.add_urgent_words([normalize(word)], kind))
+
+    def remove_urgent_word(self, word: str, kind: str = "word") -> bool:
+        with self.connect() as conn:
+            cursor = conn.execute("DELETE FROM urgent_words WHERE kind = ? AND word = ?", (kind, word))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def urgent_posts_for_measure(self, days: int) -> List[Dict]:
+        """Посты за days дней (id, folder_id, text, approved - одобрен ли
+        ИИ-фильтром) городов, где срочные включены, - для замера нового
+        срочного слова или исключения перед сохранением."""
+        since = clock.utc_now() - timedelta(days=days)
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, folder_id, text, ai_model IS NOT NULL AND COALESCE(ai_reject_reason, '') = '' "
+                "FROM posts WHERE parsed_at >= ? AND text IS NOT NULL AND folder_id IN "
+                "(SELECT folder_id FROM urgent_cities WHERE mode <> ?) ORDER BY parsed_at DESC",
+                (since, URGENT_OFF)).fetchall()
+        return [{"id": r[0], "folder_id": r[1], "text": r[2], "approved": bool(r[3])} for r in rows]
 
     def set_ai_reject_reason(self, post_id: int, reason: str):
         """Отказ с причиной (для тестов и ручных правок); ответ модели
@@ -1222,10 +1267,16 @@ class Database:
     #   check   - ждёт ИИ-фильтра            -> rejected | media | ready |
     #                                           unchecked (модель не ответила URGENT_CHECK_TRIES раз)
     #   media   - одобрена, медиа грузится   -> ready | no_media
-    #   ready   - на экране у админов        -> publishing | skipped | duplicate
+    #   ready   - на экране у админов        -> publishing | queued | skipped | duplicate
     #   publishing -> published | ready (не ушла)
+    #   queued  - «Опубликовать все» (1.1): ждёт своего слота в «Отложенных»
+    #             -> published (слот ушёл) | skipped (слот удалили или в нём
+    #             другой пост) | failed / missed (слот не ушёл). Срок 3 часа
+    #             её не снимает: админ одобрил её свежей.
     #   check, media, ready -> expired (новости больше URGENT_MAX_AGE_HOURS),
     #                          published (пост ушёл в канал другим путём)
+    # skipped - «Удалить» (до 1.1 - «Далее»). Правка текста и выбор медиа -
+    # у срочной (text, text_markup, media_pick), пост не меняется.
     # Город: urgent_cities.mode (URGENT_MODES), нет строки - выключены. Бот
     # отбирает срочные во всех включённых городах (_URGENT_SELECTING), экран
     # и уведомление показывают города, где публикует админ (_URGENT_SHOWN):
@@ -1234,16 +1285,13 @@ class Database:
     # ------------------------------------------------------------------
 
     def match_urgent_word(self, text: str) -> Optional[str]:
-        """Первое срочное слово, с которого начинается слово текста: "пожар"
-        находит "пожара" и "Пожар", но не середину другого слова (04.11:
-        раньше искалась подстрока)."""
+        """Первое срочное слово текста по правилу utils/urgent_words.match:
+        с начала слова (04.11: раньше искалась подстрока), фразы-исключения
+        вырезаются до поиска (1.1)."""
+        from utils.urgent_words import KIND_EXCLUDE, KIND_WORD, match
         if not text:
             return None
-        lowered = text.lower()
-        for word in self.get_urgent_words():
-            if re.search(r"(?<!\w)" + re.escape(word), lowered):
-                return word
-        return None
+        return match(text, self.get_urgent_words(KIND_WORD), self.get_urgent_words(KIND_EXCLUDE))
 
     # --- города и админы ------------------------------------------------
 
@@ -1418,21 +1466,166 @@ class Database:
                 (urgent_fresh_since(),)).fetchall()
         return dict(rows)
 
-    def next_urgent(self, folder_id: Optional[int] = None, after: Optional[Dict] = None) -> Optional[Dict]:
-        """Следующая срочная на экране: самая свежая, а после after - первая
-        строго старше неё по (news_at, post_id). Курсор - сама срочная, а не
-        место в списке: новые срочные, пришедшие между нажатиями, порядок не
-        сдвигают (27.07). folder_id - очередь одного города, None - всех."""
-        where = f"u.status = 'ready' AND u.news_at >= ? AND {self._URGENT_SHOWN}"
-        params: list = [urgent_fresh_since()]
-        if folder_id is not None:
-            where += " AND u.folder_id = ?"
-            params.append(folder_id)
+    # Срочные на экране: свежие ready в городах, где публикует админ. Порядок -
+    # свежие первыми, по (news_at, post_id). Курсор листания - сама срочная, а
+    # не место в списке: новые срочные, пришедшие между нажатиями, порядок не
+    # сдвигают (27.07). Листание по кругу (1.1) - в handlers/urgent.py.
+    _URGENT_ON_SCREEN = "u.status = 'ready' AND u.news_at >= ? AND " + _URGENT_SHOWN
+    _NEWER = "(u.news_at > ? OR (u.news_at = ? AND u.post_id > ?))"
+    _OLDER = "(u.news_at < ? OR (u.news_at = ? AND u.post_id < ?))"
+
+    def next_urgent(self, after: Optional[Dict] = None) -> Optional[Dict]:
+        """Самая свежая срочная на экране, а после after - первая строго
+        старше неё."""
+        where, params = self._URGENT_ON_SCREEN, [urgent_fresh_since()]
         if after is not None:
-            where += " AND (u.news_at < ? OR (u.news_at = ? AND u.post_id < ?))"
+            where += " AND " + self._OLDER
             params += [after['news_at'], after['news_at'], after['id']]
         rows = self._urgent_rows(where, params, limit=1)
         return rows[0] if rows else None
+
+    def prev_urgent(self, before: Optional[Dict] = None) -> Optional[Dict]:
+        """Самая старая срочная на экране, а перед before - первая строго
+        свежее неё."""
+        where, params = self._URGENT_ON_SCREEN, [urgent_fresh_since()]
+        if before is not None:
+            where += " AND " + self._NEWER
+            params += [before['news_at'], before['news_at'], before['id']]
+        rows = self._urgent_rows(where, params, limit=1, order="u.news_at ASC, u.post_id ASC")
+        return rows[0] if rows else None
+
+    def urgent_position(self, post: Dict) -> tuple:
+        """(k, N): место срочной в нынешнем списке экрана (1 - самая свежая) и
+        сколько их всего."""
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM({self._NEWER}), 0) FROM urgent_posts u "
+                f"WHERE {self._URGENT_ON_SCREEN}",
+                (post['news_at'], post['news_at'], post['id'], urgent_fresh_since())).fetchone()
+        return row[1] + 1, row[0]
+
+    def urgent_on_screen(self) -> List[Dict]:
+        """Все срочные на экране, свежие первыми («Опубликовать все»)."""
+        return self._urgent_rows(self._URGENT_ON_SCREEN, [urgent_fresh_since()], limit=10_000)
+
+    def set_urgent_text(self, post_id: int, text: str, text_markup: Optional[str]) -> bool:
+        """Текст срочной для канала (правка админа). Пост не меняется. Только у
+        срочной на экране; False - её уже публикуют, опубликовали или сняли."""
+        with self.connect() as conn:
+            cursor = conn.execute("UPDATE urgent_posts SET text = ?, text_markup = ? "
+                                  "WHERE post_id = ? AND status = 'ready'", (text, text_markup, post_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def set_urgent_media_pick(self, post_id: int, pick) -> bool:
+        """Выбор медиа срочной (номера, None - все). Только у срочной на экране."""
+        from utils.media_items import dump_pick
+        with self.connect() as conn:
+            cursor = conn.execute("UPDATE urgent_posts SET media_pick = ? WHERE post_id = ? AND status = 'ready'",
+                                  (dump_pick(pick), post_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
+    QUEUE_TAKEN = "taken"            # срочную уже забрали или она истекла
+    QUEUE_HELD = "held"              # пост уже опубликован, публикуется или стоит в отложенных
+
+    def queue_urgent_slots(self, post_id: int, by: int, slots: List[Dict]):
+        """«Опубликовать все» (1.1): срочная забирается (ready -> queued, только
+        свежая) и получает свои слоты одной транзакцией - двойное нажатие и
+        второй админ её второй раз не поставят, а остановка бота не оставит
+        забранную срочную без слота. slots - channel_ids, scheduled_at,
+        signature, folder_id, image_url, media_list. Текст, разметка и выбор
+        медиа берутся из базы в этой же транзакции: правка админа, пришедшая
+        до неё, уходит в канал, после - уже не принимается (срочная не 'ready').
+        Слоты - отложенные админа (ORIGIN_ADMIN): план их не трогает, они видны
+        в «Отложенных».
+        Пост в слоте плана (ещё не отправлялся) - из слота плана он убирается
+        (replace_scheduled_by_post), иначе ушёл бы дважды; пост опубликован,
+        уходит или стоит в другом слоте - срочная не забирается.
+        Возвращает номера слотов, QUEUE_TAKEN или QUEUE_HELD."""
+        for attempt in range(2):
+            outcome = self._queue_urgent_once(post_id, by, slots)
+            if outcome != "plan":
+                return outcome
+            if attempt == 0:
+                self.replace_scheduled_by_post(post_id)
+        return self.QUEUE_HELD
+
+    def _queue_urgent_once(self, post_id: int, by: int, slots: List[Dict]):
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("UPDATE urgent_posts SET status = 'queued', decided_by = ?, decided_at = ? "
+                           "WHERE post_id = ? AND status = 'ready' AND news_at >= ?",
+                           (by, clock.utc_now(), post_id, urgent_fresh_since()))
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return self.QUEUE_TAKEN
+            held = cursor.execute(
+                "SELECT origin = 'plan' AND status = 'pending' AND attempts = 0 FROM scheduled_posts "
+                "WHERE post_id = ? AND " + _HELD, (post_id,)).fetchall()
+            posted = cursor.execute("SELECT is_posted FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if (posted and posted[0]) or any(not plan for (plan,) in held):
+                conn.rollback()
+                return self.QUEUE_HELD
+            if held:
+                conn.rollback()
+                return "plan"
+            text, markup, pick, post_text, post_markup = cursor.execute(
+                "SELECT u.text, u.text_markup, u.media_pick, p.text, p.text_markup FROM urgent_posts u "
+                "JOIN posts p ON p.id = u.post_id WHERE u.post_id = ?", (post_id,)).fetchone()
+            if not text:                     # не правили: текст поста со своей разметкой
+                text, markup = post_text, post_markup
+            ids = []
+            for slot in slots:
+                cursor.execute(
+                    "INSERT INTO scheduled_posts (post_id, channel_ids, scheduled_at, text, image_url, signature, "
+                    "folder_id, media_list, text_markup, origin, media_pick) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (post_id, json.dumps([str(c) for c in slot['channel_ids']]), slot['scheduled_at'],
+                     text, slot.get('image_url'), slot.get('signature'), slot.get('folder_id'),
+                     slot.get('media_list'), markup, ORIGIN_ADMIN, pick))
+                ids.append(cursor.lastrowid)
+            conn.commit()
+        return ids
+
+    def urgent_queue_end(self, folder_id: int, sent_since: datetime) -> Optional[datetime]:
+        """Где кончается очередь «Опубликовать все» города: время последнего
+        ждущего слота или отправки слота очереди после sent_since (None -
+        очереди нет). Следующий заход встаёт за ней (1.1). Слоты очереди -
+        слоты админа у срочных; «Опубликовать» по одной идёт слотом 'now'."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(CASE WHEN s.status = 'sent' THEN s.finished_at ELSE s.scheduled_at END) "
+                "FROM scheduled_posts s JOIN urgent_posts u ON u.post_id = s.post_id "
+                "WHERE s.folder_id = ? AND s.origin = ? AND ((s." + _HELD + " AND u.status = 'queued') "
+                "OR (s.status = 'sent' AND u.status = 'published' AND s.finished_at >= ?))",
+                (folder_id, ORIGIN_ADMIN, sent_since)).fetchone()
+        return _as_dt(row[0]) if row and row[0] else None
+
+    def cancel_post_slots(self, post_id: int, reason: str) -> int:
+        """Убрать все ещё не отправлявшиеся слоты поста (его отвергли в одном из
+        них: «Заменить», «Удалить слот») - иначе пост ушёл бы другим слотом
+        (две подписи города, срочная из «Опубликовать все»). Сколько убрано."""
+        with self.connect() as conn:
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM scheduled_posts WHERE post_id = ? AND status = 'pending' AND attempts = 0",
+                (post_id,)).fetchall()]
+        return sum(self.cancel_scheduled(sid, reason=reason) for sid in ids)
+
+    @staticmethod
+    def _settle_queued_urgent(cursor, post_id, status: str) -> None:
+        """Срочная из очереди «Опубликовать все» живёт, пока у её поста есть
+        ждущий или отправляющийся слот. Слотов не осталось, а пост не ушёл -
+        срочная решена: status (skipped - слот удалили или в нём теперь другой
+        пост, failed / missed - слот не ушёл). Зовётся той же транзакцией, что
+        меняет слот."""
+        if post_id is None:
+            return
+        cursor.execute(
+            "UPDATE urgent_posts SET status = ?, decided_at = ? WHERE post_id = ? AND status = 'queued' "
+            "AND NOT EXISTS (SELECT 1 FROM scheduled_posts WHERE post_id = ? AND status IN ('pending', 'sending')) "
+            "AND NOT EXISTS (SELECT 1 FROM posts WHERE id = ? AND is_posted = 1)",
+            (status, clock.utc_now(), post_id, post_id, post_id))
 
     def get_urgent(self, post_id: int) -> Optional[Dict]:
         """Срочная в любом состоянии (пост с полями срочной)."""
@@ -1533,13 +1726,16 @@ class Database:
 
     def _urgent_rows(self, where: str, params, limit: int, order: str = "u.news_at DESC, u.post_id DESC") -> List[Dict]:
         """Посты с полями срочной: word, urgent_status, news_at (datetime),
-        ready_at, media_tries, check_tries; media_urls - список, media_raw - как в базе
-        (по нему replace_post_media проверяет, что медиа не меняли)."""
+        ready_at, media_tries, check_tries, urgent_text и urgent_text_markup
+        (правка админа, None - текст поста), urgent_media_pick (выбор медиа,
+        JSON, None - все); media_urls - список, media_raw - как в базе (по нему
+        replace_post_media проверяет, что медиа не меняли)."""
         with self.connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT p.*, p.media_urls AS media_raw, u.word, u.status AS urgent_status, u.news_at, u.ready_at, "
-                "u.media_tries, u.check_tries "
+                "u.media_tries, u.check_tries, u.text AS urgent_text, u.text_markup AS urgent_text_markup, "
+                "u.media_pick AS urgent_media_pick "
                 "FROM urgent_posts u JOIN posts p ON p.id = u.post_id "
                 f"WHERE {where} ORDER BY {order} LIMIT ?", (*params, limit)).fetchall()
         result = []
@@ -1613,6 +1809,12 @@ class Database:
         with self.connect() as conn:
             conn.execute("DELETE FROM bot_messages WHERE key=?", (key,))
             conn.commit()
+
+    def bot_message_owners(self, prefix: str) -> List[int]:
+        """Чьи сообщения с ключом prefix<число> хранятся (рабочие экраны админов)."""
+        with self.connect() as conn:
+            keys = [r[0] for r in conn.execute("SELECT key FROM bot_messages WHERE key LIKE ?", (prefix + "%",))]
+        return [int(k[len(prefix):]) for k in keys if k[len(prefix):].lstrip("-").isdigit()]
 
     def save_admin_chat(self, user_id: int, chat_id: int):
         with self.connect() as conn:
@@ -1825,10 +2027,12 @@ class Database:
         return result
 
     def is_post_publishing_now(self, post_id: int) -> bool:
-        """Пост уходит по кнопке прямо сейчас или ждёт повтора (слот 'now')."""
+        """Пост уходит по кнопке прямо сейчас или ждёт повтора (слот 'now'),
+        или стоит в очереди «Опубликовать все» (срочная 'queued', 1.1)."""
         with self.connect() as conn:
             row = conn.execute("SELECT 1 FROM scheduled_posts WHERE post_id = ? AND origin = 'now' AND "
-                               + _HELD + " LIMIT 1", (post_id,)).fetchone()
+                               + _HELD + " UNION ALL SELECT 1 FROM urgent_posts WHERE post_id = ? "
+                               "AND status = 'queued' LIMIT 1", (post_id, post_id)).fetchone()
         return row is not None
 
     def is_post_scheduled(self, post_id: int) -> bool:
@@ -1883,27 +2087,34 @@ class Database:
         уже отправляется."""
         import json as _json
         with self.connect() as conn:
+            # Выбор медиа - про медиа прошлого поста: у нового свои (1.1).
             cursor = conn.execute("""
                 UPDATE scheduled_posts
-                SET post_id = ?, text = ?, image_url = ?, media_list = ?, text_markup = ?
+                SET post_id = ?, text = ?, image_url = ?, media_list = ?, text_markup = ?, media_pick = NULL
                 WHERE id = ? AND post_id IS ? AND status = 'pending' AND attempts = 0
             """, (post_id, text, image_url,
                   _json.dumps(media_list) if isinstance(media_list, list) else media_list,
                   text_markup, scheduled_id, expected_post_id))
+            swapped = cursor.rowcount == 1
+            if swapped and expected_post_id != post_id:
+                self._settle_queued_urgent(cursor, expected_post_id, 'skipped')
             conn.commit()
-            return cursor.rowcount == 1
+            return swapped
 
     def update_scheduled_post(self, scheduled_id: int, post_id: int,
-                               text: str, image_url: str, media_list, text_markup: str = None):
-        """Другой пост в слоте плана: текст и его разметка (#92) - вместе.
+                               text: str, image_url: str, media_list, text_markup: str = None,
+                               media_pick: str = None):
+        """Другой пост в слоте плана: текст и его разметка (#92) - вместе, выбор
+        медиа (1.1) - тоже: у другого поста свои медиа, по умолчанию все.
         Состояние не проверяется: зовут "Заменить" (после проверки, что слот
         ждёт) и замена битого фото при отправке (#112, слот в sending)."""
         import json as _json
         with self.connect() as conn:
             cursor = conn.cursor()
+            old = cursor.execute("SELECT post_id FROM scheduled_posts WHERE id = ?", (scheduled_id,)).fetchone()
             cursor.execute("""
                 UPDATE scheduled_posts
-                SET post_id = ?, text = ?, image_url = ?, media_list = ?, text_markup = ?
+                SET post_id = ?, text = ?, image_url = ?, media_list = ?, text_markup = ?, media_pick = ?
                 WHERE id = ?
             """, (
                 post_id,
@@ -1911,8 +2122,11 @@ class Database:
                 image_url,
                 _json.dumps(media_list) if isinstance(media_list, list) else media_list,
                 text_markup,
+                media_pick,
                 scheduled_id
             ))
+            if old and old[0] != post_id:
+                self._settle_queued_urgent(cursor, old[0], 'skipped')
             conn.commit()
 
     @staticmethod
@@ -2520,19 +2734,21 @@ class Database:
                            image_url: str = None, video_url: str = None,
                            signature: str = None, is_ad: int = 0,
                            folder_id: int = None, media_list: str = None,
-                           text_markup: str = None, origin: str = ORIGIN_PLAN) -> int:
+                           text_markup: str = None, origin: str = ORIGIN_PLAN, media_pick=None) -> int:
         """text - простой текст, text_markup - разметка MAX к нему (JSON) или
         None; HTML собирается при отправке (utils/message_text.py, #92).
-        origin - см. ORIGIN_PLAN / ORIGIN_NOW."""
+        origin - см. ORIGIN_PLAN / ORIGIN_NOW. media_pick - выбор медиа админом
+        (номера, None - все; utils/media_items.load_pick)."""
+        from utils.media_items import dump_pick, load_pick
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT INTO scheduled_posts
                 (post_id, channel_ids, scheduled_at, text, image_url, video_url, signature, is_ad, folder_id,
-                 media_list, text_markup, origin)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 media_list, text_markup, origin, media_pick)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (post_id, json.dumps(channel_ids), scheduled_at, text, image_url, video_url, signature, is_ad,
-                  folder_id, media_list, text_markup, origin))
+                  folder_id, media_list, text_markup, origin, dump_pick(load_pick(media_pick))))
             scheduled_id = cursor.lastrowid
             conn.commit()
         return scheduled_id
@@ -2596,14 +2812,22 @@ class Database:
             conn.commit()
 
     def finish_slot(self, scheduled_id: int, status: str, outcome: str = "") -> bool:
-        """sending -> sent / failed: итог отправки."""
+        """sending -> sent / failed / cancelled: итог отправки."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("UPDATE scheduled_posts SET status = ?, outcome = ?, finished_at = ? "
                            "WHERE id = ? AND status = 'sending'",
                            (status, outcome or None, clock.utc_now(), scheduled_id))
+            done = cursor.rowcount == 1
+            if done and status != 'sent':
+                self._settle_slot_urgent(cursor, scheduled_id, 'skipped' if status == 'cancelled' else 'failed')
             conn.commit()
-            return cursor.rowcount == 1
+            return done
+
+    def _settle_slot_urgent(self, cursor, scheduled_id: int, status: str) -> None:
+        row = cursor.execute("SELECT post_id FROM scheduled_posts WHERE id = ?", (scheduled_id,)).fetchone()
+        if row:
+            self._settle_queued_urgent(cursor, row[0], status)
 
     def retry_slot(self, scheduled_id: int, next_try_at: datetime, outcome: str,
                    unknown_channels: list = ()) -> bool:
@@ -2635,8 +2859,11 @@ class Database:
             cursor = conn.cursor()
             cursor.execute("UPDATE scheduled_posts SET status = 'missed', outcome = ?, finished_at = ? "
                            "WHERE id = ? AND status = 'pending'", (outcome, clock.utc_now(), scheduled_id))
+            done = cursor.rowcount == 1
+            if done:
+                self._settle_slot_urgent(cursor, scheduled_id, 'missed')
             conn.commit()
-            return cursor.rowcount == 1
+            return done
 
     def cancel_scheduled(self, scheduled_id: int, reason: str = "admin") -> bool:
         """pending -> cancelled: слот убран. Строка остаётся - план не займёт это
@@ -2647,8 +2874,11 @@ class Database:
             cursor.execute("UPDATE scheduled_posts SET status = 'cancelled', outcome = ?, finished_at = ? "
                            "WHERE id = ? AND status = 'pending' AND attempts = 0",
                            (reason, clock.utc_now(), scheduled_id))
+            done = cursor.rowcount == 1
+            if done:
+                self._settle_slot_urgent(cursor, scheduled_id, 'skipped')
             conn.commit()
-            return cursor.rowcount == 1
+            return done
 
     def get_all_scheduled(self) -> List[Dict]:
         """Ждущие слоты плана всех городов (для показа админу)."""
@@ -3009,6 +3239,17 @@ class Database:
                          (text, text_markup, scheduled_id))
             conn.commit()
 
+    def set_slot_media_pick(self, scheduled_id: int, pick) -> bool:
+        """Выбор медиа слота (номера, None - все; 1.1). Только у ждущего слота,
+        который ещё не отправлялся; False - слот уже отправляется или ушёл."""
+        from utils.media_items import dump_pick
+        with self.connect() as conn:
+            cursor = conn.execute("UPDATE scheduled_posts SET media_pick = ? "
+                                  "WHERE id = ? AND status = 'pending' AND attempts = 0",
+                                  (dump_pick(pick), scheduled_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
     def update_post_text(self, post_id: int, text: str, text_markup: str = None) -> None:
         """Новый текст поста с его разметкой (или без, тогда старая стирается)."""
         with self.connect() as conn:
@@ -3064,6 +3305,14 @@ class Database:
             )
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_urgent_posts_status ON urgent_posts(status, folder_id, news_at)")
+        # Срочные 1.1 (06.11): правка админа хранится у срочной, а не в посте -
+        # по тексту поста сравнивают отпечатки, и тот же текст из другого
+        # источника иначе пришёл бы как новый. text NULL - текст поста;
+        # media_pick - номера выбранных медиа (JSON), NULL - все.
+        urgent_columns = {row[1] for row in cursor.execute("PRAGMA table_info(urgent_posts)")}
+        for column in ("text", "text_markup", "media_pick"):
+            if column not in urgent_columns:
+                cursor.execute(f"ALTER TABLE urgent_posts ADD COLUMN {column} TEXT")
         # Пост удалён (очистка, админ) - его срочная тоже: одна правда, без сирот.
         cursor.execute("""
             CREATE TRIGGER IF NOT EXISTS trg_posts_deleted_urgent AFTER DELETE ON posts

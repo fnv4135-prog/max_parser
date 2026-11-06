@@ -1,7 +1,7 @@
 # handlers/stopwords.py
 import logging
 from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import is_admin, show_main
+from handlers._kb import is_admin, open_menu, show_main
 from database import db
 from state import set_state, clear_state, in_state, StopWordStates
 from utils.delete_utils import delete_message_later
@@ -36,13 +36,8 @@ def register(dp: MaxDispatcher) -> None:
     async def cmd_stopwords(update: Update, bot) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id): return
-        chat_id = update.chat_id or user_id
         words = db.get_stop_words()
-        await bot.send_message(
-            chat_id=chat_id,
-            text=_sw_text(words),
-            attachments=[inline_keyboard(_sw_kb(words))],
-        )
+        await open_menu(bot, update, user_id, _sw_text(words), _sw_kb(words))
 
     @dp.on_callback("sw_add")
     async def cb_sw_add(update: Update, bot) -> None:

@@ -22,8 +22,8 @@ import re
 import secrets
 
 from database import AI_EXCLUDE, AI_MARKER, db
-from handlers._kb import CITY_COLUMNS, grid, is_admin, is_owner, short_city_name, with_note
-from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard
+from handlers._kb import CITY_COLUMNS, grid, is_admin, is_owner, set_screen, short_city_name, with_note
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from state import AiFilterStates, clear_state, in_state, set_state, user_ai_input, user_ai_pending
 from utils.filter_settings import (MODE_AD_ONLY, MODE_NAMES, MODE_OFF, MODE_REGION, MODES, normalize_phrase,
                                    normalize_word, phrase_problem, stems_in, text_words, word_problem)
@@ -44,14 +44,18 @@ def _folder_name(folder_id: int) -> str:
     return folder['name'] if folder else f"Город #{folder_id}"
 
 
-async def _show(bot, chat_id: int, msg_mid, text, kb) -> None:
+async def _show(bot, chat_id: int, msg_mid, text, kb, user_id: int | None = None) -> None:
+    """Экран настроек правкой msg_mid; не вышло или его нет - новым сообщением,
+    оно становится рабочим экраном админа user_id (1.1)."""
     if msg_mid:
         try:
             await bot.edit_message(msg_mid, text, attachments=[inline_keyboard(kb)])
             return
         except Exception as e:
             log.warning(f"[AI_SETTINGS] экран не обновился (mid={msg_mid}), шлю новым: {type(e).__name__}: {e}")
-    await bot.send_message(chat_id=chat_id, text=text, attachments=[inline_keyboard(kb)])
+    resp = await bot.send_message(chat_id=chat_id, text=text, attachments=[inline_keyboard(kb)])
+    if user_id:
+        await set_screen(bot, user_id, message_id_of(resp))
 
 
 # --- город ---------------------------------------------------------------------------
@@ -305,11 +309,11 @@ def register(dp: MaxDispatcher) -> None:
     async def _city(update: Update, bot, user_id: int, folder_id: int, note: str = None) -> None:
         text, kb = _city_screen(folder_id, user_id, note)
         await bot.answer_callback(update.callback_id)
-        await _show(bot, update.chat_id or user_id, update.message_id, text, kb)
+        await _show(bot, update.chat_id or user_id, update.message_id, text, kb, user_id=user_id)
 
     async def _screen(update: Update, bot, user_id: int, text, kb) -> None:
         await bot.answer_callback(update.callback_id)
-        await _show(bot, update.chat_id or user_id, update.message_id, text, kb)
+        await _show(bot, update.chat_id or user_id, update.message_id, text, kb, user_id=user_id)
 
     @screen("aif|city|", "f", owner=False)
     async def cb_city(update: Update, bot, user_id: int, folder_id: int, extra: list) -> None:
@@ -453,5 +457,5 @@ def register(dp: MaxDispatcher) -> None:
             # вердикты города, и модель отклоняла бы всё, где регион назван иначе.
             # Сначала слова, потом «Выбрать для города».
             body, kb = _new_region(user_id, folder_id, text)
-        await _show(bot, chat_id, data.get("mid"), body, kb)
+        await _show(bot, chat_id, data.get("mid"), body, kb, user_id=user_id)
         return True

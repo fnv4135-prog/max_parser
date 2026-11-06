@@ -57,10 +57,12 @@ def clean_state_and_db():
     urgent = sys.modules.get("scheduler.urgent")
     if urgent is not None:                   # the urgent queue's hourly counters
         urgent._hour.clear()
+        import asyncio
+        urgent._publish_all_lock = asyncio.Lock()    # a lock is bound to the loop of the test that waited on it
     conn = sqlite3.connect(Database().db_path)
     for table in ("scheduled_posts", "posts", "publish_channels", "sources", "autopilot_settings",
                   "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers",
-                  "urgent_posts", "urgent_cities", "urgent_admins",
+                  "urgent_posts", "urgent_cities", "urgent_admins", "urgent_words",
                   "ai_regions", "ai_region_words", "folder_ai_settings", "ai_settings_log",
                   "rejected_posts", "post_fingerprints", "plan_state",
                   "bot_messages", "autopilot_summary_messages"):

@@ -4,7 +4,8 @@ import time
 from datetime import datetime, timedelta
 
 from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of, press
-from handlers._kb import is_admin, show_main, city_button, city_kb, with_note
+from handlers import media_pick
+from handlers._kb import forget_screen, is_admin, open_menu, set_screen, show_main, city_button, city_kb, with_note
 from database import db
 from utils import clock
 from utils.message_text import admin_text, dump_markup, render
@@ -161,25 +162,24 @@ def _empty_kb(folder_id: int, cb_prefix: str = "ap") -> list:
 
 
 def _review_kb(folder_id: int, index: int, total: int, scheduled_id: int, date_str: str, cb_prefix: str = "ap",
-               post_id: int | None = None) -> list:
-    rows = []
-    nav = []
-    if index > 0:
-        nav.append(btn_callback("Пред.", f"{cb_prefix}_review|{folder_id}|{date_str}|{index - 1}"))
-    if index + 1 < total:
-        nav.append(btn_callback(f"След. ({index + 2}/{total})", f"{cb_prefix}_review|{folder_id}|{date_str}|{index + 1}"))
-    else:
-        nav.append(btn_callback("К первому", f"{cb_prefix}_review|{folder_id}|{date_str}|0"))
-    if nav:
-        rows.append(nav)
-    rows.append([
-        btn_callback("Редактировать",    f"{cb_prefix}_edit|{scheduled_id}|{folder_id}|{index}|{date_str}"),
-        # Номер поста, который админ видит: "Заменить" меняет именно его (23.10).
-        btn_callback("Заменить",         f"{cb_prefix}_replace|{folder_id}|{scheduled_id}|{index}|{date_str}"
-                                         + (f"|{post_id}" if post_id else "")),
-    ])
-    rows.append(_back_row(cb_prefix, folder_id))
-    return rows
+               post_id: int | None = None, media: bool = True) -> list:
+    """Карточка поста плана (1.1, владелец 06.11): листание по кругу - «Пред.»
+    на первом ведёт к последнему, «След.» на последнем - к первому; счётчик -
+    в тексте экрана («пост k/N»). media=False - без «Ред. медиа» (реклама:
+    её доставка шлёт все медиа объявления)."""
+    review = f"{cb_prefix}_review|{folder_id}|{date_str}"
+    slot = f"{scheduled_id}|{folder_id}|{index}|{date_str}"
+    edit = [btn_callback("Ред. текст", f"{cb_prefix}_edit|{slot}")]
+    return [
+        [btn_callback("Пред.", f"{review}|{(index - 1) % total}"),
+         btn_callback("След.", f"{review}|{(index + 1) % total}")],
+        ([btn_callback("Ред. медиа", f"{cb_prefix}_media|{slot}")] if media else []) + edit,
+        [btn_callback("К городам", _back_target(cb_prefix, folder_id)),
+         # Номер поста, который админ видит: "Заменить" меняет именно его (23.10).
+         btn_callback("Заменить", f"{cb_prefix}_replace|{folder_id}|{scheduled_id}|{index}|{date_str}"
+                                  + (f"|{post_id}" if post_id else ""))],
+        [btn_callback("Закрыть", "ap_close")],
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -210,10 +210,12 @@ def _review_text(sch: dict, fname: str, index: int, total: int, time_str: str) -
 
 
 async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, date_str: str,
-                       cb_prefix: str = "ap", chat_id: int | None = None, note: str | None = None) -> None:
+                       cb_prefix: str = "ap", chat_id: int | None = None, note: str | None = None,
+                       user_id: int | None = None) -> None:
     """Экран поста плана: правкой сообщения msg_mid или, если его нет (после
-    правки текста), новым сообщением в chat_id. note - итог действия первой
-    строкой ("✅ Пост заменён").
+    правки текста), новым сообщением в chat_id - он становится рабочим экраном
+    админа user_id. note - итог действия первой строкой ("✅ Пост заменён").
+    Медиа - те, что уйдут в канал: выбор админа («Ред. медиа», 1.1).
 
     MAX не принял показ с медиа - пост показывается без них (fallback=yes в
     [REVIEW_TIMING], #48). 22.10 (#81): раньше новое сообщение показывал
@@ -227,10 +229,8 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, dat
         if msg_mid:
             return await bot.edit_message(msg_mid, text, attachments=attachments)
         resp = await bot.send_message(chat_id=chat_id, text=text, attachments=attachments)
-        new_mid = message_id_of(resp)
-        if new_mid:
-            from state import user_main_msg_id
-            user_main_msg_id[chat_id] = new_mid
+        if user_id:
+            await set_screen(bot, user_id, message_id_of(resp))
         return resp
 
     if not msg_mid and not chat_id:
@@ -254,17 +254,17 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, dat
     sched_msk = clock.to_msk(sched_time)
     time_str  = sched_msk.strftime("%H:%M")
 
-    nav_text = with_note(note, _review_text(sch, fname, index, total, time_str))
-
     post       = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
-    media_urls = []
-    if post:
-        from utils.post_sender import get_media_urls
-        media_urls = get_media_urls(post) or []
+    media_urls, total_media = _slot_media(sch, post)
+    picked = media_pick.note(sch.get('media_pick'), total_media)
+    nav_text = with_note(note, _review_text(sch, fname, index, total, time_str))
+    if picked:
+        nav_text += Markup("\n\n{}").format(picked)
 
     db_s = time.monotonic() - started
     from utils.post_sender import send_with_media, upload_all_timed
-    kb_att = inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix, sch.get('post_id')))
+    kb_att = inline_keyboard(_review_kb(folder_id, index, total, sch['id'], date_str, cb_prefix, sch.get('post_id'),
+                                        media=not sch.get('is_ad')))
     uploaded = await upload_all_timed(bot, media_urls)
     timing = uploaded[1]
 
@@ -283,6 +283,15 @@ async def _show_review(bot, folder_id: int, index: int, msg_mid: str | None, dat
             log.error(f"[REVIEW] план не показан и без медиа: {e2}")
     _log_review_timing(folder_id, sch['id'], timing, db_s, time.monotonic() - shown, fallback,
                        time.monotonic() - started)
+
+
+def _slot_media(sch: dict, post: dict | None) -> tuple:
+    """(медиа, которые уйдут в канал, сколько медиа у поста всего) - как их
+    соберёт доставка (scheduler/delivery._slot_post)."""
+    from scheduler.delivery import _slot_post
+    from utils.post_sender import get_media_urls
+    full = get_media_urls(_slot_post({**sch, 'media_pick': None}, post))
+    return get_media_urls(_slot_post(sch, post)) if sch.get('media_pick') is not None else full, len(full)
 
 
 # ---------------------------------------------------------------------------
@@ -351,6 +360,15 @@ async def _slot_already_sent(bot, cb_id, scheduled_id: int, folder_id: int, inde
     return True
 
 
+def _drop_other_slots(post_id: int, reason: str) -> None:
+    """Пост отвергли в одном слоте («Заменить», «Удалить слот») - его другие
+    ждущие слоты убираются: две подписи города, срочная из «Опубликовать
+    все» (1.1). Иначе удалённый пост ушёл бы в другой канал своим слотом."""
+    dropped = db.cancel_post_slots(post_id, reason)
+    if dropped:
+        log.info(f"[AUTOPILOT] пост {post_id}: убрано других слотов {dropped}")
+
+
 def _no_replacement_kb(folder_id: int, scheduled_id: int, index: int, date_str: str, cb_prefix: str) -> list:
     """Экран 'нет кандидата на замену' - вместо тупикового уведомления
     даём явный, но защищённый двумя шагами выход из ситуации."""
@@ -372,11 +390,7 @@ def register(dp: MaxDispatcher) -> None:
         if not folders:
             await bot.send_message(chat_id=chat_id, text="Нет городов.")
             return
-        await bot.send_message(
-            chat_id=chat_id,
-            text=Markup("<b>Автопилот</b>\n\nВыберите город:"),
-            attachments=[inline_keyboard(_cities_kb(folders))],
-        )
+        await open_menu(bot, update, user_id, Markup("<b>Автопилот</b>\n\nВыберите город:"), _cities_kb(folders))
 
     @dp.on_callback("ap_city|")
     async def cb_ap_city(update: Update, bot) -> None:
@@ -823,6 +837,7 @@ def register(dp: MaxDispatcher) -> None:
             await _show_review(bot, folder_id, index, msg_mid, date_str, cb_prefix, note=f"⚠️ {SLOT_CHANGED}")
             return
         if old_post_id and old_post_id != replacement['id']:
+            _drop_other_slots(old_post_id, "admin: replaced in another slot")
             try:
                 db.delete_post(old_post_id, reason="replace")
             except Exception as e:
@@ -861,6 +876,7 @@ def register(dp: MaxDispatcher) -> None:
                                      date_str, cb_prefix)
             return
         if old_post_id:
+            _drop_other_slots(old_post_id, "admin: deleted in another slot")
             try:
                 db.delete_post(old_post_id, reason="slot_deleted")
             except Exception as e:
@@ -931,6 +947,79 @@ def register(dp: MaxDispatcher) -> None:
         }
         await bot.answer_callback(cb_id)
 
+    def _slot_parts(payload: str) -> tuple | None:
+        """(слот, город, номер на экране, дата) из кнопки «Ред. медиа»; None -
+        кнопка испорчена."""
+        parts = payload.split("|")
+        if len(parts) < 3 or not (parts[1].isdigit() and parts[2].isdigit()) or (
+                len(parts) > 3 and not parts[3].isdigit()):
+            return None
+        return (int(parts[1]), int(parts[2]), int(parts[3]) if len(parts) > 3 else 0,
+                parts[4] if len(parts) > 4 else clock.msk_now().strftime("%Y-%m-%d"))
+
+    async def _media_screen(update: Update, bot, sch: dict, folder_id: int, index: int, date_str: str,
+                            cb_prefix: str) -> None:
+        post = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
+        _, total = _slot_media(sch, post)
+        slot = f"{sch['id']}|{folder_id}|{index}|{date_str}"
+        text, kb = media_pick.screen(total, sch.get('media_pick'), f"{cb_prefix}_mp|{slot}",
+                                     f"{cb_prefix}_review|{folder_id}|{date_str}|{index}")
+        try:
+            await bot.edit_message(update.message_id, text, attachments=[inline_keyboard(kb)])
+        except Exception as e:
+            log.warning(f"[REVIEW] экран выбора медиа не показан (mid={update.message_id}): {type(e).__name__}: {e}")
+
+    @dp.on_callback("ap_media|")
+    @dp.on_callback("today_media|")
+    async def cb_media(update: Update, bot) -> None:
+        """«Ред. медиа» поста плана (1.1): выбор - у слота, пост не меняется."""
+        user_id = update.user_id
+        if not user_id or not is_admin(user_id): return
+        payload = update.callback_data or ""
+        cb_prefix = _cb_prefix(payload)
+        parts = _slot_parts(payload)
+        if parts is None:
+            await bot.answer_callback(update.callback_id)
+            return
+        scheduled_id, folder_id, index, date_str = parts
+        if await _slot_already_sent(bot, update.callback_id, scheduled_id, folder_id, index, update.message_id,
+                                    date_str, cb_prefix):
+            return
+        if db.get_scheduled_by_id(scheduled_id).get('is_ad'):
+            await bot.answer_callback(update.callback_id, "У рекламы медиа не выбираются")
+            return
+        await bot.answer_callback(update.callback_id)
+        await _media_screen(update, bot, db.get_scheduled_by_id(scheduled_id), folder_id, index, date_str, cb_prefix)
+
+    @dp.on_callback("ap_mp|")
+    @dp.on_callback("today_mp|")
+    async def cb_media_pick(update: Update, bot) -> None:
+        """Галочка на экране выбора медиа слота - сохраняется сразу."""
+        user_id = update.user_id
+        if not user_id or not is_admin(user_id): return
+        payload = update.callback_data or ""
+        cb_prefix = _cb_prefix(payload)
+        parts = _slot_parts(payload)
+        if parts is None:
+            await bot.answer_callback(update.callback_id)
+            return
+        scheduled_id, folder_id, index, date_str = parts
+        key = media_pick.key_of(payload)
+        sch = db.get_scheduled_by_id(scheduled_id)
+        if sch is None or key is None or sch.get('is_ad'):
+            await bot.answer_callback(update.callback_id)
+            return
+        post = db.get_post_by_id(sch['post_id']) if sch.get('post_id') else None
+        _, total = _slot_media(sch, post)
+        from utils.media_items import toggle_pick
+        pick = toggle_pick(sch.get('media_pick'), total, key)
+        if not db.set_slot_media_pick(scheduled_id, pick):
+            await _slot_already_sent(bot, update.callback_id, scheduled_id, folder_id, index, update.message_id,
+                                     date_str, cb_prefix)
+            return
+        await bot.answer_callback(update.callback_id)
+        await _media_screen(update, bot, db.get_scheduled_by_id(scheduled_id), folder_id, index, date_str, cb_prefix)
+
     @dp.on_callback("ap_edit_cancel|")
     @dp.on_callback("today_edit_cancel|")
     async def cb_edit_cancel(update: Update, bot) -> None:
@@ -990,11 +1079,7 @@ def register(dp: MaxDispatcher) -> None:
         if kb is None:
             await bot.send_message(chat_id=chat_id, text="Нет городов с включённым автопилотом.")
             return
-        await bot.send_message(
-            chat_id=chat_id,
-            text="Выберите город для просмотра плана:",
-            attachments=[inline_keyboard(kb)],
-        )
+        await open_menu(bot, update, user_id, "Выберите город для просмотра плана:", kb)
 
     # ------------------------------------------------------------------
     # FSM: редактирование текста запланированного поста
@@ -1035,11 +1120,12 @@ def register(dp: MaxDispatcher) -> None:
         if prompt_mid:
             try:
                 await bot.delete_message(prompt_mid)
+                forget_screen(user_id, prompt_mid)
             except Exception:
                 pass
 
         if folder_id is not None:
             chat_id = update.chat_id or user_id
             date_str = data.get('date') or clock.msk_now().strftime("%Y-%m-%d")
-            await _show_review(bot, folder_id, index, None, date_str, cb_prefix, chat_id=chat_id)
+            await _show_review(bot, folder_id, index, None, date_str, cb_prefix, chat_id=chat_id, user_id=user_id)
         return True
