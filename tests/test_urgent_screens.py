@@ -1,10 +1,11 @@
-"""The "Срочные" screens from the admin's side (#81, version 1, 04.11).
+"""The "Срочные" screens from the admin's side (#81; version 1 - 04.11,
+1.1 - the owner's decisions of 05-06.11).
 
-Built like the autopilot (the owner): the "Срочные" screen lists the cities
-with a queue and "Все срочные (N)", "Города" turns cities on with check marks
-as in the ad flow, "Уведомления" is each admin's own. A card: "Далее",
-"Опубликовать", "Редактировать", "К списку"; the queue of one city or of all;
-when it ends, the "Срочные" screen comes back with the result on top.
+The "Срочные" screen: "Все срочные (M)", "Настройки", "Закрыть", "Назад"; no
+city filter - the city is in each card's title. "Настройки": "Города" (check
+marks as in the ad flow), "Срочные слова", "Уведомления" (each admin's own).
+A card: "Срочная k/N · город"; "Пред." / "Далее" only browse, round the list;
+"Удалить" asks first; "Опубликовать" asks first; old buttons still work.
 
 Publishing (23.10, max_api/press.py): the screen says at once that it is
 publishing, then shows the next urgent post with the result on top; when
@@ -71,32 +72,51 @@ def test_all_cities_off_says_how_to_turn_them_on():
     a = admin()
     a.press("menu_urgent")
     text, buttons = last(a.bot)
-    assert "Срочные выключены во всех городах" in text
-    assert labels(buttons) == ["Города: включено 0 из 1", "Уведомления: вкл", "Закрыть"]
+    assert "Срочные выключены во всех городах" in text and "«Настройки» - «Города»" in text
+    assert labels(buttons) == ["Все срочные (0)", "Настройки", "Закрыть", "Назад"]
+    assert payloads(buttons) == ["urg_all", "urg_settings", "urg_close", "urg_back"]
 
 
-def test_the_screen_lists_the_cities_with_a_queue():
+def test_the_screen_counts_the_queue_without_city_buttons():
     city()
     urgent("vk_-1_1", 5)
     urgent("vk_-1_2", 6)
     urgent("vk_-8_1", 7, folder_id=OTHER)
-    db.set_urgent_mode([OTHER], "manual")
     a = admin()
     a.say("/urgent")
     text, buttons = last(a.bot)
     assert "В очереди: 3 в 2 городах" in text
-    assert labels(buttons) == ["Все срочные (3)", "Город (2)", "Казань (1)", "Города: включено 2 из 2",
-                               "Уведомления: вкл", "Закрыть"]
-    assert payloads(buttons)[:3] == ["urg_all", "urg_city|1", f"urg_city|{OTHER}"]
+    assert labels(buttons) == ["Все срочные (3)", "Настройки", "Закрыть", "Назад"]
 
 
-def test_a_city_without_a_queue_has_no_button_and_an_empty_queue_says_so():
+def test_an_empty_queue_says_so_and_all_still_answers():
     city()
     db.set_urgent_mode([1, OTHER], "manual")
     a = admin()
     a.press("menu_urgent")
+    assert "Новых срочных нет." in last(a.bot)[0]
+    a.press("urg_all")
+    assert "Новых срочных нет." in last(a.bot)[0] and "Новых срочных нет." in a.bot.answers()
+
+
+def test_back_and_close_lead_to_the_main_menu():
+    a = admin()
+    a.press("urg_back")
+    assert "Главное меню" in last(a.bot)[0]
+    a.press("urg_close")
+    assert "Главное меню" in last(a.bot)[0]
+
+
+def test_settings_hold_cities_words_and_notices():
+    city()
+    db.set_urgent_mode([OTHER], "manual")
+    db.add_urgent_word("пожар")
+    a = admin()
+    a.press("urg_settings")
     text, buttons = last(a.bot)
-    assert "Новых срочных нет." in text and labels(buttons)[0] == "Города: включено 2 из 2"
+    assert "Города: включено 1 из 2" in text and "Срочных слов: 1, исключений: 0" in text
+    assert labels(buttons) == ["Города", "Срочные слова", "Закрыть", "Уведомления: вкл", "Назад"]
+    assert payloads(buttons) == ["urg_cities", "urg_words", "urg_close", "urg_notify", "urg_home"]
 
 
 def test_cities_are_turned_on_with_check_marks_and_saved_at_once():
@@ -114,8 +134,9 @@ def test_cities_are_turned_on_with_check_marks_and_saved_at_once():
     assert db.urgent_modes() == {1: "off", OTHER: "off"}
     a.press("urg_cty|2")                                      # not a city with the AI filter: ignored
     assert db.urgent_modes() == {1: "off", OTHER: "off"}
-    a.press("urg_home")
-    assert labels(last(a.bot)[1])[0] == "Города: включено 0 из 2"
+    assert payloads(last(a.bot)[1])[-1] == "urg_settings"     # "Готово" - back to the settings
+    a.press("urg_settings")
+    assert "Города: включено 0 из 2" in last(a.bot)[0]
 
 
 def test_notices_are_each_admins_own_and_turning_them_off_removes_the_current_one():
@@ -131,7 +152,7 @@ def test_notices_are_each_admins_own_and_turning_them_off_removes_the_current_on
     a.press("urg_notify")
     assert db.urgent_admin(ADMIN)["notify"] is False and db.urgent_admin(2)["notify"] is True
     assert ("delete", notice) in a.bot.calls
-    assert "Уведомления: выкл" in labels(last(a.bot)[1])
+    assert "Уведомления: выкл" in labels(last(a.bot)[1]) and "Срочные: настройки" in last(a.bot)[0]
     a.press("urg_notify")
     assert db.urgent_admin(ADMIN)["notify"] is True and state(pid) == "ready"
 
@@ -146,55 +167,138 @@ def test_the_notice_button_turns_the_notice_into_the_screen():
     assert db.get_bot_message(urgent_jobs.notice_key(ADMIN)) is None
 
 
-# --- the queue ---------------------------------------------------------------------
+# --- the card and browsing -----------------------------------------------------------
 
-def test_a_city_queue_shows_only_that_city_newest_first_then_the_list():
+def test_the_card_names_its_city_and_place_and_has_the_new_buttons():
     city()
     urgent("vk_-8_1", 1, folder_id=OTHER)
-    newer, older = urgent("vk_-1_1", 3), urgent("vk_-1_2", 9)
-    a = admin()
-    a.press("urg_city|1")
-    text, buttons = last(a.bot)
-    assert "vk_-1_1" in text and "<b>СРОЧНАЯ</b> — Город" in text and "Ключевое слово: <b>пожар</b>" in text
-    assert "В очереди: 2" in text and "Время новости: " in text and " МСК" in text
-    assert payloads(buttons) == [f"urg_next|{newer}|1", f"urg_pub|{newer}|1", f"urg_edit|{newer}|1", "urg_home"]
-    a.press(f"urg_next|{newer}|1")
-    assert "vk_-1_2" in last(a.bot)[0]
-    a.press(f"urg_next|{older}|1")
-    text, _ = last(a.bot)
-    assert "<b>Срочные</b>" in text and "В очереди: 1 в 1 городе" in text      # Kazan's is still waiting
-
-
-def test_all_urgent_posts_go_across_the_cities_newest_first():
-    city()
-    first = urgent("vk_-8_1", 1, folder_id=OTHER)
-    second = urgent("vk_-1_1", 3)
+    pid = urgent("vk_-1_1", 3)
     a = admin()
     a.press("urg_all")
-    assert "Казань" in last(a.bot)[0]
-    a.press(f"urg_next|{first}|all")
-    assert "vk_-1_1" in last(a.bot)[0] and state(first) == "skipped"
-    a.press(f"urg_next|{second}|all")
-    assert "Новых срочных нет." in last(a.bot)[0]
+    a.press(f"urg_next|{db.next_urgent()['id']}")
+    text, buttons = last(a.bot)
+    assert "<b>Срочная 2/2 · Город</b>" in text and "vk_-1_1" in text and "Ключевое слово: <b>пожар</b>" in text
+    assert "Время новости: " in text and " МСК" in text
+    assert labels(buttons) == ["Пред.", "Далее", "Ред. медиа", "Ред. текст", "Удалить", "Опубликовать",
+                               "Опубликовать все", "Назад", "Закрыть"]
+    assert payloads(buttons) == [f"urg_prev|{pid}", f"urg_next|{pid}", f"urg_media|{pid}", f"urg_edit|{pid}",
+                                 f"urg_del|{pid}", f"urg_pub|{pid}", f"urg_puball|{pid}", "urg_home", "urg_close"]
 
 
-def test_buttons_drawn_before_04_11_still_work():
+def fingerprinted(text):
+    """The text is in post_fingerprints: it will not come back from another source."""
+    from utils.dedup import compute_fingerprint
+    conn = sqlite3.connect(db.db_path)
+    found = conn.execute("SELECT 1 FROM post_fingerprints WHERE folder_id = 1 AND fingerprint = ?",
+                         (compute_fingerprint(text),)).fetchone()
+    conn.close()
+    return found is not None
+
+
+def _shown(bot):
+    """The key of the urgent post on the last card."""
+    text = last(bot)[0]
+    return next(word for word in text.split() if word.startswith("vk_"))
+
+
+def test_browsing_goes_round_both_ways_and_only_browses():
+    """Seven posts, newest first; "Далее" from the oldest is the newest,
+    "Пред." from the newest is the oldest; a new post that came between the
+    presses does not move the order; nothing is taken off the screen."""
+    keys = [f"vk_-1_{i}" for i in range(1, 8)]
+    ids = {key: urgent(key, 10 + 5 * i) for i, key in enumerate(keys)}      # vk_-1_1 is the newest
+    a = admin()
+    a.press("urg_all")
+    seen = [_shown(a.bot)]
+    for _ in range(3):
+        a.press(f"urg_next|{ids[seen[-1]]}")
+        seen.append(_shown(a.bot))
+    fresh = urgent("vk_-1_new", 1)                                          # newer than all of them
+    for _ in range(4):
+        a.press(f"urg_next|{ids[seen[-1]]}")
+        seen.append(_shown(a.bot))
+    assert seen == keys + ["vk_-1_new"]                                     # from the oldest - the newest now
+    ids["vk_-1_new"] = fresh
+    assert "Срочная 1/8" in last(a.bot)[0]
+    a.press(f"urg_prev|{fresh}")                                            # before the newest - the oldest
+    assert _shown(a.bot) == "vk_-1_7" and "Срочная 8/8" in last(a.bot)[0]
+    back = []
+    for _ in range(3):
+        a.press(f"urg_prev|{ids[_shown(a.bot)]}")
+        back.append(_shown(a.bot))
+    assert back == ["vk_-1_6", "vk_-1_5", "vk_-1_4"]
+    assert {state(pid) for pid in ids.values()} == {"ready"}
+    assert not any(c[0] == "send" for c in a.bot.calls)
+
+
+def test_one_post_browses_to_itself():
+    pid = urgent("vk_-1_1", 1)
+    a = admin()
+    a.press(f"urg_next|{pid}")
+    assert _shown(a.bot) == "vk_-1_1" and "Срочная 1/1" in last(a.bot)[0]
+    a.press(f"urg_prev|{pid}")
+    assert _shown(a.bot) == "vk_-1_1"
+
+
+def test_buttons_of_the_old_screens_still_work_and_only_browse():
+    city()
     newer = urgent("vk_-1_1", 1)
     urgent("vk_-1_2", 5)
+    urgent("vk_-8_1", 7, folder_id=OTHER)
     a = admin()
-    a.press(f"urg_next|{newer}")                              # no queue in the payload: all cities
-    assert "vk_-1_2" in last(a.bot)[0] and state(newer) == "skipped"
+    a.press(f"urg_next|{newer}|1")                            # "Далее" of a city queue
+    assert _shown(a.bot) == "vk_-1_2" and state(newer) == "ready"
+    a.press(f"urg_next|{newer}")                              # before 04.11: no queue in the payload
+    assert _shown(a.bot) == "vk_-1_2" and state(newer) == "ready"
+    a.press(f"urg_city|{OTHER}")                              # a city button: all urgent posts now
+    assert _shown(a.bot) == "vk_-1_1"
+    a.press(f"urg_pub_cancel|{newer}|all")
+    assert _shown(a.bot) == "vk_-1_1"
+    a.press("urg_next|broken")                                # a broken button: the newest, no error
+    assert _shown(a.bot) == "vk_-1_1"
 
 
-def test_next_moves_on_and_remembers_the_skip():
-    newer = urgent("vk_-1_1", 1, text="Пожар в центре города: горит склад, движение по Ленина перекрыто")
+# --- "Удалить" -------------------------------------------------------------------------
+
+def test_delete_asks_first_and_no_keeps_the_post():
+    pid = urgent("vk_-1_1", 1)
+    a = admin()
+    a.press(f"urg_del|{pid}")
+    text, buttons = last(a.bot)
+    assert text.startswith("Удалить срочную?") and payloads(buttons) == [f"urg_del_yes|{pid}", f"urg_del_no|{pid}"]
+    a.press(f"urg_del_no|{pid}")
+    assert _shown(a.bot) == "vk_-1_1" and state(pid) == "ready"
+    assert not fingerprinted(db.get_post_by_id(pid)["text"])
+
+
+def test_delete_takes_the_post_off_for_everyone_and_remembers_its_text():
+    city()
+    text = "Пожар в центре города: горит склад, движение по Ленина перекрыто"
+    pid = urgent("vk_-1_1", 1, text=text)
+    copy = urgent("vk_-8_1", 2, text=text, folder_id=OTHER)
     urgent("vk_-1_2", 5)
     a = admin()
-    a.press(f"urg_next|{newer}|all")
-    assert "vk_-1_2" in screens(a.bot)[-1]
-    assert db.get_urgent(newer)["urgent_status"] == "skipped"
-    assert db.post_is_duplicate(1, db.get_post_by_id(newer)["text"])      # the same text will not come back
-    assert not any(s.startswith("⏳") for s in screens(a.bot))           # quick: no progress flash
+    a.press(f"urg_del_yes|{pid}")
+    assert state(pid) == "skipped" and state(copy) == "duplicate"
+    assert fingerprinted(text)                                              # the same text will not come back
+    final = last(a.bot)[0]
+    assert final.startswith("✅ Срочная удалена, ещё 1 дублей снято из очереди") and "vk_-1_2" in final
+
+
+def test_delete_from_an_old_screen_does_not_take_a_post_being_published():
+    pid = urgent("vk_-1_1", 1)
+    assert db.claim_urgent(pid)                                      # another admin is publishing it
+    a = admin()
+    a.press(f"urg_del_yes|{pid}")
+    assert state(pid) == "publishing" and last(a.bot)[0].startswith("⚠️ Эту срочную уже публикуют")
+
+
+def test_deleting_the_last_one_returns_to_the_list():
+    pid = urgent("vk_-1_1", 1)
+    a = admin()
+    a.press(f"urg_del_yes|{pid}")
+    final = last(a.bot)[0]
+    assert final.startswith("✅ Срочная удалена") and "Новых срочных нет." in final
 
 
 def test_a_card_older_than_three_hours_is_not_published():
@@ -403,19 +507,49 @@ def test_the_result_stays_when_the_next_post_does_not_open(monkeypatch):
 
 # --- editing -----------------------------------------------------------------------
 
-def test_cancel_and_edit_come_back_to_the_same_post_in_the_same_queue():
+def test_cancel_and_edit_come_back_to_the_same_post():
     city()
     urgent("vk_-8_1", 1, folder_id=OTHER)
     pid = urgent("vk_-1_1", 3)
     a = admin()
-    a.press(f"urg_edit|{pid}|1")
-    assert payloads(last(a.bot)[1]) == [f"urg_edit_cancel|{pid}|1"]
-    a.press(f"urg_edit_cancel|{pid}|1")
-    assert "vk_-1_1" in last(a.bot)[0] and payloads(last(a.bot)[1])[0] == f"urg_next|{pid}|1"
-    a.press(f"urg_edit|{pid}|1")
+    a.press(f"urg_edit|{pid}")
+    assert payloads(last(a.bot)[1]) == [f"urg_edit_cancel|{pid}"]
+    a.press(f"urg_edit_cancel|{pid}")
+    assert "vk_-1_1" in last(a.bot)[0] and payloads(last(a.bot)[1])[0] == f"urg_prev|{pid}"
+    a.press(f"urg_edit|{pid}|1")                                           # an old button with a queue
     a.say("Пожар потушен, пострадавших нет")
     text, buttons = last(a.bot)
-    assert "Пожар потушен" in text and payloads(buttons)[0] == f"urg_next|{pid}|1"
+    assert "Пожар потушен" in text and "Текст изменён: в канал уйдёт этот" in text
+    assert payloads(buttons)[0] == f"urg_prev|{pid}"
+
+
+def test_edited_text_goes_to_the_channel_and_the_post_stays_as_it_was():
+    """06.11: the post is what the fingerprints compare - the same text from
+    another source must still be recognised."""
+    pid = urgent("vk_-1_1", 1, text="Пожар в центре города: горит склад, движение по Ленина перекрыто")
+    original = db.get_post_by_id(pid)["text"]
+    a = admin()
+    a.press(f"urg_edit|{pid}")
+    assert original in str(last(a.bot)[0])                                 # the prompt shows the post's text
+    a.say("Пожар потушен, пострадавших нет")
+    assert db.get_post_by_id(pid)["text"] == original
+    a.press(f"urg_edit|{pid}")
+    assert "Пожар потушен" in str(last(a.bot)[0])                          # the second edit starts from the first
+    a.press(f"urg_edit_cancel|{pid}")
+    a.press(f"urg_pub_confirm|{pid}")
+    assert [c[2] for c in a.bot.sends_to(-502)] == ["Пожар потушен, пострадавших нет"]
+    assert a.bot.sends_to(-501)[0][2].startswith("Пожар потушен, пострадавших нет")
+    assert db.get_post_by_id(pid)["text"] == original and fingerprinted(original)
+
+
+def test_an_edit_sent_after_the_post_was_published_is_not_applied():
+    pid = urgent("vk_-1_1", 1)
+    a = admin()
+    a.press(f"urg_edit|{pid}")
+    assert db.claim_urgent(pid)                                             # another admin published it meanwhile
+    a.say("Пожар потушен")
+    assert db.get_urgent(pid)["urgent_text"] is None
+    assert "правка не применена" in last(a.bot)[0]
 
 
 def test_a_copy_still_waiting_for_the_model_is_dismissed_too():
@@ -428,7 +562,7 @@ def test_a_copy_still_waiting_for_the_model_is_dismissed_too():
     copy = db.get_post_by_source_id("vk_-8_9")["id"]
     db.set_urgent_mode([OTHER], "manual")
     assert db.queue_urgent(copy, "пожар") and state(copy) == "check"
-    admin().press(f"urg_next|{pid}|all")
+    admin().press(f"urg_del_yes|{pid}")
     assert state(copy) == "duplicate"
 
 

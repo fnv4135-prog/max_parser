@@ -35,7 +35,7 @@ from datetime import UTC, datetime, timedelta
 from database import ORIGIN_NOW, ORIGIN_PLAN, db
 from max_api import MaxAPIError, MaxNetworkError
 from scheduler.autopilot_jobs import mark_hungry
-from utils import ad_media, clock
+from utils import ad_media, clock, media_items
 
 log = logging.getLogger(__name__)
 
@@ -90,12 +90,13 @@ def error_kind(e: Exception) -> str:
 def _slot_post(sch: dict, post: dict | None) -> dict:
     """Что публиковать в слоте: текст слота (его правил админ) вместе со своей
     разметкой, иначе текст поста со своей - разметка относится только к своему
-    тексту."""
+    тексту. Медиа - слота или поста; выбрал админ (media_pick, 1.1) - только
+    выбранные, а не выбрал ни одного - пост уходит текстом."""
     if sch.get('text'):
         text, markup = sch['text'], sch.get('text_markup')
     else:
         text, markup = (post['text'], post.get('text_markup')) if post else ('', None)
-    return {
+    publish = {
         'id':         post['id'] if post else None,
         'text':       text,
         'text_markup': markup,
@@ -105,6 +106,12 @@ def _slot_post(sch: dict, post: dict | None) -> dict:
         'image_url':  sch.get('image_url') or (post.get('image_url') if post else None),
         'media_urls': sch.get('media_list') or (post.get('media_urls') if post else None),
     }
+    pick = media_items.load_pick(sch.get('media_pick'))
+    if pick is not None:
+        from utils.post_sender import get_media_urls
+        publish['media_urls'] = media_items.apply_pick(get_media_urls(publish), pick)
+        publish['image_url'] = None        # иначе пост без выбранных медиа ушёл бы с фото по ссылке
+    return publish
 
 
 async def _send_scheduled_ad(bot, channel_id: int, sch: dict) -> None:
@@ -216,8 +223,11 @@ def _media_only_failure(publish: dict, sent: list, errors: dict) -> bool:
 
 
 def _edited_by_admin(sch: dict, post: dict | None) -> bool:
-    """Текст слота правил админ: его работу на чужой пост не меняем. Свой
-    текст у слота без поста - тоже правка: сравнить не с чем."""
+    """Текст слота правил админ или выбрал медиа (1.1): его работу на чужой
+    пост не меняем. Свой текст у слота без поста - тоже правка: сравнить не с
+    чем."""
+    if sch.get('media_pick') is not None:
+        return True
     if not sch.get('text'):
         return False
     if not post:
@@ -246,7 +256,7 @@ def _restore(sch: dict) -> None:
     """Замена не ушла: в слоте снова его пост - итог слота про него."""
     db.update_scheduled_post(sch['id'], post_id=sch.get('post_id'), text=sch.get('text'),
                              image_url=sch.get('image_url'), media_list=sch.get('media_list'),
-                             text_markup=sch.get('text_markup'))
+                             text_markup=sch.get('text_markup'), media_pick=sch.get('media_pick'))
 
 
 async def _replace_broken_post(bot, sch: dict, broken: dict) -> tuple:
@@ -569,8 +579,12 @@ async def deliver_due(bot) -> None:
 
 async def deliver_new(bot, slot_id: int) -> dict:
     """Только что созданный слот "сейчас" - сразу в доставку. Между созданием
-    и claim_slot нет await: минутная задача слот не перехватит."""
-    db.claim_slot(slot_id, clock.utc_now())
+    и claim_slot нет await: минутная задача слот не перехватит. Если всё же
+    перехватила (вызывающий успел что-то подождать после создания) - слот
+    доставляет она, второй раз не шлём: итог "pending"."""
+    if not db.claim_slot(slot_id, clock.utc_now()):
+        log.warning(f"[SCHED] слот id={slot_id} уже доставляется - второй раз не шлём")
+        return {"status": "pending", "sent": [], "errors": {}}
     return await _attempt(bot, db.get_scheduled_by_id(slot_id))
 
 
@@ -579,7 +593,8 @@ async def publish_now(bot, post: dict, targets: list, folder_id: int | None = No
     что у плана, - сверка, повторы, итог в базе. targets - [(канал, подпись)];
     у каналов с разной подписью - свой слот. Возвращает {'sent': [...],
     'failed': [...], 'retrying': [...]} - каналы; retrying дойдут в следующие
-    минуты (check_scheduled_posts)."""
+    минуты (check_scheduled_posts). Выбор медиа админом - post['media_pick']
+    (номера, None - все: utils/media_items.load_pick)."""
     by_signature: dict = {}
     for channel_id, signature in targets:
         by_signature.setdefault(signature, []).append(str(channel_id))
@@ -598,7 +613,7 @@ async def publish_now(bot, post: dict, targets: list, folder_id: int | None = No
             post['id'], channels, clock.utc_now(), text=post.get('text'), image_url=post.get('image_url'),
             signature=signature, folder_id=folder_id if folder_id is not None else post.get('folder_id'),
             media_list=json.dumps(media) if isinstance(media, list) else media,
-            text_markup=post.get('text_markup'), origin=ORIGIN_NOW)
+            text_markup=post.get('text_markup'), origin=ORIGIN_NOW, media_pick=post.get('media_pick'))
         outcome = await deliver_new(bot, slot_id)
         result["sent"] += outcome["sent"]
         rest = [ch for ch in channels if ch not in outcome["sent"]]

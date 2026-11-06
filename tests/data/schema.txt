@@ -17,14 +17,14 @@ table posts ai_model:TEXT,ai_model_says:TEXT,ai_reject_reason:TEXT,author:TEXT,f
 table publish_channels channel_id:TEXT,channel_name:TEXT,channel_username:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,signature:TEXT
 table rejected_posts attempts:INTEGER,final:INTEGER,folder_id:INTEGER,reason:TEXT,rejected_at:TIMESTAMP,source_key:TEXT
 table removed_by_admin ai_model:TEXT,ai_reject_reason:TEXT,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,removed_at:TIMESTAMP,source_key:TEXT,source_name:TEXT,text:TEXT,url:TEXT
-table scheduled_posts attempts:INTEGER,channel_ids:TEXT,created_at:TIMESTAMP,finished_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_ad:INTEGER,media_list:TEXT,next_try_at:TIMESTAMP,origin:TEXT,outcome:TEXT,post_id:INTEGER,scheduled_at:TIMESTAMP,sending_at:TIMESTAMP,sent_channels:TEXT,signature:TEXT,status:TEXT,text:TEXT,text_markup:TEXT,unknown_channels:TEXT,video_url:TEXT
+table scheduled_posts attempts:INTEGER,channel_ids:TEXT,created_at:TIMESTAMP,finished_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_ad:INTEGER,media_list:TEXT,media_pick:TEXT,next_try_at:TIMESTAMP,origin:TEXT,outcome:TEXT,post_id:INTEGER,scheduled_at:TIMESTAMP,sending_at:TIMESTAMP,sent_channels:TEXT,signature:TEXT,status:TEXT,text:TEXT,text_markup:TEXT,unknown_channels:TEXT,video_url:TEXT
 table sources created_at:TIMESTAMP,error_count:INTEGER,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,name:TEXT,type:TEXT,value:TEXT
 table stop_words id:INTEGER,word:TEXT
 table tg_invite_peers access_hash:INTEGER,error:TEXT,failed_at:TIMESTAMP,invite_hash:TEXT,peer_id:INTEGER,resolved_at:TIMESTAMP,title:TEXT
 table urgent_admins last_notice_at:TIMESTAMP,notify:INTEGER,user_id:INTEGER
 table urgent_cities folder_id:INTEGER,last_check_at:TIMESTAMP,mode:TEXT
-table urgent_posts check_tries:INTEGER,decided_at:TIMESTAMP,decided_by:INTEGER,folder_id:INTEGER,media_tries:INTEGER,news_at:TIMESTAMP,note:TEXT,post_id:INTEGER,queued_at:TIMESTAMP,ready_at:TIMESTAMP,retry_at:TIMESTAMP,status:TEXT,word:TEXT
-table urgent_words id:INTEGER,word:TEXT
+table urgent_posts check_tries:INTEGER,decided_at:TIMESTAMP,decided_by:INTEGER,folder_id:INTEGER,media_pick:TEXT,media_tries:INTEGER,news_at:TIMESTAMP,note:TEXT,post_id:INTEGER,queued_at:TIMESTAMP,ready_at:TIMESTAMP,retry_at:TIMESTAMP,status:TEXT,text:TEXT,text_markup:TEXT,word:TEXT
+table urgent_words kind:TEXT,word:TEXT
 index idx_channel_cleanup_log_channel channel_cleanup_log
 index idx_fingerprints_cleanup post_fingerprints
 index idx_fingerprints_lookup post_fingerprints

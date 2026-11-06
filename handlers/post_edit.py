@@ -27,6 +27,7 @@ import json
 import logging
 from datetime import datetime
 
+from handlers import media_pick
 from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
 from handlers.posts import sort_newest_first
 from handlers._kb import (
@@ -204,6 +205,7 @@ def register(dp: MaxDispatcher) -> None:
             'edited_markup': post.get('text_markup'),
             'image_url':   post.get('image_url'),
             'media_urls':  post.get('media_urls'),
+            'media_pick':  post.get('media_pick'),
             'folder_id':   user_selected_folder_for_publish.get(user_id),
         }
         set_state(user_id, PostEditStates.waiting_time)
@@ -277,6 +279,13 @@ def register(dp: MaxDispatcher) -> None:
             await bot.send_message(chat_id=chat_id, text="❌ Ошибка: данные поста потеряны. Начните заново через /posts.")
             return True
 
+        if db.is_post_publishing_now(post_id):
+            # Срочная в очереди «Опубликовать все» (или пост уходит по кнопке):
+            # второй слот отправил бы его ещё раз (1.1, ревью 06.11).
+            await bot.send_message(chat_id=chat_id, text="⏳ Этот пост уже публикуется или стоит в очереди "
+                                                         "«Опубликовать все». Отложенная публикация не создана.")
+            return True
+
         for channel_id in channel_ids:
             signature = db.get_publish_channel_signature(channel_id)
             db.add_scheduled_post(
@@ -289,6 +298,7 @@ def register(dp: MaxDispatcher) -> None:
                 signature=signature,
                 folder_id=pending.get('folder_id'),
                 media_list=pending.get('media_urls'),
+                media_pick=pending.get('media_pick'),
                 origin=ORIGIN_ADMIN,              # время выбрал админ: план его не трогает
             )
 
@@ -360,6 +370,78 @@ def register(dp: MaxDispatcher) -> None:
             except Exception: pass
         await bot.answer_callback(cb_id)
 
+    # ======================================================================
+    # ВЕТКА 3б: выбор медиа (1.1) - экран handlers/media_pick.py. Выбор живёт
+    # в открытом посте (user_current_post), как остальные правки до
+    # публикации; публикация и отложенный пост берут его оттуда.
+    # ======================================================================
+
+    async def _open_post(update: Update, bot):
+        user_id = update.user_id
+        if not user_id or not is_admin(user_id):
+            return None
+        post = user_current_post.get(user_id)
+        payload = update.callback_data or ""
+        if not post or str(post.get('id')) != payload.split("|")[1]:
+            await bot.answer_callback(update.callback_id, "⚠️ Эта кнопка устарела — откройте пост заново.")
+            return None
+        return post
+
+    async def _media_screen(update: Update, bot, post: dict) -> None:
+        from utils.post_sender import get_media_urls
+        text, kb = media_pick.screen(len(get_media_urls(post)), post.get('media_pick'),
+                                     f"post_mp|{post['id']}", f"post_show|{post['id']}")
+        await edit_or_send(bot, update.message_id, update.chat_id or update.user_id, text,
+                           attachments=[inline_keyboard(kb)])
+
+    @dp.on_callback("post_media|")
+    async def cb_post_media(update: Update, bot) -> None:
+        post = await _open_post(update, bot)
+        if post is None:
+            return
+        await bot.answer_callback(update.callback_id)
+        await _media_screen(update, bot, post)
+
+    @dp.on_callback("post_mp|")
+    async def cb_post_media_pick(update: Update, bot) -> None:
+        post = await _open_post(update, bot)
+        if post is None:
+            return
+        key = media_pick.key_of(update.callback_data or "")
+        if key is not None:
+            from utils.media_items import toggle_pick
+            from utils.post_sender import get_media_urls
+            post['media_pick'] = toggle_pick(post.get('media_pick'), len(get_media_urls(post)), key)
+        await bot.answer_callback(update.callback_id)
+        await _media_screen(update, bot, post)
+
+    @dp.on_callback("post_show|")
+    async def cb_post_show(update: Update, bot) -> None:
+        """«К посту»: пост с выбранными медиа, кнопки предпросмотра."""
+        post = await _open_post(update, bot)
+        if post is None:
+            return
+        await bot.answer_callback(update.callback_id)
+        from handlers.posts import _get_neighbors
+        from utils.media_items import apply_pick
+        from utils.post_sender import get_media_urls, send_with_media
+        user_id, msg_mid = update.user_id, update.message_id
+        total = len(get_media_urls(post))
+        picked = media_pick.note(post.get('media_pick'), total)
+        text = _post_screen(post, Markup("📝 <b>Предпросмотр поста</b>\n\n"),
+                            Markup("\n\n{}Выберите действие:").format(f"{picked}\n" if picked else ""))
+        prev_id, next_id = _get_neighbors(user_id, post['id'])
+        kb_att = inline_keyboard(post_preview_kb(post['id'], prev_id, next_id))
+
+        async def show(attachments):
+            return await bot.edit_message(msg_mid, text, attachments=attachments)
+        try:
+            await send_with_media(bot, apply_pick(get_media_urls(post), post.get('media_pick')), show,
+                                  extra=[kb_att])
+        except Exception as e:
+            log.warning(f"[POST_PREVIEW] post={post['id']} показываю без медиа: {type(e).__name__}: {e}")
+            await edit_or_send(bot, msg_mid, update.chat_id or user_id, text, attachments=[kb_att])
+
     @dp.on_callback("cancel_replace_photo|")
     async def cb_cancel_replace_photo(update: Update, bot) -> None:
         user_id = update.user_id
@@ -418,6 +500,7 @@ def register(dp: MaxDispatcher) -> None:
                 normalized.append(m["token"])   # строка = изображение
 
         post['media_urls'] = json.dumps(normalized)
+        post.pop('media_pick', None)            # выбор был про прежние медиа (1.1)
         # image_url = первое фото (для превью в списке постов)
         first_photo = next((m for m in normalized if isinstance(m, str)), None)
         if first_photo:

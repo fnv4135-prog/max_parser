@@ -40,7 +40,8 @@ import logging
 from datetime import date, datetime, timedelta
 
 from database import ORIGIN_ADMIN, ORIGIN_NOW, db
-from handlers._kb import CITY_COLUMNS, is_admin, open_menu, pick_kb, short_city_name, show_main, toggle
+from handlers._kb import (CITY_COLUMNS, forget_screen, is_admin, open_menu, pick_kb, set_screen, short_city_name,
+                          show_main, toggle)
 from max_api import (
     Markup,
     Update,
@@ -256,6 +257,7 @@ async def _show(bot, chat_id: int, user_id: int, text: str, kb: list) -> None:
             log.warning(f"[AD] edit_message {mid} failed, sending a new message: {e}")
     resp = await bot.send_message(chat_id=chat_id, text=text, attachments=attachments or None)
     user_ad_msg_id[user_id] = message_id_of(resp)
+    await set_screen(bot, user_id, user_ad_msg_id[user_id])          # один экран (1.1)
 
 
 async def _delete_preview(bot, data: dict) -> None:
@@ -388,6 +390,7 @@ async def _show_preview(bot, chat_id: int, user_id: int) -> None:
     if old_mid:
         try:
             await bot.delete_message(old_mid)
+            forget_screen(user_id, old_mid)
         except Exception as e:
             log.warning(f"[AD] could not delete flow message {old_mid}: {e}")
 

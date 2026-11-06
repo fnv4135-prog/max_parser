@@ -43,6 +43,7 @@ from utils.loop_watchdog import LoopWatchdog
 # Хэндлеры — импортируем после логирования и конфига
 import handlers.autopilot as autopilot
 import handlers.urgent as urgent
+import handlers.urgent_words as urgent_words
 import handlers.ai_filter as ai_filter
 import handlers.stopwords as stopwords
 from handlers import (
@@ -115,6 +116,7 @@ def _build_dispatcher(bot: MaxBot) -> MaxDispatcher:
     ai_filter.register(dp)
     parse_now.register(dp)
     urgent.register(dp)
+    urgent_words.register(dp)
     stopwords.register(dp)
     autopilot.register(dp)
     help.register(dp)

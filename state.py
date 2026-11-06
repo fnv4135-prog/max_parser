@@ -18,6 +18,7 @@ FSM-состояние — это просто строка вида "ClassName:
     # Сбросить
     user_state.pop(user_id, None)
 """
+from collections.abc import MutableMapping
 from typing import Dict, List, Optional, Set
 
 
@@ -57,6 +58,7 @@ class StopWordStates:
 
 class UrgentStates:
     waiting_edit_text = "UrgentStates:waiting_edit_text"  # Редактирование текста срочного поста
+    waiting_words     = "UrgentStates:waiting_words"      # Срочные слова или исключения: добавить
 
 
 class AiFilterStates:
@@ -142,8 +144,47 @@ user_preview_msg_ids: Dict[int, List[str]] = {}
 # message_id текущего списка постов / главного меню
 user_list_msg_id: Dict[int, Optional[str]] = {}
 
+class _ScreenStore(MutableMapping):
+    """Рабочий экран админа (главное меню и всё, во что оно превратилось):
+    {админ: номер сообщения}. Хранится в базе (bot_messages, ключ
+    screen:<админ>, #81, срочные 1.1), а не в памяти: перезапуск бота не
+    оставляет второе, старое меню. Новый экран новым сообщением -
+    handlers/_kb.set_screen: старый удаляется."""
+
+    @staticmethod
+    def _key(user_id) -> str:
+        return f"screen:{user_id}"
+
+    def __getitem__(self, user_id):
+        from database import db
+        saved = db.get_bot_message(self._key(user_id))
+        if not saved:
+            raise KeyError(user_id)
+        return saved['message_id']
+
+    def __setitem__(self, user_id, mid) -> None:
+        from database import db
+        if mid:
+            db.save_bot_message(self._key(user_id), user_id, mid)
+        else:
+            db.delete_bot_message(self._key(user_id))
+
+    def __delitem__(self, user_id) -> None:
+        from database import db
+        if db.get_bot_message(self._key(user_id)) is None:
+            raise KeyError(user_id)
+        db.delete_bot_message(self._key(user_id))
+
+    def __iter__(self):
+        from database import db
+        return iter(db.bot_message_owners("screen:"))
+
+    def __len__(self) -> int:
+        return len(list(iter(self)))
+
+
 # message_id единственного «главного» сообщения бота (для переиспользования)
-user_main_msg_id: Dict[int, Optional[str]] = {}
+user_main_msg_id = _ScreenStore()
 
 # ---------------------------------------------------------------------------
 # mid сообщения рекламного FSM (переиспользуем одно сообщение)
@@ -163,6 +204,10 @@ user_ad_data: Dict[int, dict] = {}
 # {user_id: scheduled_post_id} — какой отложенный пост редактируем
 user_editing_scheduled_id: Dict[int, int] = {}
 user_editing_urgent_id: Dict[int, dict] = {}
+# Экран «Срочные слова» (1.1): что ждём от админа ({'kind', 'mid'}) и
+# разобранные слова до «Сохранить» ({'token', 'kind', 'words'}).
+user_urgent_words_input: Dict[int, dict] = {}
+user_urgent_words_pending: Dict[int, dict] = {}
 # Экраны ИИ-фильтра (#26): что ждём от владельца ({'folder_id', 'region_id',
 # 'kind', 'add', 'mid'}) и разобранные слова до "Сохранить" ({'region_id',
 # 'kind', 'add', 'words', 'version', 'folder_id'}).

@@ -161,6 +161,7 @@ def post_preview_kb(post_id: int, prev_id: int = None, next_id: int = None) -> l
     rows = [
         [btn_callback("✏️ Редактировать текст",         f"edit_post_text|{pid}")],
         [btn_callback("🖼 Заменить фото/видео",          f"replace_photo|{pid}")],
+        [btn_callback("Ред. медиа",                      f"post_media|{pid}")],
         [btn_callback("📢 Выбрать город для публикации", f"choose_publish_city|{pid}")],
     ]
     nav = []
@@ -228,8 +229,37 @@ async def edit_or_send(bot, mid, chat_id, text, attachments=None):
         return None
 
 
+async def set_screen(bot, user_id: int, mid) -> None:
+    """Сообщение mid - новый рабочий экран админа (1.1, решение владельца
+    06.11): прежний удаляется, чтобы у админа не висело второе, старое меню.
+    Где экран, бот помнит в базе (state.user_main_msg_id) - и после
+    перезапуска. Не удалилось (сообщение старше 48 часов, MAX отказал) -
+    просто забывается."""
+    import logging as __log
+    from state import user_main_msg_id
+    if not mid:
+        return
+    old = user_main_msg_id.get(user_id)
+    if old and str(old) != str(mid):
+        try:
+            await bot.delete_message(old)
+        except Exception as e:
+            __log.getLogger(__name__).warning(f"[SCREEN] прежний экран админа {user_id} не удалился "
+                                              f"(mid={old}): {type(e).__name__}: {e}")
+    user_main_msg_id[user_id] = mid
+
+
+def forget_screen(user_id: int, mid) -> None:
+    """Сообщение mid удалено самим ботом (приглашение к правке текста): если
+    это был рабочий экран админа, следующий экран не пытается удалить его ещё
+    раз (ложный WARNING [SCREEN])."""
+    from state import user_main_msg_id
+    if mid and str(user_main_msg_id.get(user_id)) == str(mid):
+        user_main_msg_id.pop(user_id, None)
+
+
 async def show_main(bot, update: Update, user_id: int) -> None:
-    """Редактирует текущее сообщение (callback) или old_mid (команда) в главное меню."""
+    """Главное меню: правкой сообщения с кнопкой (callback), иначе новым сообщением внизу чата."""
     import logging as __log
     __logger = __log.getLogger(__name__)
     from state import user_main_msg_id
@@ -251,7 +281,12 @@ async def show_main(bot, update: Update, user_id: int) -> None:
     if cb_id and msg_mid:
         try:
             await bot.edit_message(msg_mid, MAIN_MENU_TEXT, attachments=[__ik(main_menu_kb())])
-            user_main_msg_id[user_id] = msg_mid
+            await set_screen(bot, user_id, msg_mid)          # кнопка на другом сообщении - прежний экран убрать
+            # Меню встало в сообщение предпросмотра /posts («Главное меню» с экрана
+            # медиа): уборка предпросмотров его больше не удаляет.
+            from state import user_preview_msg_ids
+            if str(msg_mid) in [str(m) for m in user_preview_msg_ids.get(user_id, [])]:
+                user_preview_msg_ids[user_id] = [m for m in user_preview_msg_ids[user_id] if str(m) != str(msg_mid)]
             try: await bot.answer_callback(cb_id)
             except Exception: pass
             return
@@ -266,30 +301,25 @@ async def show_main(bot, update: Update, user_id: int) -> None:
     chat_id = update.chat_id or user_id
     if cb_id and msg_mid:
         try: await bot.delete_message(msg_mid)
-        except Exception: pass
-
-    old_mid = user_main_msg_id.get(user_id)
-    if old_mid:
-        try:
-            await bot.delete_message(old_mid)
         except Exception as e:
-            __logger.warning(f"show_main: не удалось удалить старое меню (mid={old_mid}): {e}")
-        user_main_msg_id.pop(user_id, None)
+            __logger.warning(f"show_main: сообщение с кнопкой не удалилось (mid={msg_mid}): {e}")
+        if str(user_main_msg_id.get(user_id)) == str(msg_mid):
+            user_main_msg_id.pop(user_id, None)
 
     resp = await bot.send_message(chat_id=chat_id, text=MAIN_MENU_TEXT, attachments=[__ik(main_menu_kb())])
-    user_main_msg_id[user_id] = message_id_of(resp)
+    await set_screen(bot, user_id, message_id_of(resp))
 
 
 async def open_menu(bot, update: Update, user_id: int,
                     text: "str | Markup", kb: list) -> str:
     """
-    Переиспользует сообщения по стратегии:
-    - callback: редактируем то сообщение, на котором нажали кнопку (msg_mid)
-    - команда (/cities и т.д.): редактируем old_mid если знаем, иначе шлём
-      новое и удаляем предыдущее главное сообщение бота. Саму команду админа
-      не удаляем: в диалоге MAX даёт боту удалять только свои сообщения (#36)
+    Экран админа (один рабочий экран, 1.1):
+    - callback: редактируем то сообщение, на котором нажали кнопку (msg_mid);
+      если рабочим экраном было другое сообщение - оно удаляется
+    - команда (/cities и т.д.): шлём новое внизу чата и удаляем прежний экран.
+      Саму команду админа не удаляем: в диалоге MAX даёт боту удалять только
+      свои сообщения (#36)
     """
-    from state import user_main_msg_id
     from max_api import inline_keyboard as _ik
 
     chat_id = update.chat_id or user_id
@@ -316,7 +346,7 @@ async def open_menu(bot, update: Update, user_id: int,
         if msg_mid:
             try:
                 await bot.edit_message(msg_mid, text, **kwargs)
-                user_main_msg_id[user_id] = msg_mid
+                await set_screen(bot, user_id, msg_mid)      # кнопка на другом сообщении - прежний экран убрать
                 try: await bot.answer_callback(cb_id)
                 except Exception: pass
                 return msg_mid
@@ -325,25 +355,18 @@ async def open_menu(bot, update: Update, user_id: int,
         try: await bot.answer_callback(cb_id)
         except Exception: pass
     else:
-        # Текстовая команда: редактируем старое главное сообщение если знаем его
-        old_mid = user_main_msg_id.get(user_id)
-        if old_mid:
-            try:
-                await bot.edit_message(old_mid, text, **kwargs)
-                return old_mid
-            except Exception:
-                user_main_msg_id.pop(user_id, None)
-
-        # Нет старого — шлём новое
+        # Текстовая команда (1.1, решение владельца 06.11): экран - новым
+        # сообщением внизу чата, прежний удаляется (set_screen). Раньше
+        # правилось прежнее сообщение - оно могло быть далеко вверху чата.
         resp = await bot.send_message(chat_id=chat_id, text=text, **kwargs)
         mid = message_id_of(resp)
-        user_main_msg_id[user_id] = mid
+        await set_screen(bot, user_id, mid)
         return mid
 
     # callback fallback — шлём новое если edit не вышел
     resp = await bot.send_message(chat_id=chat_id, text=text, **kwargs)
     mid = message_id_of(resp)
-    user_main_msg_id[user_id] = mid
+    await set_screen(bot, user_id, mid)
     return mid
 
 

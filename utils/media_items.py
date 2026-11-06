@@ -23,6 +23,7 @@
 исходников (post_sender.send_with_media). Токен без исходника заменить нечем,
 он используется всегда, как и раньше.
 """
+import json
 import time
 
 import config
@@ -129,3 +130,52 @@ def with_token(item, token: str, now: float | None = None) -> dict:
     if is_video(item):
         return {**item, "token": token, "token_at": stamp}
     return {"type": "photo", "url": source_of(item), "token": token, "token_at": stamp}
+
+
+# ---------------------------------------------------------------------------
+# Выбор медиа админом (#81, срочные 1.1): «Ред. медиа» у срочной, слота плана
+# и поста из /posts. Выбор - номера элементов полного списка медиа (с нуля, по
+# порядку в посте); None - все. Сами элементы не копируются: фоновая загрузка
+# продолжает менять их на токены MAX, а «Выбрать все» всегда возвращает
+# исходное. Порядок медиа не меняется. Пустой список - только текст.
+# ---------------------------------------------------------------------------
+
+def load_pick(raw) -> list | None:
+    """Выбор из базы (JSON-список номеров) или из памяти; None - все."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+    if not isinstance(raw, list):
+        return None
+    return sorted({i for i in raw if isinstance(i, int) and not isinstance(i, bool) and i >= 0})
+
+
+def dump_pick(pick) -> str | None:
+    return None if pick is None else json.dumps(sorted(set(pick)))
+
+
+def apply_pick(items: list, pick) -> list:
+    """Выбранные элементы в порядке поста. Номер за концом списка (медиа
+    поста стало меньше) пропускается."""
+    chosen = load_pick(pick)
+    if chosen is None:
+        return list(items)
+    return [item for i, item in enumerate(items) if i in set(chosen)]
+
+
+def toggle_pick(pick, total: int, key) -> list | None:
+    """Нажатие на экране выбора: номер - поставить или снять галочку, "all" -
+    выбрать все, "none" - снять все. Выбраны все - None: так выбор не
+    отличается от поста, который не трогали."""
+    chosen = set(range(total)) if load_pick(pick) is None else set(load_pick(pick)) & set(range(total))
+    if key == "all":
+        chosen = set(range(total))
+    elif key == "none":
+        chosen = set()
+    elif isinstance(key, int) and 0 <= key < total:
+        chosen ^= {key}
+    return None if chosen == set(range(total)) else sorted(chosen)
