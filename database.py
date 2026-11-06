@@ -290,6 +290,7 @@ class Database:
             self._migrate_initial_data(cursor)
             self._migrate_stopwords(cursor)
             self._migrate_bot_messages(cursor)
+            self._migrate_owner_alerts(cursor)
             self._migrate_urgent(cursor)
             self._migrate_autopilot(cursor)
             self._migrate_ai_model(cursor)
@@ -808,6 +809,26 @@ class Database:
                 chat_id INTEGER NOT NULL,
                 message_id TEXT NOT NULL,
                 updated_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+
+    def _migrate_owner_alerts(self, cursor):
+        """Мониторинг для владельца (#16, 07.11): сигналы с последней сводки
+        (вид, сколько раз, первый и последний раз, последняя подробность) и
+        мелкое состояние наблюдателя (когда кончился цикл сбора и т.п.)."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS owner_alerts (
+                kind TEXT PRIMARY KEY,
+                count INTEGER NOT NULL DEFAULT 0,
+                first_at TIMESTAMP NOT NULL,
+                last_at TIMESTAMP NOT NULL,
+                detail TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_state (
+                key TEXT PRIMARY KEY,
+                value TEXT
             )
         """)
 
@@ -1809,6 +1830,53 @@ class Database:
         with self.connect() as conn:
             conn.execute("DELETE FROM bot_messages WHERE key=?", (key,))
             conn.commit()
+
+    # --- мониторинг владельца (#16) ---
+
+    def note_owner_alerts(self, items: List[tuple]) -> None:
+        """Сигналы (вид, время, подробность) - одной транзакцией: счётчик
+        растёт, подробность - последняя."""
+        if not items:
+            return
+        with self.connect() as conn:
+            for kind, at, detail in items:
+                conn.execute(
+                    "INSERT INTO owner_alerts (kind, count, first_at, last_at, detail) VALUES (?, 1, ?, ?, ?) "
+                    "ON CONFLICT(kind) DO UPDATE SET count = count + 1, last_at = excluded.last_at, "
+                    "detail = COALESCE(excluded.detail, detail)", (kind, at, at, detail))
+            conn.commit()
+
+    def owner_alerts(self) -> Dict[str, Dict]:
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            return {r["kind"]: {**dict(r), "first_at": _as_dt(r["first_at"]), "last_at": _as_dt(r["last_at"])}
+                    for r in conn.execute("SELECT * FROM owner_alerts")}
+
+    def reset_owner_alerts(self) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM owner_alerts")
+            conn.commit()
+
+    def get_monitor_state(self, key: str) -> Optional[str]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM monitor_state WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_monitor_state(self, key: str, value: Optional[str]) -> None:
+        with self.connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO monitor_state (key, value) VALUES (?, ?)", (key, value))
+            conn.commit()
+
+    def plan_empty_folders(self, day_start, day_end) -> List[Dict]:
+        """Города с автопилотом, у которых на сутки [day_start, day_end) нет ни
+        одного ждущего слота плана (#16: «план на завтра пуст»)."""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute(
+                "SELECT f.id, f.name FROM folders f JOIN autopilot_settings a ON a.folder_id = f.id "
+                "WHERE a.is_enabled = 1 AND NOT EXISTS (SELECT 1 FROM scheduled_posts s WHERE s.folder_id = f.id "
+                "AND s.origin = 'plan' AND s.status = 'pending' AND s.scheduled_at >= ? AND s.scheduled_at < ?) "
+                "ORDER BY f.id", (day_start, day_end))]
 
     def bot_message_owners(self, prefix: str) -> List[int]:
         """Чьи сообщения с ключом prefix<число> хранятся (рабочие экраны админов)."""

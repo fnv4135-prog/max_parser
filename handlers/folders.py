@@ -7,7 +7,8 @@ FSM-состояния: FolderStates.waiting_name, FolderStates.waiting_edit_nam
 """
 import logging
 from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard
-from handlers._kb import is_admin, build_list_kb, btn_cancel, btn_back, btn_close, open_menu, show_main, city_button, city_kb
+from handlers._kb import (is_admin, build_list_kb, btn_cancel, btn_back, btn_close, open_menu, show_main, city_button,
+                          city_kb, with_note)
 from database import db
 from state import (
     FolderStates, set_state, clear_state, in_state,
@@ -35,6 +36,7 @@ def _city_actions_kb(city_id: int) -> list:
         btn_callback("✏️ Переименовать", f"edit_city_{city_id}"),
         btn_callback("🗑 Удалить",        f"del_city_{city_id}"),
         btn_back("◀ Назад",              "back_to_cities_main"),
+        btn_callback("◀ Главное меню", "back_to_main_menu"),
     ])
 
 
@@ -301,13 +303,15 @@ def register(dp: MaxDispatcher) -> None:
             chat_id = update.chat_id or user_id
 
             if not text:
-                await bot.send_message(chat_id=chat_id, text="❌ Название не может быть пустым. Попробуйте ещё раз:")
+                await bot.send_message(chat_id=chat_id, text="❌ Название не может быть пустым. Попробуйте ещё раз:",
+                                       attachments=[inline_keyboard(_cancel_kb("cancel_add_city"))])
                 return True
 
             clear_state(user_id)
             db.add_folder(text)
-
-            await bot.send_message(chat_id=chat_id, text=f"✅ Город «{text}» добавлен!")
+            # Итог - на списке городов (07.11: раньше - сообщение без кнопок).
+            await open_menu(bot, update, user_id, with_note(f"✅ Город «{text}» добавлен!", "🏙 Список городов:"),
+                            _cities_kb(db.get_folders()))
             return True
 
         # waiting_edit_name — переименование
@@ -316,7 +320,8 @@ def register(dp: MaxDispatcher) -> None:
             chat_id = update.chat_id or user_id
 
             if not text:
-                await bot.send_message(chat_id=chat_id, text="❌ Название не может быть пустым. Попробуйте ещё раз:")
+                await bot.send_message(chat_id=chat_id, text="❌ Название не может быть пустым. Попробуйте ещё раз:",
+                                       attachments=[inline_keyboard(_cancel_kb("cancel_edit_city"))])
                 return True
 
             city_id = user_editing_folder.pop(user_id, None)
@@ -324,6 +329,6 @@ def register(dp: MaxDispatcher) -> None:
 
             if city_id:
                 db.update_folder_name(city_id, text)
-
-            await bot.send_message(chat_id=chat_id, text=f"✅ Город переименован в «{text}»!")
+            await open_menu(bot, update, user_id, with_note(f"✅ Город переименован в «{text}»!", "🏙 Список городов:"),
+                            _cities_kb(db.get_folders()))
             return True

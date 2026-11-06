@@ -199,17 +199,21 @@ def test_posts_and_scheduled_commands_show_at_the_bottom():
         assert bot.calls.count(("delete", before)) == 1 and user_main_msg_id[ADMIN] == menus(bot)[-1]
 
 
-def test_a_screen_the_bot_deletes_itself_is_forgotten(caplog):
-    """"Удалить" in /scheduled: the bot deletes the screen a bit later itself -
-    the next screen does not try again (no false [SCREEN] WARNING)."""
+def test_deleting_a_scheduled_post_keeps_the_screen(caplog):
+    """"Удалить" in /scheduled (07.11, the customer's complaint): the screen is
+    not deleted any more - it becomes the city's list with the result on top."""
     from fakes import BOT_MESSAGE
     pid = _post()
     sid = db.add_scheduled_post(post_id=pid, channel_ids=["-501"], text="t", folder_id=1,
                                 scheduled_at=clock.utc_now() + timedelta(hours=1))
-    a = Admin(FakeBot(), build=main._build_dispatcher)
+    bot = FakeBot()
+    a = Admin(bot, build=main._build_dispatcher)
     user_main_msg_id[ADMIN] = BOT_MESSAGE
-    a.press(f"delete_scheduled|{sid}|1")
-    assert ADMIN not in user_main_msg_id
+    a.press(f"delete_scheduled|{sid}")
+    text, buttons = bot.last_screen()
+    assert text.startswith("✅ Пост удалён из расписания.") and "запланированных постов нет" in text
+    assert ("delete", BOT_MESSAGE) not in bot.calls and user_main_msg_id[ADMIN] == BOT_MESSAGE
+    assert ("answer", f"cb-delete_scheduled|{sid}", "✅ Пост удалён из расписания.") in bot.calls      # the pop-up
 
 
 def test_main_menu_over_a_preview_is_not_cleaned_up_with_previews():

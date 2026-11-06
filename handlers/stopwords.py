@@ -1,10 +1,9 @@
 # handlers/stopwords.py
 import logging
-from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import is_admin, open_menu, show_main
+from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard
+from handlers._kb import grid, is_admin, open_menu, show_main, with_note
 from database import db
 from state import set_state, clear_state, in_state, StopWordStates
-from utils.delete_utils import delete_message_later
 
 log = logging.getLogger(__name__)
 def _sw_text(words: list) -> Markup:
@@ -15,16 +14,8 @@ def _sw_text(words: list) -> Markup:
 
 
 def _sw_kb(words: list) -> list:
-    rows = []
-    row = []
-    for w in words:
-        short = w[:20] + "..." if len(w) > 20 else w
-        row.append(btn_callback(f"- {short}", f"sw_del|{w[:50]}"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
+    buttons = [btn_callback(f"- {w[:20] + '...' if len(w) > 20 else w}", f"sw_del|{w[:50]}") for w in words]
+    rows = grid(buttons, footer_rows=2, columns=2)         # больше 56 слов - больше столбцов (лимит MAX - 30 рядов)
     rows.append([btn_callback("Добавить", "sw_add")])
     rows.append([btn_callback("Закрыть", "sw_close")])
     return rows
@@ -113,11 +104,12 @@ def register(dp: MaxDispatcher) -> None:
             return
 
         text    = (update.text or "").strip()
-        chat_id = update.chat_id or user_id
 
         clear_state(user_id)
 
         if not text:
+            words = db.get_stop_words()
+            await open_menu(bot, update, user_id, _sw_text(words), _sw_kb(words))
             return True
 
         items = [w.strip().lower() for w in text.replace('،', ',').split(',') if w.strip()]
@@ -134,9 +126,8 @@ def register(dp: MaxDispatcher) -> None:
         if dupes:
             parts.append(f"Уже есть: {', '.join(dupes)}")
 
-        if parts:
-            resp = await bot.send_message(chat_id=chat_id, text="\n".join(parts))
-            mid = message_id_of(resp)
-            if mid: delete_message_later(bot, mid, delay=4)
-
+        # Итог - на экране стоп-слов с обновлённым списком (07.11: раньше
+        # строка пропадала через 4 с, а экран оставался приглашением ввода).
+        words = db.get_stop_words()
+        await open_menu(bot, update, user_id, with_note("\n".join(parts) or None, _sw_text(words)), _sw_kb(words))
         return True

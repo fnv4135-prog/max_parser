@@ -166,7 +166,7 @@ def _source_stats_kb(folder_id: int, post_id_suffix: str = "") -> Tuple[str, Lis
     if rss_cnt:
         rows.append([btn_callback(f"🌐 RSS ({rss_cnt})",      "filter_source|rss")])
     rows.append([btn_callback(f"📋 Все ({total})",            "filter_source|all")])
-    rows.append([btn_callback("❌ Отмена",                    "cancel_posts")])
+    rows.append([btn_callback("◀ Главное меню",               "cancel_posts")])
 
     text = (f"📰 Выберите источник:\n\n"
             f"📺 VK: {vk_cnt}\n"
@@ -228,33 +228,17 @@ async def _show_posts_for_user(bot, update: Update, user_id: int) -> None:
             [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
         return
     if len(folders) == 1:
-        posts = db.get_posts_by_folder(folders[0]['id'], limit=20)
-        user_posts_cache[user_id] = posts
-        user_pages[user_id] = 0
-        text, kb = render_posts_page(user_id, 0)
-        if not kb:
-            await open_menu(bot, update, user_id,
-                "📭 Нет постов. Запустите /parse_now.",
-                [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
-            return
-        # Кнопка - правим её сообщение; команда - новый экран внизу чата (1.1).
-        target = update.message_id if update.callback_id else None
-        if target:
-            try:
-                await bot.edit_message(target, text,
-                    attachments=[inline_keyboard(kb)])
-                user_list_msg_id[user_id] = target
-                from handlers._kb import set_screen
-                await set_screen(bot, user_id, target)       # кнопка на другом сообщении - прежний экран убрать
-                return
-            except Exception:
-                pass
-        resp = await bot.send_message(chat_id=chat_id, text=text,
-                                      attachments=[inline_keyboard(kb)])
-        mid = message_id_of(resp)
+        # Один город - сразу к выбору источника, как /posts (07.11: здесь
+        # звался несуществующий db.get_posts_by_folder - кнопка падала).
+        folder = folders[0]
+        user_selected_folder_for_publish[user_id] = folder['id']
+        total = sum(db.get_posts_by_source_count(folder['id']).values())
+        if total == 0:
+            text, kb = "📭 Нет новых постов. Запустите парсинг через /parse_now.", post_restart_kb()
+        else:
+            text, kb = _source_stats_kb(folder['id'])
+        mid = await open_menu(bot, update, user_id, text, kb)
         user_list_msg_id[user_id] = mid
-        from handlers._kb import set_screen
-        await set_screen(bot, user_id, mid)
         return
     # Несколько городов — показываем выбор
     await open_menu(bot, update, user_id, "🏙 Выберите город:", _cities_kb(folders))
@@ -263,7 +247,7 @@ async def _show_posts_for_user(bot, update: Update, user_id: int) -> None:
 def _cities_kb(folders: list) -> list:
     """Выбор города для постов - один на все три входа (команда, меню, "назад")."""
     return city_kb([city_button(f, f"posts_city|{f['id']}") for f in folders],
-                   [btn_callback("❌ Отмена", "cancel_posts")])
+                   [btn_callback("◀ Главное меню", "cancel_posts")])
 
 
 def register(dp: MaxDispatcher) -> None:
@@ -288,10 +272,8 @@ def register(dp: MaxDispatcher) -> None:
 
             folders = db.get_folders()
             if not folders:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text="📭 Нет добавленных городов. Создайте город через /cities.",
-                )
+                await open_menu(bot, update, user_id, "📭 Нет добавленных городов. Создайте город через /cities.",
+                                [[btn_callback("◀ Главное меню", "back_to_main_menu")]])
                 return
 
             # Один город — сразу к выбору фильтра
@@ -335,6 +317,7 @@ def register(dp: MaxDispatcher) -> None:
                 await bot.send_message(
                     chat_id=chat_id if 'chat_id' in locals() else user_id,
                     text="❌ Произошла ошибка при обработке /posts. Попробуйте позже.",
+                    attachments=[inline_keyboard([[btn_callback("◀ Главное меню", "back_to_main_menu")]])],
                 )
             except Exception:
                 pass
@@ -749,10 +732,9 @@ def register(dp: MaxDispatcher) -> None:
         if in_state(user_id, AutopilotStates.waiting_edit_text):
             return
         clear_state(user_id)
-        chat_id = update.chat_id or user_id
-
-        await bot.send_message(
-            chat_id=chat_id,
-            text="Используйте команды:\n/posts — посты\n/ad — реклама\n/help — справка",
-        )
+        # Непонятное сообщение - главное меню с подсказкой первой строкой
+        # (07.11: раньше - текст без кнопок).
+        from handlers._kb import main_menu_kb, MAIN_MENU_TEXT, with_note
+        await open_menu(bot, update, user_id, with_note("Не понял сообщение - выберите действие:", MAIN_MENU_TEXT),
+                        main_menu_kb())
         return True

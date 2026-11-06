@@ -123,18 +123,18 @@ def test_cities_are_turned_on_with_check_marks_and_saved_at_once():
     city()
     a = admin()
     a.press("urg_cities")
-    assert labels(last(a.bot)[1]) == ["Город", "Казань", "Выбрать все", "Готово"]
+    assert labels(last(a.bot)[1]) == ["Город", "Казань", "Выбрать все", "Готово", "Главное меню"]
     a.press(f"urg_cty|{OTHER}")
     assert db.urgent_modes() == {OTHER: "manual"}
-    assert labels(last(a.bot)[1]) == ["Город", "✓ Казань", "Выбрать все", "Готово"]
+    assert labels(last(a.bot)[1]) == ["Город", "✓ Казань", "Выбрать все", "Готово", "Главное меню"]
     a.press("urg_cty|all")
     assert db.urgent_modes() == {1: "manual", OTHER: "manual"}
-    assert labels(last(a.bot)[1])[-2] == "Снять все"
+    assert labels(last(a.bot)[1])[-3] == "Снять все"
     a.press("urg_cty|all")
     assert db.urgent_modes() == {1: "off", OTHER: "off"}
     a.press("urg_cty|2")                                      # not a city with the AI filter: ignored
     assert db.urgent_modes() == {1: "off", OTHER: "off"}
-    assert payloads(last(a.bot)[1])[-1] == "urg_settings"     # "Готово" - back to the settings
+    assert payloads(last(a.bot)[1])[-2:] == ["urg_settings", "back_to_main_menu"]     # "Готово" - the settings
     a.press("urg_settings")
     assert "Города: включено 0 из 2" in last(a.bot)[0]
 

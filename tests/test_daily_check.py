@@ -232,3 +232,37 @@ def test_the_ai_section_names_cities_with_autopilot_and_no_filter(tmp_path):
     text = "\n".join(daily_check.section_ai(conn, records, "2000-01-01 00:00:00", {off: "Без фильтра"}))
     assert f"автопилот без ИИ-фильтра: {off} Без фильтра" in text
     assert "правок настроек фильтра: 3" in text and "[SCHED_UNCHECKED]: заменён 1, ждал вердикта 1, не дослан 1, слот не отправлен 2" in text    # the move and two changes
+
+
+def test_the_short_summary_for_the_owner(tmp_path):
+    """#16: the morning message in MAX - 10-15 lines from the same sources."""
+    db_file = tmp_path / "news.db"
+    db = Database(str(db_file))
+    db.add_folder("Город")
+    db.add_folder("Тихий")
+    folders = {f["name"]: f["id"] for f in db.get_folders()}
+    failed = db.add_scheduled_post(2, ["-501"], datetime(2026, 10, 21, 10, 0), text="b", folder_id=folders["Город"])
+    db.claim_slot(failed, NOW)
+    db.finish_slot(failed, "failed", "down")
+    db.add_source(folders["Тихий"], "vk", "club1", "club1")
+    db.add_source(folders["Город"], "vk", "club2", "club2")
+    db.add_post(post_id="vk_-1_1", source="vk", title="t", text="Пост", url="u", author="a", folder_id=folders["Город"])
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "bot.log").write_text(LOG + "2026-10-21 09:09:00,001 [WARNING] parsers.vk: VK [15] club3 (folder=1) "
+                                        "— деактивируем\n", encoding="utf-8")
+    lines = daily_check.summary(db_file, logs, 24, NOW)
+    text = "\n".join(lines)
+    assert len(lines) <= 15
+    assert "⚠️ Доставка: ушло 0, не доставлено 1, пропущено 0, частично 0" in text
+    assert "⚠️ Сбор: VK 1, Telegram 1 циклов из 24" in text
+    assert "ℹ️ Ошибки: 3, перезапусков 1" in text and "2 × [SCHED] пост id=N НЕ ДОСТАВЛЕН" in text
+    assert "⚠️ Источники: отключилось за сутки 1, всего выключено 0" in text
+    assert "⚠️ Без новых постов дольше 6 ч: Тихий" in lines                # "Город" got a post just now
+
+
+def test_the_short_summary_on_a_quiet_day(tmp_path):
+    db_file = tmp_path / "news.db"
+    Database(str(db_file))
+    text = "\n".join(daily_check.summary(db_file, tmp_path, 24, NOW))
+    assert "✅ Доставка: ушло 0" in text and "✅ Ошибки: 0" in text and "Без новых постов дольше 6 ч: нет" in text

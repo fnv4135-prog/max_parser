@@ -12,14 +12,14 @@ import logging
 from datetime import datetime
 
 from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
-from handlers._kb import forget_screen, is_admin, open_menu, build_list_kb, btn_back, btn_close, edit_or_send, city_button, city_kb
+from handlers._kb import (is_admin, open_menu, build_list_kb, btn_back, btn_close, city_button, city_kb, grid,
+                          show_main, with_note)
 from database import db
 from state import (
     ScheduleEditStates, set_state, clear_state, in_state,
     user_editing_scheduled_id,
 )
 from utils import clock
-from utils.delete_utils import delete_message_later
 from utils.message_text import render
 
 log = logging.getLogger(__name__)
@@ -62,11 +62,10 @@ def _sched_list_kb(scheduled: list) -> list:
             preview = text[:20] if text else "Пост"
             label = f"📰 {date_str} {time_str} | {preview}..."
         items.append(btn_callback(label, f"view_scheduled|{sch['id']}"))
-    extra = [
-        btn_back("◀ Назад", "sched_back_to_cities"),
-        btn_close("close_scheduled_list"),
-    ]
-    return build_list_kb(items, extra)
+    # Слотов бывает за 30 (план на сегодня и завтра, «Все»): больше столбцов,
+    # а не отказ MAX (лимит - 30 рядов, 07.11).
+    return grid(items, footer_rows=1, columns=1) + [[btn_back("◀ Назад", "sched_back_to_cities"),
+                                                   btn_close("close_scheduled_list")]]
 
 
 def _sched_post_kb(sched_id: int) -> list:
@@ -74,11 +73,28 @@ def _sched_post_kb(sched_id: int) -> list:
         btn_callback("🕒 Изменить время", f"edit_sched_time|{sched_id}"),
         btn_callback("🗑 Удалить",         f"confirm_delete_sched|{sched_id}"),
         btn_back("◀ Назад",               "back_to_sched_list"),
+        btn_callback("◀ Главное меню", "back_to_main_menu"),
     ])
 
 
-async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
+MENU = "back_to_main_menu"
+CANCEL_TIME = "cancel_edit_sched_time"
+
+
+def _cancel_kb() -> list:
+    """Под приглашением ввести время и под ошибкой ввода: выход без /start (07.11)."""
+    return [inline_keyboard([[btn_callback("❌ Отмена", CANCEL_TIME)]])]
+
+
+def _slot_folder(sched_id) -> "int | str":
+    sch = db.get_scheduled_by_id(sched_id) if sched_id else None
+    return sch['folder_id'] if sch and sch.get('folder_id') else "all"
+
+
+async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None, note: str | None = None):
     """Рендерит список отложенных постов. mid — редактирует, иначе отправляет (fallback при неудаче edit).
+    note - итог действия первой строкой («✅ Пост удалён из расписания»): после
+    действия - экран, откуда пришли; ничего не исчезает само (07.11).
     Финальный mid становится рабочим экраном админа (set_screen). Возвращает его."""
     if folder_id == "all":
         scheduled = db.get_all_scheduled()
@@ -89,16 +105,18 @@ async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
         title = folder['name'] if folder else f"Город #{folder_id}"
 
     if not scheduled:
-        text = "📭 Нет запланированных постов."
-        atts = []
+        text = f"📭 {title}: запланированных постов нет."
+        atts = [inline_keyboard([[btn_back("◀ К городам", "sched_back_to_cities")],
+                                 [btn_callback("◀ Главное меню", MENU)]])]
     else:
         text = f"📋 {title} — запланировано ({len(scheduled)}):\n\nНажмите на пост для управления."
         atts = [inline_keyboard(_sched_list_kb(scheduled))]
+    text = with_note(note, text)
 
     edited = False
     if mid:
         try:
-            await bot.edit_message(mid, text, attachments=atts if atts else [])
+            await bot.edit_message(mid, text, attachments=atts)
             edited = True
         except Exception:
             pass
@@ -107,7 +125,7 @@ async def _show_list(bot, mid, folder_id, user_id, chat_id: int = None):
     if not edited:
         target_chat = chat_id or user_id
         if target_chat:
-            resp = await bot.send_message(chat_id=target_chat, text=text, attachments=atts or None)
+            resp = await bot.send_message(chat_id=target_chat, text=text, attachments=atts)
             final_mid = message_id_of(resp)
 
     if final_mid:
@@ -150,29 +168,7 @@ def register(dp: MaxDispatcher) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        chat_id = update.chat_id or user_id
-        clear_state(user_id)
-
-
-        folder_counts = db.get_scheduled_count_by_folder()
-        total = sum(folder_counts.values())
-
-        if total == 0:
-            resp = await bot.send_message(
-                chat_id=chat_id, text="📭 Нет запланированных постов."
-            )
-            mid = message_id_of(resp)
-            if mid:
-                delete_message_later(bot, mid, delay=30)
-            return
-
-        if len(folder_counts) == 1:
-            folder_id = list(folder_counts.keys())[0]
-            await _show_list(bot, None, folder_id, user_id, chat_id=chat_id)
-            return
-
-        await open_menu(bot, update, user_id, f"📋 Запланированных постов: {total}\n\nВыберите город:",
-                        _cities_kb(folder_counts, total))
+        await _show_scheduled_for_user(bot, update, user_id)
 
     @dp.on_callback("sched_city|")
     async def cb_sched_city(update: Update, bot) -> None:
@@ -256,14 +252,9 @@ def register(dp: MaxDispatcher) -> None:
         cb_id   = update.callback_id
         msg_mid = update.message_id
         clear_state(user_id)
-        user_editing_scheduled_id.pop(user_id, None)
-        chat_id = update.chat_id or user_id
-
-        final_mid = await edit_or_send(bot, msg_mid, chat_id, "❌ Редактирование отменено.")
-        if final_mid:
-            forget_screen(user_id, final_mid)                    # бот удалит его сам
-            delete_message_later(bot, final_mid, delay=3)
+        folder_id = _slot_folder(user_editing_scheduled_id.pop(user_id, None))
         await bot.answer_callback(cb_id)
+        await _show_list(bot, msg_mid, folder_id, user_id, chat_id=update.chat_id, note="❌ Время не изменено.")
 
     @dp.on_callback("confirm_delete_sched|")
     async def cb_confirm_delete(update: Update, bot) -> None:
@@ -298,18 +289,16 @@ def register(dp: MaxDispatcher) -> None:
         sched_id = int(payload.split("|")[1])
         msg_mid  = update.message_id
 
+        folder_id = _slot_folder(sched_id)
         removed = db.cancel_scheduled(sched_id)
         user_editing_scheduled_id.pop(user_id, None)
-
-        if msg_mid:
-            # Слот мог уйти, пока админ подтверждал: тогда пост уже в канале (#81).
-            text = ("✅ Пост удалён из расписания." if removed
-                    else "⚠️ Пост уже отправлен или отправляется - из расписания не удалён.")
-            try: await bot.edit_message(msg_mid, text)
-            except Exception: pass
-            forget_screen(user_id, msg_mid)                          # бот удалит его сам
-            delete_message_later(bot, msg_mid, delay=3)
-        await bot.answer_callback(cb_id)
+        # Слот мог уйти, пока админ подтверждал: тогда пост уже в канале (#81).
+        note = ("✅ Пост удалён из расписания." if removed
+                else "⚠️ Пост уже отправлен или отправляется - из расписания не удалён.")
+        await bot.answer_callback(cb_id, note)
+        # Обратно к списку города (07.11, жалоба заказчика: сообщение исчезало
+        # через 3 с, и приходилось нажимать /start).
+        await _show_list(bot, msg_mid, folder_id, user_id, chat_id=update.chat_id, note=note)
 
     @dp.on_callback("back_to_sched_list")
     async def cb_back_to_sched_list(update: Update, bot) -> None:
@@ -318,13 +307,7 @@ def register(dp: MaxDispatcher) -> None:
             return
         cb_id   = update.callback_id
         msg_mid = update.message_id
-        sched_id = user_editing_scheduled_id.get(user_id)
-        folder_id = "all"
-        if sched_id:
-            sch = db.get_scheduled_by_id(sched_id)
-            if sch and sch.get('folder_id'):
-                folder_id = sch['folder_id']
-        await _show_list(bot, msg_mid, folder_id, user_id)
+        await _show_list(bot, msg_mid, _slot_folder(user_editing_scheduled_id.get(user_id)), user_id)
         await bot.answer_callback(cb_id)
 
     @dp.on_callback("sched_back_to_cities")
@@ -339,10 +322,8 @@ def register(dp: MaxDispatcher) -> None:
         total = sum(folder_counts.values())
 
         if total == 0:
-            if msg_mid:
-                try: await bot.edit_message(msg_mid, "📭 Нет запланированных постов.")
-                except Exception: pass
-            await bot.answer_callback(cb_id)
+            await open_menu(bot, update, user_id, "📭 Нет запланированных постов.",
+                            [[btn_callback("◀ Главное меню", MENU)]])
             return
 
         if msg_mid:
@@ -361,14 +342,10 @@ def register(dp: MaxDispatcher) -> None:
         user_id = update.user_id
         if not user_id or not is_admin(user_id):
             return
-        cb_id   = update.callback_id
-        msg_mid = update.message_id
-        if msg_mid:
-            try: await bot.delete_message(msg_mid)
-            except Exception: pass
-        from state import user_main_msg_id
-        user_main_msg_id.pop(user_id, None)
-        await bot.answer_callback(cb_id)
+        # «Закрыть» - в главное меню, как везде (07.11: сообщение удалялось, и
+        # до меню было не добраться без /start).
+        clear_state(user_id)
+        await show_main(bot, update, user_id)
 
     # ------------------------------------------------------------------
     # FSM: приём нового времени
@@ -392,6 +369,7 @@ def register(dp: MaxDispatcher) -> None:
                 chat_id=chat_id,
                 text=Markup("❌ Неверный формат. Используйте: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>\n\n"
                      "Пример: <code>2026-05-01 15:30</code>"),
+                attachments=_cancel_kb(),
             )
             return True  # обработали (валидация не прошла) — дальше не передаём
 
@@ -399,22 +377,22 @@ def register(dp: MaxDispatcher) -> None:
             await bot.send_message(
                 chat_id=chat_id,
                 text="❌ Время должно быть в будущем. Попробуйте ещё раз:",
+                attachments=_cancel_kb(),
             )
             return True
 
         sched_id = user_editing_scheduled_id.pop(user_id, None)
         clear_state(user_id)
 
+        folder_id = _slot_folder(sched_id)
         if sched_id and not db.update_scheduled_time(sched_id, clock.msk_to_utc(new_time_msk)):
             msg = "⚠️ Пост уже отправлен, отправляется или удалён - время не изменено."
         elif sched_id:
             msg = f"✅ Время изменено на {new_time_msk.strftime('%Y-%m-%d %H:%M')} (МСК)"
         else:
             msg = "❌ Ошибка: пост не найден в памяти"
-
-        resp = await bot.send_message(chat_id=chat_id, text=msg)
-        done_mid = message_id_of(resp)
-        if done_mid:
-            delete_message_later(bot, done_mid, delay=10)
+        # Итог - на списке города новым сообщением внизу (ввод был сообщением);
+        # прежний экран убирает set_screen (07.11).
+        await _show_list(bot, None, folder_id, user_id, chat_id=chat_id, note=msg)
 
         return True

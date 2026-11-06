@@ -130,7 +130,7 @@ def _measure(take: list, kind: str, words: list, excludes: list) -> dict:
 
 async def _preview(user_id: int, kind: str, raw: str) -> tuple:
     """Разбор присланного и замер: что изменится; сохраняет только «Сохранить»."""
-    back = [[btn_callback("Назад", "urg_words" if kind == KIND_WORD else "urg_excl")]]
+    back = [[btn_callback("Назад", "urg_words" if kind == KIND_WORD else "urg_excl"), btn_callback("Главное меню", "back_to_main_menu")]]
     take, refused = _parse(raw, kind)
     head = Markup("<b>Добавить: {}</b>\n\n").format("срочные слова" if kind == KIND_WORD else "исключения")
     if not take:

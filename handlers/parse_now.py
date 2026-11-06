@@ -2,8 +2,8 @@
 import asyncio
 import logging
 from datetime import datetime
-from max_api import MaxDispatcher, Update, message_id_of
-from handlers._kb import is_admin
+from max_api import MaxDispatcher, Update, btn_callback, inline_keyboard, message_id_of
+from handlers._kb import is_admin, open_menu, set_screen
 from scheduler.jobs import parse_vk_and_save, parse_rss_and_save
 from state import clear_state
 from database import db
@@ -39,6 +39,8 @@ def register(dp: MaxDispatcher) -> None:
         clear_state(user_id)
 
         tg_info = _last_tg_parse_info()
+        from max_api.dispatcher import activity
+        mark = activity(user_id)            # до отправки «Запускаю»: нажатие во время неё тоже в счёт
 
         # Сообщение о начале парсинга
         resp = await bot.send_message(
@@ -53,19 +55,19 @@ def register(dp: MaxDispatcher) -> None:
             parse_rss_and_save(),
         )
 
-        # Удаляем «запускаю...»
+        # «Запускаю…» становится итоговым экраном с кнопками (07.11: раньше
+        # итог приходил новым сообщением и пропадал через 30 с).
+        tg_info = _last_tg_parse_info()
+        text = f"✅ VK и RSS готово.\n\n{tg_info}"
+        kb = [[btn_callback("📰 Посты", "menu_posts")], [btn_callback("◀ Главное меню", "back_to_main_menu")]]
         if status_mid:
             try:
-                await bot.delete_message(status_mid)
-            except Exception:
-                pass
-
-        tg_info = _last_tg_parse_info()
-        done_resp = await bot.send_message(
-            chat_id=chat_id,
-            text=f"✅ VK и RSS готово.\n\n{tg_info}\nИспользуйте /posts для просмотра новых постов.",
-        )
-        done_mid = message_id_of(done_resp)
-        if done_mid:
-            from utils.delete_utils import delete_message_later
-            delete_message_later(bot, done_mid, delay=30)
+                await bot.edit_message(status_mid, text, attachments=[inline_keyboard(kb)])
+                # Пока шёл сбор (минуты), админ мог работать дальше - его экран не
+                # трогаем: итог остаётся сообщением с кнопками, экран - прежний.
+                if activity(user_id) == mark:
+                    await set_screen(bot, user_id, status_mid)
+                return
+            except Exception as e:
+                log.warning(f"[PARSE_NOW] итог не встал в «Запускаю»: {type(e).__name__}: {e}")
+        await open_menu(bot, update, user_id, text, kb)

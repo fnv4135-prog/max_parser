@@ -18,7 +18,7 @@ import logging
 import sqlite3
 import sys
 import types
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -453,7 +453,7 @@ def test_the_city_screen_opens_from_the_city_and_admins_only_look(monkeypatch):
     a.press(f"aif|city|{KAZAN}")
     text, buttons = screen(a)
     assert "Регион: Республика Татарстан (слов: 20)" in text and "может только владелец" in text
-    assert labels(buttons) == ["Слова региона", "Назад"]
+    assert labels(buttons) == ["Слова региона", "Назад", "Главное меню"]
     for forged in (f"aif|mode|{KAZAN}|off", f"aif|setreg|{KAZAN}|1", f"aif|words|1|{KAZAN}|marker|add"):
         a.press(forged)                                             # an old owner screen, or forged
         assert db.ai_city(KAZAN)["mode"] == "region"
@@ -872,6 +872,11 @@ def test_the_plan_build_checks_a_post_whose_verdict_was_reset_meanwhile(monkeypa
     _city(KAZAN, "Казань")
     first = _post(KAZAN, f"{TEXT} 1", hours_ago=1, model=None)
     reset = _post(KAZAN, f"{TEXT} 2", hours_ago=2, says="")
+    # The plan reads the newest first (parsed_at); both came in the same second:
+    # "reset" is made a second older, or the order was random (1 in ~40 runs).
+    (raw,) = _sql("SELECT parsed_at FROM posts WHERE id = ?", (reset,))[0]
+    older = datetime.fromisoformat(str(raw)) - timedelta(seconds=1)
+    _sql("UPDATE posts SET parsed_at = ? WHERE id = ?", (str(older) if " " in str(raw) else older.isoformat(), reset))
     asked = []
 
     async def classify(text, *, settings, source="", post_id=None, background=False):

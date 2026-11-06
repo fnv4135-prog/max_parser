@@ -22,6 +22,9 @@
      истекли), от новости до
      экрана, модель не ответила, уведомления, почему не загрузилось медиа.
 
+summary() - короткая сводка из тех же источников для сообщения владельцу в
+MAX в 09:00 по Владивостоку (#16, scheduler/owner_report.py).
+
 Только чтение: база открывается mode=ro, логи читаются. Исключение из правила
 "весь SQL в database.py" - то же, что у where_is_post.py: импорт database.py
 запускает миграции на живой базе. Время - UTC, как в базе и в логе.
@@ -326,6 +329,61 @@ def section_urgent(conn, records: list, since: str, names: dict) -> list:
     out.append(f"   медиа не загрузилось: {len(media)}")
     for r in media[:SHOW]:
         out.append(f"       {r[0][5:16]}  {_short(r[3][9:])}")
+    return out
+
+
+QUIET_HOURS = 6         # город без новых постов дольше - в сводку владельцу
+
+
+def summary(db_path: Path, log_dir: Path, hours: float, now: datetime) -> list:
+    """Короткая сводка для сообщения владельцу в MAX (#16, 07.11): 10-15
+    строк, полный отчёт - report(). Те же источники: база только чтением, лог."""
+    since = (now - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    until = now.strftime("%Y-%m-%d %H:%M:%S")
+    records = log_records(log_dir, since, hours)
+    conn = _ro(db_path)
+    try:
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM folders")}
+        states = Counter(r["status"] for r in conn.execute(
+            "SELECT status FROM scheduled_posts WHERE scheduled_at >= ? AND scheduled_at < ?", (since, until)))
+        partial = conn.execute("SELECT COUNT(*) FROM scheduled_posts WHERE scheduled_at >= ? AND scheduled_at < ? "
+                               "AND status = 'sent' AND outcome LIKE 'partial%'", (since, until)).fetchone()[0]
+        ai = conn.execute("SELECT COUNT(*), SUM(ai_model IS NOT NULL), SUM(ai_reject_reason IS NOT NULL) "
+                          "FROM posts WHERE parsed_at >= ?", (since,)).fetchone()
+        urgent = conn.execute("SELECT COUNT(*), SUM(status = 'published') FROM urgent_posts WHERE queued_at >= ?",
+                              (since,)).fetchone() if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'urgent_posts'").fetchone() else (0, 0)
+        off = conn.execute("SELECT COUNT(*) FROM sources WHERE is_active = 0").fetchone()[0]
+        quiet_since = (now - timedelta(hours=QUIET_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+        quiet = [names.get(r[0], r[0]) for r in conn.execute(
+            "SELECT s.folder_id FROM sources s WHERE s.is_active = 1 GROUP BY s.folder_id "
+            "HAVING NOT EXISTS (SELECT 1 FROM posts p WHERE p.folder_id = s.folder_id AND p.parsed_at >= ?)",
+            (quiet_since,))]
+    finally:
+        conn.close()
+    starts = sum(1 for r in records if "Планировщик запущен" in r[3])
+    errors = Counter(_kind(r[3]) for r in records if r[1] in ("ERROR", "CRITICAL"))
+    cycles = Counter(m.group(1) for r in records for m in [re.match(r"(VK|Telegram) готово\.", r[3])] if m)
+    no_ai = sum(1 for r in records if "модели не ответили" in r[3])
+    switched_off = sum(1 for r in records if "деактивир" in r[3])
+    expected = round(hours)
+    bad = states.get("failed", 0) + states.get("missed", 0)
+    out = [f"{'✅' if not bad else '⚠️'} Доставка: ушло {states.get('sent', 0)}, не доставлено "
+           f"{states.get('failed', 0)}, пропущено {states.get('missed', 0)}, частично {partial}",
+           f"{'✅' if min(cycles.get('VK', 0), cycles.get('Telegram', 0)) >= expected - 2 else '⚠️'} "
+           f"Сбор: VK {cycles.get('VK', 0)}, Telegram {cycles.get('Telegram', 0)} циклов из {expected}",
+           f"{'✅' if not errors else 'ℹ️'} Ошибки: {sum(errors.values())}"
+           + (f", перезапусков {starts}" if starts else "")]
+    for kind, n in errors.most_common(3):
+        out.append(f"      {n} × {_short(kind, 90)}")
+    out.append(f"{'✅' if not no_ai else '⚠️'} ИИ-фильтр: постов {ai[0] or 0}, проверено {ai[1] or 0}, "
+               f"отказов {ai[2] or 0}" + (f"; план недобран (ИИ молчал): {no_ai}" if no_ai else ""))
+    out.append(f"ℹ️ Срочные: найдено {urgent[0] or 0}, опубликовано {urgent[1] or 0}")
+    out.append(f"{'✅' if not switched_off else '⚠️'} Источники: отключилось за сутки {switched_off}, "
+               f"всего выключено {off}")
+    out.append(f"{'✅' if not quiet else '⚠️'} Без новых постов дольше {QUIET_HOURS} ч: "
+               + (", ".join(str(q) for q in quiet[:8]) + (f" и ещё {len(quiet) - 8}" if len(quiet) > 8 else "")
+                  if quiet else "нет"))
     return out
 
 
