@@ -24,6 +24,33 @@ log = logging.getLogger(__name__)
 _TYPE_ICONS = {"vk": "📘 VK", "telegram": "✈️ TG", "rss": "📰 RSS"}
 _TYPE_NAMES = {"vk": "VK", "telegram": "Telegram", "rss": "RSS"}
 _PER_PAGE = 7   # MAX лимит ~10 строк, оставляем место для навигации
+_NAME_CHARS = 24   # имя на кнопке; длиннее MAX всё равно режет по ширине экрана
+_PREFIXES = ("https://", "http://", "www.", "m.vk.com/", "vk.com/", "vk.ru/", "t.me/s/", "t.me/", "telegram.me/", "@")
+
+
+def short_name(source: dict) -> str:
+    """Имя источника без адреса сайта (08.11): тип уже виден по значку, а
+    «https://vk.com/» съедал почти всю кнопку. У RSS - только сайт."""
+    name = (source.get('name') or source.get('value') or '').strip()
+    if source.get('type') == 'rss':
+        from urllib.parse import parse_qs, urlsplit
+        url = urlsplit(name if "://" in name else f"https://{name}")
+        # Ленты поиска Яндекс- и Google-новостей: у всех один сайт - слова поиска.
+        words = parse_qs(url.query).get('text') or parse_qs(url.query).get('q')
+        name = words[0] if words else (url.hostname or name)
+    else:
+        name = name.split("?", 1)[0]
+    for prefix in _PREFIXES:                 # по порядку: схема, www., сайт, @
+        if name.lower().startswith(prefix):
+            name = name[len(prefix):]
+    name = name.rstrip("/") or (source.get('value') or '?')
+    return name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS - 1] + "…"
+
+
+def numbers(sources: list) -> dict:
+    """Номер источника - место в общем списке города (по времени добавления),
+    один и тот же на любой странице и при любом фильтре (08.11)."""
+    return {s['id']: i for i, s in enumerate(sources, 1)}
 
 
 # ---------------------------------------------------------------------------
@@ -102,12 +129,12 @@ def _sources_list_kb(sources: list, folder_id: int,
     page_sources = filtered[start:start + _PER_PAGE]
 
     rows = []
+    number = numbers(sources)
 
-    # Строки источников
+    # Строки источников: «15. 📘 typical_chelyabinsk»
     for s in page_sources:
-        icon = _TYPE_ICONS.get(s['type'], s['type'])
-        name = s['name'] if len(s['name']) <= 20 else s['name'][:18] + '..'
-        rows.append([btn_callback(f"{icon}: {name}", f"src_action_{s['id']}")])
+        icon = _TYPE_ICONS.get(s['type'], s['type']).split(" ", 1)[0]
+        rows.append([btn_callback(f"{number[s['id']]}. {icon} {short_name(s)}", f"src_action_{s['id']}")])
 
     # Навигация (страницы)
     nav = []
@@ -122,7 +149,7 @@ def _sources_list_kb(sources: list, folder_id: int,
     filter_row = []
     filters = [('all', '📋 Все'), ('vk', '📘 VK'), ('telegram', '✈️ TG'), ('rss', '📰 RSS')]
     for ftype, flabel in filters:
-        label = f"[{flabel}]" if ftype == type_filter else flabel
+        label = f"✓ {flabel.split(' ', 1)[1]}" if ftype == type_filter else flabel   # «[📋 Все]» не влезал
         filter_row.append(btn_callback(label, f"src_filter_{folder_id}_{ftype}"))
     rows.append(filter_row)
 
@@ -389,13 +416,16 @@ def register(dp: MaxDispatcher) -> None:
 
         folder = db.get_folder_by_id(src['folder_id'])
         icon = _TYPE_ICONS.get(src['type'], src['type'])
+        city = db.get_sources_by_folder(src['folder_id'])
+        place = numbers(city).get(source_id)
+        head = f"Источник {place} из {len(city)} · {folder['name']}" if place else folder['name']
 
         msg_mid = update.message_id
         if msg_mid:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    Markup("{} <b>{}</b>\n\n🔗 {}\n📁 {}").format(icon, src['name'], src['value'], folder['name']),
+                    Markup("<b>{}</b>\n\n{} {}\n🔗 {}").format(head, icon, short_name(src), src['value']),
                     attachments=[inline_keyboard(_src_action_kb(source_id, src['folder_id']))],
                 )
             except Exception as e:

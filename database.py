@@ -2672,6 +2672,7 @@ class Database:
             params = [folder_id]
             if active_only:
                 query += " AND is_active = 1"
+            query += " ORDER BY id"          # по времени добавления: номера в списке источников (08.11)
             cursor.execute(query, params)
             columns = [desc[0] for desc in cursor.description]
             sources = [dict(zip(columns, row)) for row in cursor.fetchall()]
