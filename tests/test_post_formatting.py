@@ -13,13 +13,10 @@ dispatcher and the real scheduler jobs run here; MAX is faked.
 import asyncio
 import json
 import sqlite3
-import sys
-import types
 from datetime import datetime
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 import scheduler.jobs as jobs  # noqa: E402

@@ -11,13 +11,10 @@
 """
 import asyncio
 import sqlite3
-import sys
-import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

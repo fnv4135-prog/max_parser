@@ -16,13 +16,10 @@ The model is faked; the database, the refill and the bot dispatcher are real.
 """
 import asyncio
 import sqlite3
-import sys
-import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import POOL_FRESH_HOURS, db  # noqa: E402

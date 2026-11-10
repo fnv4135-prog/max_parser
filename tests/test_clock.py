@@ -8,16 +8,13 @@ results there: the equivalence tests pin that the change shifts no post.
 import ast
 import asyncio
 import sqlite3
-import sys
 import time
-import types
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
 from utils import clock  # noqa: E402

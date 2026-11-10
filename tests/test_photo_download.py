@@ -12,14 +12,11 @@ client the bot uses.
 """
 import asyncio
 import logging
-import sys
-import types
 from collections import Counter
 
 import aiohttp
 from aiohttp import web
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from fakes import FakeBot  # noqa: E402
 from utils import media_preload  # noqa: E402

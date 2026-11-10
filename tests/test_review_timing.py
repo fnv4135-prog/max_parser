@@ -7,11 +7,8 @@ reported instead of silently showing the post without its media.
 """
 import asyncio
 import logging
-import sys
-import types
 from datetime import datetime
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import handlers.autopilot as autopilot  # noqa: E402
 from fakes import BOT_MESSAGE, FakeBot  # noqa: E402

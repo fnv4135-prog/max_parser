@@ -1,10 +1,7 @@
 """Номера источников (08.11, владелец): сквозные по городу, по времени
 добавления; при фильтре VK / TG / RSS номер остаётся тот же; на кнопке -
 имя без адреса сайта; на экране источника - «Источник k из N · город»."""
-import sys
-import types
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

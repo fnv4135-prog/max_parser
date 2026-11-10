@@ -7,11 +7,8 @@ ends with one line: [STOP_WORDS] <source>: word=count; ...
 """
 import asyncio
 import logging
-import sys
-import types
 from collections import Counter
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
 from scheduler import jobs  # noqa: E402

@@ -7,11 +7,8 @@ chatty loggers made 80% of the volume.
 import logging
 import sys
 import time
-import types
 
 import pytest
-
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))   # main imports the parsers
 
 from utils import logging_setup  # noqa: E402
 

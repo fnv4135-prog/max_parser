@@ -7,13 +7,10 @@ real database layer; an expired pause is made by writing resume_at into the
 past through the same database method the breaker uses, not by patching time.
 """
 import logging
-import sys
-import types
 from datetime import datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
 from utils import clock  # noqa: E402

@@ -27,6 +27,7 @@ from database import db
 from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
 from scheduler.urgent import log_urgent, queue_urgent, send_urgent_notices, urgent_worker
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
+from bots_core import telegram, tg_identity
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
 from utils import clock, media_preload, video_rule, vk_video
@@ -96,22 +97,37 @@ def _vk_quota_resume_at(now: _dt | None = None) -> _dt:
     return clock.msk_to_utc(target)
 
 
-TG_OUTCOMES = ("ok", "waiting", "flood", "dead", "not_member", "network", "other")
+TG_OUTCOMES = ("ok", "waiting", "flood", "dead", "not_member", "network", "timeout", "other")
 TG_ANSWERED = ("ok", "not_member", "other")     # исходы, на которых Telegram ответил
+# Срок цикла Telegram (принцип 9, bots-core v0.6.0): цикл идёт раз в час и
+# начинается в :30, 50 минут оставляют следующему старт вовремя. Замер
+# 27.10-10.11.2026, 344 цикла: медиана 14 мин, максимум 29,5 мин. Канал
+# целиком - bots_core.telegram.CHANNEL_SECONDS, но не дольше остатка цикла.
+TG_CYCLE_SECONDS = 50 * 60
+TG_MIN_CHANNEL_SECONDS = 10     # меньше осталось от цикла - канал не начинается (not_reached, а не timeout)
 
 
 def _duration(seconds: float) -> str:
     return f"{seconds:.0f}s" if seconds < 60 else f"{seconds / 60:.1f}m"
 
 
-def _tg_cycle_line(seconds: float, outcomes: Counter, stats, new_posts: int, source_seconds: dict) -> str:
+def _tg_cycle_line(seconds: float, outcomes: Counter, stats, new_posts: int, source_seconds: dict,
+                   not_reached: int = 0, store_down: bool = False) -> str:
     """Итог цикла Telegram одной строкой (#23):
-    [TG_CYCLE] 9.3m sources=165 ok=150 waiting=0 flood=0 dead=10 not_member=0 network=1 other=0
+    [TG_CYCLE] 9.3m sources=165 ok=150 waiting=0 flood=0 dead=10 not_member=0 network=1 timeout=0 other=0
                messages=2400 known=2310 new=67 photo=80/1.6m video=12/3.1m slowest=312:41s,77:30s,140:25s
     known - посты, уже лежавшие в базе (их медиа не обрабатывалось), new - новые
-    посты до фильтров (стоп-слова, дубли), photo/video - сколько и за какое время."""
+    посты до фильтров (стоп-слова, дубли), photo/video - сколько и за какое время.
+    timeout - канал не уложился в срок (bots-core v0.6.0); not_reached=N - до
+    N каналов цикл не дошёл, вышел его срок; shared_store=unavailable - общая
+    книжка каналов не отвечала, работали по памяти процесса (принцип 5). Эти два
+    поля пишутся, только когда не ноль."""
     parts = [f"[TG_CYCLE] {_duration(seconds)} sources={sum(outcomes.values())}"]
     parts += [f"{name}={outcomes[name]}" for name in TG_OUTCOMES]
+    if not_reached:
+        parts.append(f"not_reached={not_reached}")
+    if store_down:
+        parts.append("shared_store=unavailable")
     parts += [f"messages={stats.messages}", f"known={stats.known}", f"new={new_posts}",
               f"photo={stats.photos}/{_duration(stats.photo_seconds)}",
               f"video={stats.videos}/{_duration(stats.video_seconds)}"]
@@ -292,12 +308,20 @@ async def parse_telegram_and_save():
         flood_streak = 0
         source_ids = {}
         cycle_started = time.monotonic()
+        deadline = telegram.Deadline(TG_CYCLE_SECONDS)
+        store_failures = tg_identity.failures()
+        not_reached = 0
         outcomes = Counter()
         source_seconds = {}
         new_posts = 0
-        for src in tg_sources:
+        for index, src in enumerate(tg_sources):
             try:
                 await asyncio.sleep(2.0)
+                if deadline.left() < TG_MIN_CHANNEL_SECONDS:
+                    not_reached = len(tg_sources) - index
+                    log.warning(f"[TG_TIMEOUT] cycle: {TG_CYCLE_SECONDS / 60:g} min are over, "
+                                f"{not_reached} sources not read this cycle")
+                    break
                 tg_value = _normalize_source_value(src['value'], 'telegram')
                 source_ids[tg_value] = src['id']
                 parser.outcome = None
@@ -305,7 +329,19 @@ async def parse_telegram_and_save():
                 parser.intake.folder_id = src['folder_id']
                 read_started = time.monotonic()
                 try:
-                    posts, flood_occurred = await parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE)
+                    posts, flood_occurred = await telegram.within(
+                        parser.get_channel_posts(tg_value, limit=MAX_POSTS_PER_SOURCE),
+                        min(telegram.CHANNEL_SECONDS, deadline.left()), f"channel {src['id']}")
+                except telegram.TgTimeout:
+                    # шаг прерван посреди чтения или медиа: собранные посты
+                    # сохраняются, недокачанное удалено, недособранный пост
+                    # придёт в следующем цикле
+                    posts, flood_occurred = list(parser.built), False
+                    parser.outcome = "timeout"
+                    try:
+                        await parser.reset_client()
+                    except Exception as e:   # собранное сохраняется ниже; следующий канал подключится сам
+                        log.error(f"TG: после срока клиент не подключился: {type(e).__name__}: {e}")
                 finally:
                     source_seconds[src['id']] = time.monotonic() - read_started
                     outcomes[parser.outcome or "other"] += 1
@@ -344,7 +380,7 @@ async def parse_telegram_and_save():
 
     log.info(parser.intake.line())
     log.info(_tg_cycle_line(time.monotonic() - cycle_started, outcomes, parser.stats, new_posts,
-                            source_seconds))
+                            source_seconds, not_reached, tg_identity.failures() > store_failures))
     if parser.video_stats.line():
         log.info(parser.video_stats.line())
     if parser.invite_outcomes:

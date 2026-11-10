@@ -15,7 +15,10 @@
 - Диагностический скрипт из `/tmp`:
   `cd /root/bots/max_parser && PYTHONPATH=. venv/bin/python /tmp/x.py`
   (Python ищет модули рядом со скриптом, а не в текущей папке).
-- `tg_identity` - из `/root/bots/shared` (вне git, #8).
+- Общие книжки каналов двух ботов (`tg_identity.db`, `vk_identity.db`) лежат в
+  `/root/bots/shared`; код к ним - в ядре (`bots_core.tg_identity`, с v0.6.0),
+  путь меняет `BOTS_SHARED_DIR` в `.env` (по умолчанию этот). Режим WAL: рядом
+  бывают `-wal` и `-shm`, их не удалять.
 - Ollama с моделью `qwen3:4b` - на том же сервере (запасная модель ИИ-фильтра
   и модель срочных).
 - Часы сервера - `systemd-timesyncd`. Серверы времени Ubuntu с этого сервера

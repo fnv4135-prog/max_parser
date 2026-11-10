@@ -14,11 +14,8 @@ publishing does not publish twice.
 """
 import asyncio
 import sqlite3
-import sys
-import types
 from datetime import timedelta
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import ORIGIN_NOW, Database, db  # noqa: E402

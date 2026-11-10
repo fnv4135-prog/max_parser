@@ -6,14 +6,12 @@ served by the dispatcher's own aiohttp application.
 """
 import asyncio
 import logging
-import sys
 import types
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import max_api  # noqa: E402
 from max_api import (MAX_TEXT_LIMIT, Markup, MaxAPIError, MaxBot, MaxDispatcher, MaxNetworkError,  # noqa: E402

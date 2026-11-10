@@ -7,10 +7,7 @@ exception went up the handler and nothing was left on the screen. The plan and
 urgent screens already showed the post without media in this case.
 """
 import logging
-import sys
-import types
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

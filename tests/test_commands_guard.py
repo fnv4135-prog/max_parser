@@ -12,14 +12,9 @@ each case:
 """
 import logging
 import sqlite3
-import sys
-import types
 
 import pytest
 
-# parsers/tg_parser.py imports tg_identity from /root/bots/shared, outside this
-# repository; main.py pulls the parsers in through scheduler.jobs.
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import Database  # noqa: E402

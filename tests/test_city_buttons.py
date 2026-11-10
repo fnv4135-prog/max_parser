@@ -15,13 +15,10 @@ The whole bot dispatcher, as in production; MAX is faked.
 """
 import re
 import sqlite3
-import sys
-import types
 from datetime import datetime
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 import state  # noqa: E402

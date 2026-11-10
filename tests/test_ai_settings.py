@@ -16,13 +16,10 @@
 import asyncio
 import logging
 import sqlite3
-import sys
-import types
 from datetime import datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 import scheduler.delivery as delivery  # noqa: E402

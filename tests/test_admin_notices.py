@@ -4,12 +4,9 @@ as a push: the summary was edited after each city. The urgent notice is not
 under this switch since 04.11 (#81): once an hour, each admin turns it on or
 off on the "Срочные" screen (tests/test_urgent_worker.py)."""
 import asyncio
-import sys
-import types
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from scheduler import autopilot_jobs as aj  # noqa: E402
 

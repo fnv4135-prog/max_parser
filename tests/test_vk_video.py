@@ -7,11 +7,9 @@ file handling are the real code.
 import asyncio
 import os
 import sys
-import types
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from parsers.vk_parser import VKParser, VKPost  # noqa: E402
 from utils import video_rule, vk_video  # noqa: E402

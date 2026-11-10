@@ -727,9 +727,6 @@ def test_maxbot_waits_for_the_progress_before_changing_the_screen():
 
 
 def test_the_bot_gives_a_stuck_screen_the_main_menu():
-    import sys
-    import types
-    sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
     import main
     dp = main._build_dispatcher(FakeBot())
     assert [b["payload"] for row in dp.way_out for b in row] == ["back_to_main_menu"]

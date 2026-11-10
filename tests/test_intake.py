@@ -16,13 +16,10 @@ Telegram, VK and MAX are faked; parsers, jobs and the database are real.
 import asyncio
 import logging
 import sqlite3
-import sys
-import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import POST_MEMORY_DAYS, db  # noqa: E402
 from parsers.vk_parser import VKPost  # noqa: E402

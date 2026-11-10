@@ -11,13 +11,11 @@ from:
 A new screen without a way out fails here, not in the customer's chat.
 """
 import sys
-import types
 from collections import deque
 from datetime import datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 import state  # noqa: E402
