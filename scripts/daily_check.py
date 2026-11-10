@@ -13,8 +13,9 @@
   5. ИИ-фильтр по городам: постов, проверено, отказов (реклама, чужой регион),
      запасная модель; города с автопилотом без фильтра, правки настроек
      фильтра (#26), непроверенные посты плана, заменённые при отправке.
-  6. Очистка: строки с признаками мусора в текстах новых постов (ежемесячная
-     проверка - bots-core/docs/maintenance.md; здесь - чтобы не ждать месяц).
+  6. Очистка: строки с признаками мусора в текстах новых постов - поиск ядра
+     bots_core.leftovers, тот же, что в ежемесячной проверке
+     (bots-core/docs/maintenance.md); здесь - чтобы не ждать месяц.
   7. Кнопки админов: нажатия по кнопкам, через сколько менялся экран, худшие
      случаи, повторные нажатия во время действия (max_api/press.py).
   8. Срочные (#81): где включены, путь найденных по городам (на экран,
@@ -40,6 +41,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from bots_core import leftovers  # noqa: E402  (поиск мусора ядра, раздел 6)
 from utils import clock  # noqa: E402  (только часы: база не открывается)
 
 DB_PATH = ROOT / "data" / "news.db"
@@ -47,15 +49,17 @@ LOG_DIR = ROOT / "logs"
 
 LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ \[(\w+)\] ([\w.]+): (.*)$")
 TAG = re.compile(r"\[([A-Z_]{3,}(?: [A-Z]+)?)\]")
-JUNK = {
-    "адрес": r"https?://|t\.me/|max\.ru/|vk\.(?:com|ru|cc|me)/",
-    "@имя": r"(?<!\w)@\w{3,}",
-    "подписаться": r"(?i)подпис(?:ывайтесь|аться на|ывайся|ку на)|подпишись|подпишитесь",
-    "предложка": r"(?i)предложк",
-    "мы в MAX/TG": r"(?i)мы (?:есть )?в (?:max|макс|мах|тг|telegram|телеграм)",
-    "следите за": r"(?i)следите за (?:новостями|нами|нашими)",
-}
 SHOW = 5          # примеров на строку отчёта
+# Классы поиска мусора ядра (bots_core.leftovers.CLASSES) - словами отчёта
+JUNK_LABELS = {
+    "address": "адрес сайта",
+    "platform": "мы в MAX/ВК/TG",
+    "send_news": "прислать новость",
+    "pointer_end": "стрелка в конце",
+    "link_word": "ссылка, подробнее",
+    "subscribe": "подписаться",
+    "ads": "реклама",
+}
 
 
 def log_files(log_dir: Path, hours: float) -> list:
@@ -275,15 +279,20 @@ def section_ai(conn, records: list, since: str, names: dict) -> list:
 
 
 def section_cleaner(conn, since: str) -> list:
-    out = ["6. Очистка: строки с признаками мусора в новых постах"]
-    posts = conn.execute("SELECT id, text FROM posts WHERE parsed_at >= ?", (since,)).fetchall()
-    out[0] += f" (постов {len(posts)})"
-    for name, rx in JUNK.items():
-        hits = [(p["id"], line.strip()) for p in posts for line in (p["text"] or "").split("\n")
-                if re.search(rx, line)]
-        out.append(f"   {name}: {len(hits)}")
-        for pid, line in hits[:SHOW]:
-            out.append(f"       #{pid}  {_short(line)}")
+    """Строки с признаками мусора в уже очищенных текстах новых постов -
+    поиском ядра (bots_core.leftovers, bots-core #11): тот же, что в
+    ежемесячной проверке, без второй очистки. Посты RSS не берутся: сбор RSS
+    (только по /parse_now) их не очищает, находки там - не ошибки
+    очистителя (max_parser #23, один конвейер)."""
+    posts = conn.execute("SELECT id, text FROM posts WHERE parsed_at >= ? AND source != 'rss'",
+                         (since,)).fetchall()
+    found = leftovers.scan_clean((p["id"], p["text"]) for p in posts)
+    out = [f"6. Очистка: строки с признаками мусора в новых постах (постов {len(posts)})"]
+    for name in leftovers.CLASSES:
+        lines = found.get(name, [])
+        out.append(f"   {JUNK_LABELS.get(name, name)}: {sum(n for n, _, _ in lines)}")
+        for n, pid, line in lines[:SHOW]:
+            out.append(f"       #{pid}  {_short(line)}" + (f"  (×{n})" if n > 1 else ""))
     return out
 
 

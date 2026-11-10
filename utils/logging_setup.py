@@ -6,7 +6,7 @@ Two files, one writer each:
                        (max_news_parser.service, StandardOutput).
 - logs/bot_error.log - WARNING and above only, written here; systemd appends
                        stderr (a crash traceback) to the same file.
-Rotation: logrotate, deploy/logrotate.conf (daily at 00:00 UTC, 14 days).
+Rotation: logrotate, deploy/logrotate.conf (daily at 00:00 UTC, a year, compressed).
 
 Time in the log is UTC explicitly, not "the server's time, which happens to be
 UTC" (docs/time.md): log commands cut the log by UTC.
