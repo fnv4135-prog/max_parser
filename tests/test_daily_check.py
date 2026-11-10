@@ -12,6 +12,7 @@ from database import Database  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import daily_check  # noqa: E402
+from bots_core import leftovers  # noqa: E402
 
 NOW = datetime(2026, 10, 22, 8, 0)
 LOG = """2026-10-21 05:00:00,001 [INFO] scheduler.jobs: Планировщик запущен
@@ -77,7 +78,7 @@ def test_report_shows_what_the_owner_needs(tmp_path):
     assert "циклов: Telegram 1, VK 1" in text
     assert "[AI_FALLBACK]: 1" in text
     assert "отказ   2 (реклама 1, чужой регион 1)" in text
-    assert "подписаться: 1" in text and "@имя: 1" in text
+    assert "подписаться: 1" in text and "Подписывайтесь на канал @gorod_news" in text
     assert f"#{missed} 10-21 11:00 Город missed попыток 0" in text
 
 
@@ -266,3 +267,36 @@ def test_the_short_summary_on_a_quiet_day(tmp_path):
     Database(str(db_file))
     text = "\n".join(daily_check.summary(db_file, tmp_path, 24, NOW))
     assert "✅ Доставка: ушло 0" in text and "✅ Ошибки: 0" in text and "Без новых постов дольше 6 ч: нет" in text
+
+
+def test_cleaner_section_uses_the_core_scan_on_cleaned_texts(tmp_path):
+    """Section 6 is bots_core.leftovers.scan_clean (bots-core #11): the bot's
+    stored, already cleaned text is scanned as it is - a line the cleaner would
+    cut is still reported, because it is in the post."""
+    db_file = tmp_path / "news.db"
+    db = Database(str(db_file))
+    db.add_folder("Город")
+    folder = db.get_folders()[0]["id"]
+    texts = ["Новость\nВсе подробности на city-news.online",
+             "Новость\nСтали свидетелем ДТП? Присылайте видео",
+             "Новость\nСтали свидетелем ДТП? Присылайте видео",
+             "Его отпустили под подписку о невыезде.",                    # news, not junk
+             "Скидки в нашем MAX\n\nРеклама. ООО «Шубы», ИНН 7606136796"]   # ad-marked: skipped
+    for i, text in enumerate(texts):
+        db.add_post(post_id=f"vk_-1_{i}", source="vk", title="t", text=text, url="u", author="a", folder_id=folder)
+    db.add_post(post_id="rss_1", source="rss", title="t", text="Новость\nПодписывайтесь на наш канал",
+                url="u", author="a", folder_id=folder)                  # RSS is not cleaned: not counted
+    conn = daily_check._ro(db_file)
+    try:
+        out = daily_check.section_cleaner(conn, "2000-01-01 00:00:00")
+    finally:
+        conn.close()
+    text = "\n".join(out)
+    assert out[0] == "6. Очистка: строки с признаками мусора в новых постах (постов 5)"
+    assert "   адрес сайта: 1" in out and "Все подробности на city-news.online" in text
+    assert "   прислать новость: 2" in out and "Присылайте видео  (×2)" in text
+    assert "   подписаться: 0" in out and "   реклама: 0" in out and "   мы в MAX/ВК/TG: 0" in out
+
+
+def test_every_core_class_has_a_label():
+    assert set(daily_check.JUNK_LABELS) == set(leftovers.CLASSES)
