@@ -2,14 +2,11 @@
 import ast
 import gc
 import sqlite3
-import sys
-import types
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import database  # noqa: E402
 from database import db  # noqa: E402

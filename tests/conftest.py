@@ -85,6 +85,25 @@ def clean_state_and_db():
 
 
 @pytest.fixture(autouse=True)
+def shared_books(tmp_path, monkeypatch):
+    """The shared books of both bots (bots_core.tg_identity, vk_identity) are
+    real code: each test gets its own files, never /root/bots/shared, and the
+    process memory of the books starts empty."""
+    from bots_core import tg_identity, vk_identity
+    monkeypatch.setenv("TG_IDENTITY_DB", str(tmp_path / "tg_identity.db"))
+    monkeypatch.setenv("VK_IDENTITY_DB", str(tmp_path / "vk_identity.db"))
+    for module in (tg_identity, vk_identity):
+        monkeypatch.setattr(module._store, "_ready", set())
+        monkeypatch.setattr(module._store, "failures", 0)
+        monkeypatch.setattr(module._store, "_down_since", None)
+        monkeypatch.setattr(module._store, "_retry_at", 0.0)
+        monkeypatch.setattr(module._store, "ok", True)
+    for memory in (tg_identity._peers, tg_identity._floods, tg_identity._method_floods, tg_identity._budget,
+                   vk_identity._groups, vk_identity._circuits, vk_identity._budget):
+        memory.clear()
+
+
+@pytest.fixture(autouse=True)
 def bot_touches_only_its_own_messages(caplog):
     """MAX refuses to edit or delete a user's message in a dialog. Handlers
     catch that error, so it would pass unnoticed; this makes it a failure (#36).

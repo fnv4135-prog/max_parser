@@ -10,13 +10,10 @@ message the bot sent with every tag.
 import html
 import logging
 import random
-import sys
-import types
 from html.parser import HTMLParser
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

@@ -8,11 +8,8 @@ the place of the old one - the old one is deleted; when it cannot be deleted
 (older than 48 hours, MAX refused) it is just forgotten, with a WARNING.
 """
 import logging
-import sys
-import types
 from datetime import timedelta
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

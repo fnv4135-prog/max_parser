@@ -11,13 +11,10 @@
   question and a check instead of a list of cases.
 """
 import sqlite3
-import sys
-import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import MIN_POST_CHARS, REMOVED_BY_ADMIN_DAYS, db  # noqa: E402

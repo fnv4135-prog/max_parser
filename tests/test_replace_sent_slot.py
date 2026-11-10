@@ -18,13 +18,10 @@ test_fail_closed.py).
 """
 import asyncio
 import sqlite3
-import sys
-import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 import scheduler.jobs as jobs  # noqa: E402

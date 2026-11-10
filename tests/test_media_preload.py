@@ -15,14 +15,11 @@ import asyncio
 import json
 import logging
 import sqlite3
-import sys
 import time
-import types
 from datetime import datetime
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
 from fakes import ADMIN, BOT_MESSAGE, CHAT, FakeBot  # noqa: E402

@@ -11,12 +11,9 @@ The whole bot dispatcher, as in production; MAX is faked.
 """
 import logging
 import sqlite3
-import sys
-import types
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

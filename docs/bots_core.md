@@ -1,16 +1,20 @@
 # bots-core: общее ядро
 
 `fnv4135-prog/bots-core` (приватный) - общий код max_parser и news_parser:
-очиститель текста (`bots_core.cleaner`) и поиск строк с признаками мусора
-(`bots_core.leftovers`, с v0.5.0: раздел 6 `scripts/daily_check.py`), дальше
-доступ к Telegram и ИИ-фильтр. Редакционная политика и правила ядра - в его
-репозитории, здесь только подключение.
+очиститель текста (`bots_core.cleaner`), поиск строк с признаками мусора
+(`bots_core.leftovers`, с v0.5.0: раздел 6 `scripts/daily_check.py`), общие
+книжки каналов Telegram и VK (`bots_core.tg_identity`, `bots_core.vk_identity`,
+с v0.6.0; до этого `/root/bots/shared` вне git, #8) и сроки вызовов Telegram
+(`bots_core.telegram`, с v0.6.0: `parsers/tg_parser.py`, цикл в
+`scheduler/jobs.py`), дальше ИИ-фильтр. Ядро ставит Telethon диапазоном версий,
+точная версия - в `requirements.txt` бота. Редакционная политика и правила
+ядра - в его репозитории, здесь только подключение.
 
 ## Подключение
 
 Строка в `requirements.txt` с меткой версии:
 
-    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.5.0
+    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.6.0
 
 - `utils/text_cleaner.py` - только старый путь импорта; правила и их тесты
   меняются в bots-core.

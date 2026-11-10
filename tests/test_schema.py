@@ -9,12 +9,10 @@ snapshot in the same PR.
 """
 import sqlite3
 import sys
-import types
 from pathlib import Path
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import Database  # noqa: E402
 

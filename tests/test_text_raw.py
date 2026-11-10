@@ -8,10 +8,7 @@ source sent it; it lives as long as the post. news_parser does the same.
 Telegram is checked in tests/test_tg_cycle.py; here VK and the database.
 """
 import asyncio
-import sys
-import types
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import test_vk_video  # noqa: E402
 from database import db  # noqa: E402

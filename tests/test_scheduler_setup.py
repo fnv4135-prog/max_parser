@@ -7,14 +7,11 @@ a day the cleanup did not run for days (29.09 - 04.10 - 11.10). Now it is a cron
 job at a fixed time: whenever the bot starts, the next run is the nearest
 02:05 UTC."""
 import asyncio
-import sys
-import types
 from datetime import UTC, datetime
 
 import pytest
 from apscheduler.triggers.cron import CronTrigger
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from scheduler import jobs  # noqa: E402
 

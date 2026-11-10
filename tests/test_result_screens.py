@@ -2,11 +2,8 @@
 (07.11). Nothing disappears by itself; an input prompt and its error have
 "Отмена". The crawler (test_no_dead_ends.py) checks every screen has a way
 on; here - that the way is the right one."""
-import sys
-import types
 from datetime import datetime, timedelta
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

@@ -12,13 +12,11 @@ import asyncio
 import json
 import logging
 import os
-import sys
 import time
 import types
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from telethon.tl.types import DocumentAttributeVideo  # noqa: E402
 
@@ -47,6 +45,8 @@ class VideoTelegram(FakeTelegram):
         self.downloads = []
 
     async def download_media(self, media, file):
+        if file.endswith(".jpg"):                 # a photo (the parser's temp .jpg): not a video download
+            return await super().download_media(media, file)
         self.downloads.append(file)
         path = file + ".mp4"
         with open(path, "wb") as f:

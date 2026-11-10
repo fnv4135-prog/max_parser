@@ -14,13 +14,12 @@ link an RPC error, the limit a FloodWaitError.
 import asyncio
 import logging
 import sqlite3
-import sys
+import time
 import types
 from datetime import timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from telethon.errors import ChannelPrivateError, FloodWaitError, InviteHashExpiredError  # noqa: E402
 from telethon.tl.types import Channel, ChatPhotoEmpty, InputPeerChannel  # noqa: E402
@@ -63,11 +62,6 @@ class FakeTelegram:
         return messages()
 
 
-@pytest.fixture(autouse=True)
-def no_invite_pause(monkeypatch):
-    monkeypatch.setattr(tg_parser, "_invite_flood_until", None)
-
-
 def parser_with(client):
     """A parser of one cycle; a new one is what the next cycle or a restart gets."""
     parser = tg_parser.TelegramParser(1, "hash", "phone")
@@ -80,8 +74,11 @@ def fetch(parser, value):
 
 
 def later(monkeypatch, delta):
+    """Moves both clocks: the bot's (invite recheck) and the shared book's (pauses)."""
     now = clock.utc_now() + delta
     monkeypatch.setattr(clock, "utc_now", lambda: now)
+    unix = time.time() + delta.total_seconds()
+    monkeypatch.setattr(tg_parser.tg_identity, "time", types.SimpleNamespace(time=lambda: unix))
 
 
 # --- a working invite is checked once ---------------------------------------------------

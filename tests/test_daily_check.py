@@ -2,11 +2,9 @@
 delivery outcomes that admins are not told about, errors, MAX delays,
 collection, the AI filter and cleaner leftovers. Read-only."""
 import sys
-import types
 from datetime import datetime
 from pathlib import Path
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import Database  # noqa: E402
 

@@ -17,13 +17,10 @@ The MAX network is faked (FakeBot); the database and the scheduler job are real.
 """
 import asyncio
 import sqlite3
-import sys
-import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import scheduler.jobs as jobs  # noqa: E402
 import scheduler.delivery as delivery  # noqa: E402

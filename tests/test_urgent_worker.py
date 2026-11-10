@@ -22,13 +22,10 @@ The model, MAX and the media upload are faked; the database and the code are rea
 import asyncio
 import json
 import sqlite3
-import sys
-import types
 from datetime import datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import URGENT_MAX_AGE_HOURS, Database, db  # noqa: E402
 from fakes import ADMIN, FakeBot  # noqa: E402

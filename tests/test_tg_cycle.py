@@ -13,13 +13,10 @@ Only Telegram and MAX are faked; the parser, the job and the database are real.
 import asyncio
 import logging
 import sqlite3
-import sys
-import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from telethon.errors import ChannelPrivateError, FloodWaitError  # noqa: E402
 from telethon.tl.types import Channel, ChatPhotoEmpty  # noqa: E402
@@ -66,6 +63,9 @@ class FakeTelegram:
 
     async def get_entity(self, link):
         return Channel(id=7, title="Канал", photo=ChatPhotoEmpty(), date=None, access_hash=70, username="chan")
+
+    async def download_media(self, message, file=None):      # TelegramClient.download_media
+        return await message.download_media(file)
 
 
 class FakeMax:
@@ -140,17 +140,9 @@ def test_ad_post_does_not_use_up_the_limit():
 # --- the outcome of each source -------------------------------------------------------------
 
 @pytest.fixture
-def identity(monkeypatch):
-    book = {"waiting": set(), "peers": {}}
-    ident = tg_parser.tg_identity
-    monkeypatch.setattr(ident, "is_in_flood_wait", lambda u: u in book["waiting"], raising=False)
-    monkeypatch.setattr(ident, "get_cached_peer", lambda u: book["peers"].get(u), raising=False)
-    monkeypatch.setattr(ident, "delete_cached_peer", lambda u: book["peers"].pop(u, None), raising=False)
-    monkeypatch.setattr(ident, "bump_daily_budget", lambda: None, raising=False)
-    monkeypatch.setattr(ident, "save_resolved", lambda *a, **k: None, raising=False)
-    monkeypatch.setattr(ident, "save_flood_wait", lambda *a, **k: None, raising=False)
-    monkeypatch.setattr(tg_parser, "_entity_cache", {})
-    return book
+def identity():
+    """The shared book of both bots: real core code on this test's own file (conftest)."""
+    return tg_parser.tg_identity
 
 
 def outcome_of(parser, channel):
@@ -162,7 +154,7 @@ def test_outcomes(identity, monkeypatch):
     parser, _ = parser_with([Msg(1, photo=False)])
     assert outcome_of(parser, "good_channel") == "ok"
 
-    identity["waiting"].add("paused")
+    identity.save_flood_wait("paused", 600, resolved_by="news_parser")
     assert outcome_of(parser, "paused") == "waiting"
 
     async def flood(link):
@@ -206,7 +198,7 @@ def test_cycle_writes_one_line(identity, monkeypatch, caplog):
     async def no_sleep(*_):
         return None
 
-    identity["waiting"].add("paused_channel")
+    identity.save_flood_wait("paused_channel", 600, resolved_by="news_parser")
     monkeypatch.setattr(tg_parser, "get_tg_client", fake_client)
     monkeypatch.setattr(jobs.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(jobs, "get_bot", lambda: object())

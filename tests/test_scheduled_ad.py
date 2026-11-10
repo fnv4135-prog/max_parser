@@ -6,14 +6,8 @@ for publish now: the channel receives exactly the attachments of the preview.
 """
 import asyncio
 import sqlite3
-import sys
-import types
 from datetime import datetime
 
-# parsers/tg_parser.py imports tg_identity from /root/bots/shared, a module that
-# lives on the server outside this repository. Importing scheduler.jobs pulls
-# the parsers in, so a stand-in is registered before the import.
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import scheduler.jobs as jobs  # noqa: E402
 from fakes import CHAT, Admin, FakeBot, photo, set_msk_now, video  # noqa: E402

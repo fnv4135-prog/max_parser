@@ -11,12 +11,9 @@ The model is faked (there is none in CI); the database and the code are real.
 """
 import asyncio
 import sqlite3
-import sys
-import types
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
 from scheduler import autopilot_jobs as aj  # noqa: E402

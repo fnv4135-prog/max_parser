@@ -11,12 +11,10 @@ the same message.
 import asyncio
 import logging
 import sys
-import types
 from datetime import datetime, timedelta
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 import main  # noqa: E402
 from database import db  # noqa: E402

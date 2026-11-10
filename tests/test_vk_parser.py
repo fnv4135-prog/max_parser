@@ -14,12 +14,9 @@ the parser, the job, the circuit breaker and the database are the real code.
 """
 import asyncio
 import sqlite3
-import sys
-import types
 
 import pytest
 
-sys.modules.setdefault("tg_identity", types.ModuleType("tg_identity"))
 
 from database import db  # noqa: E402
 from parsers import vk_parser  # noqa: E402
