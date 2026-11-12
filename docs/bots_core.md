@@ -4,7 +4,9 @@
 очиститель текста (`bots_core.cleaner`), поиск строк с признаками мусора
 (`bots_core.leftovers`, с v0.5.0: раздел 6 `scripts/daily_check.py`), общие
 книжки каналов Telegram и VK (`bots_core.tg_identity`, `bots_core.vk_identity`,
-с v0.6.0; до этого `/root/bots/shared` вне git, #8) и сроки вызовов Telegram
+с v0.6.0; до этого `/root/bots/shared` вне git, #8), адрес источника из
+любой формы записи (`bots_core.sources`, с v0.7.0: сбор, парсеры, экраны
+источников) и сроки вызовов Telegram
 (`bots_core.telegram`, с v0.6.0: `parsers/tg_parser.py`, цикл в
 `scheduler/jobs.py`), дальше ИИ-фильтр. Ядро ставит Telethon диапазоном версий,
 точная версия - в `requirements.txt` бота. Редакционная политика и правила
@@ -14,7 +16,7 @@
 
 Строка в `requirements.txt` с меткой версии:
 
-    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.6.0
+    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.7.0
 
 - `utils/text_cleaner.py` - только старый путь импорта; правила и их тесты
   меняются в bots-core.

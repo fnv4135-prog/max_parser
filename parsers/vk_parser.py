@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Optional
 import logging
 
+from bots_core import sources as address_book
 from utils import clock
 from utils.vk_video import video_ref
 
@@ -112,16 +113,8 @@ class VKParser:
 
         return None, last_error
 
-    def _extract_group_id(self, group_url: str) -> str:
-        group_url = group_url.replace("https://vk.com/", "")
-        group_url = group_url.replace("https://vk.ru/", "")
-        group_url = group_url.replace("vk.com/", "")
-        group_url = group_url.replace("vk.ru/", "")
-        group_url = group_url.rstrip("/")
-        return group_url
-
     async def get_group_info(self, group_id: str):
-        screen_name = self._extract_group_id(group_id)
+        screen_name = address_book.parse("vk", group_id).key
         result, err_code = await self._api_call("groups.getById", {
             "group_id": screen_name,
             "fields": "description,members_count"
@@ -131,7 +124,7 @@ class VKParser:
         return None, err_code
 
     async def get_wall_posts(self, group_id: str, count: int = 20) -> tuple:
-        screen_name = self._extract_group_id(group_id)
+        screen_name = address_book.parse("vk", group_id).key
 
         group_info, info_err = await self.get_group_info(screen_name)
         if not group_info:
