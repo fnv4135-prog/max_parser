@@ -21,30 +21,50 @@ from state import (
 )
 
 log = logging.getLogger(__name__)
+from bots_core import sources as address_book
+
 _TYPE_ICONS = {"vk": "📘 VK", "telegram": "✈️ TG", "rss": "📰 RSS"}
 _TYPE_NAMES = {"vk": "VK", "telegram": "Telegram", "rss": "RSS"}
 _PER_PAGE = 7   # MAX лимит ~10 строк, оставляем место для навигации
-_NAME_CHARS = 24   # имя на кнопке; длиннее MAX всё равно режет по ширине экрана
-_PREFIXES = ("https://", "http://", "www.", "m.vk.com/", "vk.com/", "vk.ru/", "t.me/s/", "t.me/", "telegram.me/", "@")
 
 
 def short_name(source: dict) -> str:
-    """Имя источника без адреса сайта (08.11): тип уже виден по значку, а
-    «https://vk.com/» съедал почти всю кнопку. У RSS - только сайт."""
-    name = (source.get('name') or source.get('value') or '').strip()
-    if source.get('type') == 'rss':
-        from urllib.parse import parse_qs, urlsplit
-        url = urlsplit(name if "://" in name else f"https://{name}")
-        # Ленты поиска Яндекс- и Google-новостей: у всех один сайт - слова поиска.
-        words = parse_qs(url.query).get('text') or parse_qs(url.query).get('q')
-        name = words[0] if words else (url.hostname or name)
-    else:
-        name = name.split("?", 1)[0]
-    for prefix in _PREFIXES:                 # по порядку: схема, www., сайт, @
-        if name.lower().startswith(prefix):
-            name = name[len(prefix):]
-    name = name.rstrip("/") or (source.get('value') or '?')
-    return name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS - 1] + "…"
+    """Имя источника для кнопки (08.11, #140): разбор адреса - в ядре
+    (bots_core.sources.label), один на все места бота."""
+    return address_book.label(source.get('type'), source.get('name') or source.get('value') or '') or '?'
+
+
+def source_url(source: dict) -> str:
+    """Полная ссылка на источник, как бы его ни ввели («+hash», «club123»,
+    «@name»): в городах, заведённых короткой записью, ссылка не открывалась
+    (жалоба заказчика 09.11.2026)."""
+    return address_book.parse(source['type'], source['value']).url
+
+
+def _source_problem(folder_id: int, source_type: str, value: str):
+    """Почему адрес не добавить, текстом для админа, или None: ссылка другой
+    площадки (источник 834 - ссылка Telegram под типом VK), не адрес вовсе
+    (t.me/c/..., имя с пробелами) или тот же источник уже есть среди активных
+    источников города (bots_core.sources: match). Тот же канал в другом
+    городе - не дубль."""
+    problem = address_book.problem(source_type, value)
+    if problem and problem.startswith("wrong_platform:"):
+        platform = _TYPE_NAMES.get(problem.split(":", 1)[1], problem)
+        return (f"❌ Это ссылка {platform}, а выбран тип {_TYPE_NAMES.get(source_type, source_type)}. "
+                f"Нажмите «Главное меню» и добавьте его как {platform}.")
+    if problem:
+        example = {"telegram": "https://t.me/имя_канала, @имя_канала или ссылка-приглашение https://t.me/+…",
+                   "vk": "https://vk.com/имя_группы или club123"}.get(source_type, "")
+        return f"❌ Не похоже на адрес {_TYPE_NAMES.get(source_type, source_type)}. Пример: {example}"
+    match = address_book.parse(source_type, value).match
+    city = db.get_sources_by_folder(folder_id)
+    place = numbers(city)
+    same = next((s for s in city
+                 if s['type'] == source_type and address_book.parse(s['type'], s['value']).match == match), None)
+    if same:
+        return (f"❌ Этот источник уже есть в городе: {place[same['id']]}. "
+                f"{_TYPE_ICONS.get(same['type'], same['type'])} {short_name(same)}\n{source_url(same)}")
+    return None
 
 
 def numbers(sources: list) -> dict:
@@ -63,8 +83,11 @@ def _normalize_rss_url(url: str) -> str:
     url = url.strip()
     if any(x in url for x in ['.rss', '/rss', 'rss=', 'format=rss', 'feed=rss']):
         return url
-    parsed = urlparse(url)
-    domain = parsed.netloc.lower()
+    try:
+        parsed = urlparse(url)
+        domain = parsed.netloc.lower()
+    except ValueError:              # неразборчивый адрес: дальше его отклонит проверка адреса
+        return url
     if 'yandex' in domain or 'dzen.ru' in domain:
         qs = parse_qs(parsed.query)
         # Яндекс.Новости поиск
@@ -165,7 +188,7 @@ def _source_type_kb(folder_id: int) -> list:
         btn_callback("📘 VK группа",      "src_type_vk"),
         btn_callback("✈️ Telegram канал", "src_type_telegram"),
         btn_callback("📰 RSS лента",      "src_type_rss"),
-        btn_cancel("cancel_add_source"),
+        btn_callback("◀ Главное меню", "cancel_add_source"),
     ])
 
 
@@ -425,7 +448,7 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    Markup("<b>{}</b>\n\n{} {}\n🔗 {}").format(head, icon, short_name(src), src['value']),
+                    Markup("<b>{}</b>\n\n{} {}\n🔗 {}").format(head, icon, short_name(src), source_url(src)),
                     attachments=[inline_keyboard(_src_action_kb(source_id, src['folder_id']))],
                 )
             except Exception as e:
@@ -522,7 +545,7 @@ def register(dp: MaxDispatcher) -> None:
         if not folders:
             await open_menu(bot, update, user_id,
                 "📭 Нет добавленных городов. Сначала создайте город через /cities.",
-                [[btn_cancel("cancel_add_source")]])
+                [[btn_callback("◀ Главное меню", "cancel_add_source")]])
             return
         await open_menu(bot, update, user_id,
             "🏙 Выберите город, в который добавить источник:",
@@ -599,7 +622,7 @@ def register(dp: MaxDispatcher) -> None:
                 await bot.edit_message(
                     msg_mid,
                     Markup("🔗 ") + hint,
-                    attachments=[inline_keyboard([[btn_cancel("cancel_add_source")]])],
+                    attachments=[inline_keyboard([[btn_callback("◀ Главное меню", "cancel_add_source")]])],
                 )
             except Exception: pass
         await bot.answer_callback(cb_id)
@@ -631,7 +654,9 @@ def register(dp: MaxDispatcher) -> None:
         value = update.text.strip()
         chat_id = update.chat_id or user_id
 
-        cancel = [[btn_cancel("cancel_add_source")]]
+        # Ошибка ввода: выход сбрасывает ввод и ведёт в главное меню - и
+        # называется так (решение 07.11: «Отмена», ведущая в меню, - «◀ Главное меню»)
+        cancel = [[btn_callback("◀ Главное меню", "cancel_add_source")]]
         if not value:
             await bot.send_message(
                 chat_id=chat_id,
@@ -659,6 +684,21 @@ def register(dp: MaxDispatcher) -> None:
                 log.info(f"[RSS] {value} -> {normalized}")
             value = normalized
 
+        # Ссылка другой площадки (выбран VK, прислан t.me/...) и источник,
+        # который в городе уже есть в любой форме записи (11.11): говорим, что
+        # не так, и ждём другой адрес - до проверки ленты по сети.
+        problem = _source_problem(folder_id, source_type, value)
+        if problem:
+            user_target_folder[user_id] = folder_id
+            user_source_type[user_id] = source_type
+            set_state(user_id, SourceStates.waiting_value)
+            await bot.send_message(chat_id=chat_id, text=f"{problem}\n\nПришлите другой адрес или нажмите «Главное меню».",
+                                   attachments=[inline_keyboard(cancel)])
+            log.info(f"[SRC] админ {user_id}: город {folder_id} {source_type} "
+                     f"{address_book.safe_for_log(source_type, value)} не добавлен: {problem.splitlines()[0]}")
+            return True
+
+        if source_type == 'rss':
             # Лимит 10 RSS на город
             rss_count = db.get_rss_sources_count(folder_id)
             if rss_count >= 10:
@@ -690,9 +730,11 @@ def register(dp: MaxDispatcher) -> None:
         db.add_source(folder_id, source_type, value, value)
         type_name = _TYPE_NAMES.get(source_type, source_type)
         icon = _TYPE_ICONS.get(source_type, '')
+        url = address_book.parse(source_type, value).url
+        log.info(f"[SRC] админ {user_id}: город {folder_id} + {source_type} {address_book.safe_for_log(source_type, value)}")
         # Итог - на списке источников города (раньше - сообщение без кнопок,
         # пропадавшее через 15 с).
         await _finish(bot, update, user_id, wait_mid,
-                      *_list_screen(folder_id, f"✅ Источник добавлен: {icon} {value}" if icon
-                                    else f"✅ Источник добавлен ({type_name}): {value}"), mark=mark)
+                      *_list_screen(folder_id, f"✅ Источник добавлен: {icon} {url}" if icon
+                                    else f"✅ Источник добавлен ({type_name}): {url}"), mark=mark)
         return True

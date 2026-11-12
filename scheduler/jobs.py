@@ -1,4 +1,3 @@
-import re
 import asyncio
 # scheduler/jobs.py
 """
@@ -27,6 +26,7 @@ from database import db
 from scheduler.autopilot_jobs import ai_pool_worker, log_ai_pool, run_autopilot_planner
 from scheduler.urgent import log_urgent, queue_urgent, send_urgent_notices, urgent_worker
 from parsers.vk_parser import ERROR_DAILY_QUOTA, ERROR_TOO_MANY_PER_SECOND, VKParser
+from bots_core import sources as address_book
 from bots_core import telegram, tg_identity
 from parsers.tg_parser import TelegramParser
 from parsers.rss_parser import RSSParser
@@ -55,19 +55,6 @@ def _round_robin(sources: list, max_per_folder: int = 20) -> list:
             if i < len(buckets[folder_id]):
                 result.append(buckets[folder_id][i])
     return result
-
-def _normalize_source_value(value: str, src_type: str) -> str:
-    """Нормализует значение источника — убирает полный URL, оставляет только slug"""
-    if not value:
-        return value
-    if src_type == 'vk':
-        m = re.search(r'vk\.(?:com|ru)/(.+)', value)
-        return m.group(1) if m else value
-    elif src_type == 'telegram':
-        m = re.search(r't\.me/(.+)', value)
-        return m.group(1) if m else value
-    return value
-
 
 # Пояс задан явно: по умолчанию APScheduler берёт пояс сервера, и cron с часом
 # (vacuum в 04:00) сдвинулся бы при его смене (docs/time.md).
@@ -208,7 +195,7 @@ async def parse_vk_and_save():
         for i, src in enumerate(vk_sources):
             await asyncio.sleep(4.0)
             try:
-                vk_value = _normalize_source_value(src['value'], 'vk')
+                vk_value = address_book.parse('vk', src['value']).key
                 intake.folder_id = src['folder_id']
                 posts, err_code = await parser.get_wall_posts(vk_value, count=MAX_POSTS_PER_SOURCE)
                 if err_code in (15, 100):
@@ -322,7 +309,7 @@ async def parse_telegram_and_save():
                     log.warning(f"[TG_TIMEOUT] cycle: {TG_CYCLE_SECONDS / 60:g} min are over, "
                                 f"{not_reached} sources not read this cycle")
                     break
-                tg_value = _normalize_source_value(src['value'], 'telegram')
+                tg_value = address_book.parse('telegram', src['value']).key
                 source_ids[tg_value] = src['id']
                 parser.outcome = None
                 parser.videos_on = video_rule.enabled_for(src['folder_id'])   # одно правило с VK (#96)

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import aiohttp
+from bots_core import sources as address_book
 from bots_core import telegram, tg_identity
 from telethon import TelegramClient
 from telethon.errors import ChannelInvalidError, ChannelPrivateError, FloodWaitError, PeerIdInvalidError, RPCError
@@ -206,14 +207,6 @@ class TelegramParser:
         self.client = None
         await drop_tg_client()
         self.client = await get_tg_client(self.api_id, self.api_hash, self.phone, self.session_name)
-
-    def _extract_channel_username(self, channel_input: str) -> str:
-        channel_input = channel_input.replace("https://t.me/", "")
-        channel_input = channel_input.replace("http://t.me/", "")
-        channel_input = channel_input.replace("t.me/", "")
-        channel_input = channel_input.replace("@", "")
-        channel_input = channel_input.rstrip("/")
-        return channel_input
 
     async def _upload_to_telegraph(self, file_path: str) -> Optional[str]:
         url = "https://telegra.ph/upload"
@@ -595,7 +588,7 @@ class TelegramParser:
             return list(self.built), False
 
     async def _channel_posts(self, channel: str, limit: int):
-        username = self._extract_channel_username(channel)
+        username = address_book.parse("telegram", channel).key
 
         invite_hash = _invite_hash(username)
         if invite_hash:

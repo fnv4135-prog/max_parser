@@ -80,7 +80,7 @@ def test_a_new_source_shows_the_citys_sources():
     a.press("src_type_vk")
     a.say("vk.com/club42")
     text, buttons = screen(a)
-    assert text.startswith("✅ Источник добавлен: 📘 VK vk.com/club42") and "Источники «Город»" in text
+    assert text.startswith("✅ Источник добавлен: 📘 VK https://vk.com/club42") and "Источники «Город»" in text
     assert "back_to_cities_sources" in payloads(buttons)
 
 
