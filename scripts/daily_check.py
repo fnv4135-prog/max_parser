@@ -42,6 +42,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from bots_core import leftovers  # noqa: E402  (поиск мусора ядра, раздел 6)
+from bots_core import sources  # noqa: E402  (имя источника в сводке)
 from utils import clock  # noqa: E402  (только часы: база не открывается)
 
 DB_PATH = ROOT / "data" / "news.db"
@@ -342,6 +343,7 @@ def section_urgent(conn, records: list, since: str, names: dict) -> list:
 
 
 QUIET_HOURS = 6         # город без новых постов дольше - в сводку владельцу
+SWITCHED_OFF_SHOWN = 3  # выключившиеся за сутки источники по именам (17.11)
 
 
 def summary(db_path: Path, log_dir: Path, hours: float, now: datetime) -> list:
@@ -363,6 +365,12 @@ def summary(db_path: Path, log_dir: Path, hours: float, now: datetime) -> list:
                               (since,)).fetchone() if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name = 'urgent_posts'").fetchone() else (0, 0)
         off = conn.execute("SELECT COUNT(*) FROM sources WHERE is_active = 0").fetchone()[0]
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}     # база до 17.11 - без причин
+        switched_off = [] if "disabled_at" not in columns else [f"{names.get(r['folder_id'], r['folder_id'])}: "
+                        f"{sources.label(r['type'], r['value'])} ({r['disabled_reason'] or 'причина не записана'})"
+                        for r in conn.execute("SELECT folder_id, type, value, disabled_reason FROM sources "
+                                              "WHERE is_active = 0 AND disabled_at >= ? AND disabled_at < ? "
+                                              "ORDER BY disabled_at", (since, until))]
         quiet_since = (now - timedelta(hours=QUIET_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
         quiet = [names.get(r[0], r[0]) for r in conn.execute(
             "SELECT s.folder_id FROM sources s WHERE s.is_active = 1 GROUP BY s.folder_id "
@@ -374,7 +382,6 @@ def summary(db_path: Path, log_dir: Path, hours: float, now: datetime) -> list:
     errors = Counter(_kind(r[3]) for r in records if r[1] in ("ERROR", "CRITICAL"))
     cycles = Counter(m.group(1) for r in records for m in [re.match(r"(VK|Telegram) готово\.", r[3])] if m)
     no_ai = sum(1 for r in records if "модели не ответили" in r[3])
-    switched_off = sum(1 for r in records if "деактивир" in r[3])
     expected = round(hours)
     bad = states.get("failed", 0) + states.get("missed", 0)
     out = [f"{'✅' if not bad else '⚠️'} Доставка: ушло {states.get('sent', 0)}, не доставлено "
@@ -388,8 +395,12 @@ def summary(db_path: Path, log_dir: Path, hours: float, now: datetime) -> list:
     out.append(f"{'✅' if not no_ai else '⚠️'} ИИ-фильтр: постов {ai[0] or 0}, проверено {ai[1] or 0}, "
                f"отказов {ai[2] or 0}" + (f"; план недобран (ИИ молчал): {no_ai}" if no_ai else ""))
     out.append(f"ℹ️ Срочные: найдено {urgent[0] or 0}, опубликовано {urgent[1] or 0}")
-    out.append(f"{'✅' if not switched_off else '⚠️'} Источники: отключилось за сутки {switched_off}, "
+    out.append(f"{'✅' if not switched_off else '⚠️'} Источники: выключилось за сутки {len(switched_off)}, "
                f"всего выключено {off}")
+    for line in switched_off[:SWITCHED_OFF_SHOWN]:
+        out.append(f"      {_short(line, 90)}")
+    if len(switched_off) > SWITCHED_OFF_SHOWN:
+        out.append(f"      и ещё {len(switched_off) - SWITCHED_OFF_SHOWN}: в боте - Источники -> город -> ⛔ Выключенные")
     out.append(f"{'✅' if not quiet else '⚠️'} Без новых постов дольше {QUIET_HOURS} ч: "
                + (", ".join(str(q) for q in quiet[:8]) + (f" и ещё {len(quiet) - 8}" if len(quiet) > 8 else "")
                   if quiet else "нет"))

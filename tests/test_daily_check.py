@@ -1,6 +1,7 @@
 """scripts/daily_check.py (#81): the owner's daily look at the bot in one run -
 delivery outcomes that admins are not told about, errors, MAX delays,
 collection, the AI filter and cleaner leftovers. Read-only."""
+import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -245,18 +246,28 @@ def test_the_short_summary_for_the_owner(tmp_path):
     db.finish_slot(failed, "failed", "down")
     db.add_source(folders["Тихий"], "vk", "club1", "club1")
     db.add_source(folders["Город"], "vk", "club2", "club2")
+    for value, at, reason in (("club3", "2026-10-21 09:09:00", "VK 15: доступ к стене закрыт"),
+                              ("club4", "2026-10-21 10:00:00", None),
+                              ("https://vk.com/old_one", "2026-10-19 09:00:00", "VK 100: группы нет")):
+        off = db.add_source(folders["Город"], "vk", value, value)
+        conn = sqlite3.connect(db_file)
+        conn.execute("UPDATE sources SET is_active = 0, disabled_at = ?, disabled_reason = ? WHERE id = ?",
+                     (at, reason, off))
+        conn.commit()
+        conn.close()
     db.add_post(post_id="vk_-1_1", source="vk", title="t", text="Пост", url="u", author="a", folder_id=folders["Город"])
     logs = tmp_path / "logs"
     logs.mkdir()
-    (logs / "bot.log").write_text(LOG + "2026-10-21 09:09:00,001 [WARNING] parsers.vk: VK [15] club3 (folder=1) "
-                                        "— деактивируем\n", encoding="utf-8")
+    (logs / "bot.log").write_text(LOG, encoding="utf-8")
     lines = daily_check.summary(db_file, logs, 24, NOW)
     text = "\n".join(lines)
     assert len(lines) <= 15
     assert "⚠️ Доставка: ушло 0, не доставлено 1, пропущено 0, частично 0" in text
     assert "⚠️ Сбор: VK 1, Telegram 1 циклов из 24" in text
     assert "ℹ️ Ошибки: 3, перезапусков 1" in text and "2 × [SCHED] пост id=N НЕ ДОСТАВЛЕН" in text
-    assert "⚠️ Источники: отключилось за сутки 1, всего выключено 0" in text
+    assert "⚠️ Источники: выключилось за сутки 2, всего выключено 3" in lines        # 19.10 - раньше суток
+    assert "      Город: club3 (VK 15: доступ к стене закрыт)" in lines
+    assert "      Город: club4 (причина не записана)" in lines
     assert "⚠️ Без новых постов дольше 6 ч: Тихий" in lines                # "Город" got a post just now
 
 

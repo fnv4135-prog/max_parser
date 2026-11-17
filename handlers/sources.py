@@ -6,6 +6,9 @@
 Особенности:
 - Пагинация: 7 источников на страницу (лимит MAX = 10 строк)
 - Фильтры по типу: VK / Telegram / RSS / Все
+- Выключенные источники - отдельным списком «⛔ Выключенные» (17.11): номера
+  включённых от них не зависят; на экране источника - причина, «Включить»,
+  «Удалить»
 - Автоконвертация RSS URL (Яндекс, Google News)
 """
 import logging
@@ -15,6 +18,8 @@ from max_api import Markup, MaxDispatcher, Update, btn_callback, inline_keyboard
 from handlers._kb import (is_admin, build_list_kb, btn_cancel, btn_back, open_menu, show_main, city_button, city_kb,
                           set_screen, with_note)
 from database import db
+from datetime import datetime
+from utils import clock
 from state import (
     SourceStates, set_state, clear_state, in_state,
     user_target_folder, user_source_type,
@@ -176,8 +181,12 @@ def _sources_list_kb(sources: list, folder_id: int,
         filter_row.append(btn_callback(label, f"src_filter_{folder_id}_{ftype}"))
     rows.append(filter_row)
 
-    # Управление
-    rows.append([btn_callback("➕ Добавить источник", f"addsrc_city_{folder_id}")])
+    # Управление; выключенных бот не читает - кнопка видна, только когда они есть
+    manage = [btn_callback("➕ Добавить источник", f"addsrc_city_{folder_id}")]
+    off = len(db.get_disabled_sources(folder_id))
+    if off:
+        manage.append(btn_callback(f"⛔ Выключенные ({off})", f"src_off_{folder_id}_0"))
+    rows.append(manage)
     rows.append([btn_back("◀ Назад к городам", "back_to_cities_sources"), btn_callback("◀ Главное меню", "back_to_main_menu")])
 
     return rows
@@ -200,6 +209,49 @@ def _src_action_kb(source_id: int, folder_id: int) -> list:
     ])
 
 
+def _off_action_kb(source_id: int, folder_id: int, page: int = 0) -> list:
+    return build_list_kb([], [
+        btn_callback("✅ Включить", f"src_on_{source_id}_{page}"),
+        btn_callback("🗑 Удалить источник", f"del_source_{source_id}_{page}"),
+        btn_back("◀ Назад", f"src_off_{folder_id}_{page}"),
+        btn_callback("◀ Главное меню", "back_to_main_menu"),
+    ])
+
+
+def disabled_why(source: dict) -> str:
+    """Когда и почему выключен: «17.11.2026: VK 15: доступ к стене закрыт»."""
+    at = source.get('disabled_at')
+    when = f"{clock.to_msk(datetime.fromisoformat(str(at)[:19])):%d.%m.%Y}" if at else ""   # админу - МСК
+    reason = source.get('disabled_reason') or "причина не записана (выключен до 17.11.2026)"
+    return f"{when}: {reason}" if when else reason
+
+
+def _off_screen(folder_id: int, page: int = 0, note: str | None = None) -> tuple:
+    """Выключенные источники города: бот их не читает. Пусто - список города."""
+    off = db.get_disabled_sources(folder_id)
+    if not off:
+        return _list_screen(folder_id, note)
+    folder = db.get_folder_by_id(folder_id) or {"name": f"#{folder_id}"}
+    pages = (len(off) - 1) // _PER_PAGE + 1
+    page = min(max(page, 0), pages - 1)
+    rows = [[btn_callback(f"{_TYPE_ICONS.get(s['type'], s['type']).split(' ', 1)[0]} {short_name(s)}",
+                          f"src_action_{s['id']}_{page}")]          # страница - для «Назад» и «Включить»
+            for s in off[page * _PER_PAGE:(page + 1) * _PER_PAGE]]
+    nav = []
+    if page > 0:
+        nav.append(btn_callback(f"◀ {page}", f"src_off_{folder_id}_{page - 1}"))
+    if page + 1 < pages:
+        nav.append(btn_callback(f"{page + 2} ▶", f"src_off_{folder_id}_{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([btn_back("◀ К источникам", f"src_list_{folder_id}"),
+                 btn_callback("◀ Главное меню", "back_to_main_menu")])
+    text = (f"⛔ Выключенные источники «{folder['name']}»: {len(off)}"
+            + (f" | стр. {page + 1}/{pages}" if pages > 1 else "")
+            + "\nБот их не читает. Откройте источник, чтобы включить или удалить.")
+    return with_note(note, text), rows
+
+
 def _deleted_src_kb(folder_id: int) -> list:
     return [
         [btn_back("◀ К источникам", f"src_list_{folder_id}")],
@@ -207,10 +259,11 @@ def _deleted_src_kb(folder_id: int) -> list:
     ]
 
 
-def _confirm_del_src_kb(source_id: int) -> list:
+def _confirm_del_src_kb(source_id: int, page: str = "") -> list:
+    """page - «_N»: страница списка выключенных, откуда пришли (17.11)."""
     return [
-        [btn_callback("✅ Да, удалить", f"confirm_del_source_{source_id}")],
-        [btn_callback("❌ Нет",          f"src_action_{source_id}")],
+        [btn_callback("✅ Да, удалить", f"confirm_del_source_{source_id}{page}")],
+        [btn_callback("❌ Нет",          f"src_action_{source_id}{page}")],
     ]
 
 
@@ -432,25 +485,30 @@ def register(dp: MaxDispatcher) -> None:
         payload = update.callback_data or ""
         source_id = int(payload.split("_")[2])
 
-        src = next((s for s in db.get_all_active_sources() if s['id'] == source_id), None)
+        src = db.get_source(source_id)
         if not src:
             await bot.answer_callback(cb_id, "Источник не найден")
             return
 
         folder = db.get_folder_by_id(src['folder_id'])
         icon = _TYPE_ICONS.get(src['type'], src['type'])
-        city = db.get_sources_by_folder(src['folder_id'])
-        place = numbers(city).get(source_id)
-        head = f"Источник {place} из {len(city)} · {folder['name']}" if place else folder['name']
+        if src['is_active']:
+            city = db.get_sources_by_folder(src['folder_id'])
+            place = numbers(city).get(source_id)
+            head = f"Источник {place} из {len(city)} · {folder['name']}" if place else folder['name']
+            text = Markup("<b>{}</b>\n\n{} {}\n🔗 {}").format(head, icon, short_name(src), source_url(src))
+            kb = _src_action_kb(source_id, src['folder_id'])
+        else:
+            text = Markup("<b>⛔ Выключен · {}</b>\n\n{} {}\n🔗 {}\n\n{}\nВключённый бот прочитает "
+                          "в ближайшем цикле.").format(folder['name'], icon, short_name(src), source_url(src),
+                                                       disabled_why(src))
+            parts = payload.split("_")                    # src_action_{id}_{страница выключенных}
+            kb = _off_action_kb(source_id, src['folder_id'], int(parts[3]) if len(parts) > 3 else 0)
 
         msg_mid = update.message_id
         if msg_mid:
             try:
-                await bot.edit_message(
-                    msg_mid,
-                    Markup("<b>{}</b>\n\n{} {}\n🔗 {}").format(head, icon, short_name(src), source_url(src)),
-                    attachments=[inline_keyboard(_src_action_kb(source_id, src['folder_id']))],
-                )
+                await bot.edit_message(msg_mid, text, attachments=[inline_keyboard(kb)])
             except Exception as e:
                 log.error(f"[SRC_ACTION] error: {e}")
         await bot.answer_callback(cb_id)
@@ -467,7 +525,7 @@ def register(dp: MaxDispatcher) -> None:
         payload = update.callback_data or ""
         source_id = int(payload.split("_")[2])
 
-        src = next((s for s in db.get_all_active_sources() if s['id'] == source_id), None)
+        src = db.get_source(source_id)
         if not src:
             await bot.answer_callback(cb_id, "Источник не найден")
             return
@@ -477,8 +535,9 @@ def register(dp: MaxDispatcher) -> None:
             try:
                 await bot.edit_message(
                     msg_mid,
-                    f"⚠️ Удалить источник «{src['name']}»?",
-                    attachments=[inline_keyboard(_confirm_del_src_kb(source_id))],
+                    f"⚠️ Удалить источник «{short_name(src)}»?",
+                    attachments=[inline_keyboard(_confirm_del_src_kb(
+                        source_id, f"_{payload.split('_')[3]}" if len(payload.split("_")) > 3 else ""))],
                 )
             except Exception as e:
                 log.error(f"[DEL_SRC] error: {e}")
@@ -494,7 +553,9 @@ def register(dp: MaxDispatcher) -> None:
             return
         cb_id = update.callback_id
         payload = update.callback_data or ""
-        source_id = int(payload.split("_")[3])
+        parts = payload.split("_")                  # confirm_del_source_{id}[_{страница выключенных}]
+        source_id = int(parts[3])
+        page = int(parts[4]) if len(parts) > 4 else 0
 
         src = db.get_source(source_id)
         if not src:
@@ -510,15 +571,58 @@ def register(dp: MaxDispatcher) -> None:
         # 05.10 (#77): правили только текст, а MAX без новой клавиатуры
         # оставлял старые кнопки "Да, удалить" / "Нет", ошибка глоталась.
         msg_mid = update.message_id
+        note = f"✅ Источник «{short_name(src)}» удалён."
+        if src['is_active']:
+            text, kb = note, _deleted_src_kb(src['folder_id'])
+        else:                       # из «⛔ Выключенные» - туда же, итог первой строкой
+            text, kb = _off_screen(src['folder_id'], page, note)
         if msg_mid:
             try:
-                await bot.edit_message(
-                    msg_mid, f"✅ Источник «{src['name']}» удалён.",
-                    attachments=[inline_keyboard(_deleted_src_kb(src['folder_id']))],
-                )
+                await bot.edit_message(msg_mid, text, attachments=[inline_keyboard(kb)])
             except Exception as e:
                 log.error(f"[DEL_SRC] error: {e}")
         await bot.answer_callback(cb_id)
+
+    # ------------------------------------------------------------------
+    # Выключенные источники города и «Включить» (17.11)
+    # ------------------------------------------------------------------
+    @dp.on_callback("src_off_")
+    async def cb_off_list(update: Update, bot) -> None:
+        user_id = update.user_id
+        if not user_id or not is_admin(user_id):
+            return
+        parts = (update.callback_data or "").split("_")      # src_off_{folder_id}_{page}
+        text, kb = _off_screen(int(parts[2]), int(parts[3]) if len(parts) > 3 else 0)
+        if update.message_id:
+            try:
+                await bot.edit_message(update.message_id, text, attachments=[inline_keyboard(kb)])
+            except Exception as e:
+                log.error(f"[SRC_OFF] error: {e}")
+        await bot.answer_callback(update.callback_id)
+
+    @dp.on_callback("src_on_")
+    async def cb_enable_source(update: Update, bot) -> None:
+        user_id = update.user_id
+        if not user_id or not is_admin(user_id):
+            return
+        parts = (update.callback_data or "").split("_")      # src_on_{id}_{страница}
+        source_id, page = int(parts[2]), int(parts[3]) if len(parts) > 3 else 0
+        src = db.get_source(source_id)
+        if not src:
+            await bot.answer_callback(update.callback_id, "Источник не найден")
+            return
+        if db.enable_source(source_id):
+            log.info(f"[SOURCE] enabled id={source_id} {src['type']} {src['value']} "
+                     f"folder={src['folder_id']} by admin={user_id} (was: {src.get('disabled_reason')})")
+        # второе нажатие, пока экран не сменился: уже включён первым - тот же итог
+        text, kb = _off_screen(src['folder_id'], page, f"✅ Включён: {short_name(src)}. Бот прочитает его "
+                                                    f"в ближайшем цикле.")
+        if update.message_id:
+            try:
+                await bot.edit_message(update.message_id, text, attachments=[inline_keyboard(kb)])
+            except Exception as e:
+                log.error(f"[SRC_ON] error: {e}")
+        await bot.answer_callback(update.callback_id)
 
     # ------------------------------------------------------------------
     # Закрыть список источников

@@ -221,8 +221,10 @@ def vk_job(monkeypatch):
 
 
 @pytest.mark.parametrize("code", [15, 100])
-def test_job_switches_off_a_source_that_is_gone(vk_job, code):
-    assert vk_job(([], code)) == (0, 0)
+def test_job_keeps_a_source_after_one_refusal(vk_job, code):
+    """17.11: a refusal switches a source off only on its third day
+    (tests/test_source_health.py); one refusal is not counted against VK."""
+    assert vk_job(([], code)) == (1, 0)
 
 
 def test_job_counts_flood_control_against_vk(vk_job):
