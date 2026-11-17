@@ -138,6 +138,21 @@ def _error_kind(error: Exception) -> str:
     return "other"
 
 
+# Telethon на приглашение, по которому канал можно посмотреть без вступления
+# (ответ Telegram ChatInvitePeek), отвечает «Cannot find any entity», как будто
+# ссылки нет (telethon/client/users.py). Ссылка рабочая, аккаунт бота не в
+# канале - так и пишем: проверка источников отнесёт его к «вступить»
+# (17.11.2026: Курск +_Tcvkiu5MeFiNjQy, Смоленск joinchat/b73_Tvl2EVg5ZTdi).
+INVITE_PREVIEW_ONLY = ("Cannot get entity from a channel (or group) that you are not part of "
+                       "(the invite allows a preview only). Join the group and retry")
+
+
+def _invite_refusal(error: Exception) -> str:
+    if isinstance(error, ValueError) and "Cannot find any entity" in str(error):
+        return INVITE_PREVIEW_ONLY
+    return str(error)
+
+
 def _invite_hash(username: str) -> Optional[str]:
     """'joinchat/HASH' или '+HASH' -> HASH; обычный username -> None."""
     if username.startswith("joinchat/"):
@@ -543,8 +558,9 @@ class TelegramParser:
         except (RPCError, ValueError) as e:
             # не подписаны, приглашение истекло или не найдено: ответ Telegram,
             # а не сбой - перепроверим через INVITE_RECHECK
-            logger.error(f"Ошибка парсинга {channel}: {e}")
-            db.mark_tg_invite_failed(invite_hash, str(e))
+            reason = _invite_refusal(e)
+            logger.error(f"Ошибка парсинга {channel}: {reason}")
+            db.mark_tg_invite_failed(invite_hash, reason)
             self.invite_outcomes[channel] = "dead"
             return [], False
         except Exception as e:

@@ -72,7 +72,7 @@ def test_every_source_lands_under_its_action(tmp_path):
     assert "Источников 10: в порядке 3, требуют действия 6" in text
     assert "brand_new" not in text                                              # too new to be silent
     assert "=== УДАЛИТЬ: 1\n  Курск | №5 | vk | https://vk.com/gone_group | VK: такой группы нет" in text
-    assert "=== ЗАМЕНИТЬ: 1\n  Курск | №6 | vk | https://vk.com/club7 | VK: стена выключена" in text
+    assert "=== ЗАМЕНИТЬ: 1\n  Курск | №6 | vk | https://vk.com/club7 | VK: стена выключена - читать нечего" in text
     assert "=== ИСПРАВИТЬ: 1\n  Курск | №4 | vk | https://t.me/rajonka46 | ссылка telegram, а тип vk" in text
     assert "=== ПОДПИСАТЬСЯ: 1\n  Курск | №3 | telegram | https://t.me/+AbCdEfGh123" in text
     assert ("=== ВКЛЮЧИТЬ: 1\n  Курск | выключен | vk | https://vk.com/live_city | "
@@ -103,3 +103,9 @@ def test_vk_is_asked_again_after_a_network_failure_and_stops_on_quota(monkeypatc
     assert ok and groups["a"] == {"id": 1} and groups["b"] is source_audit.NOT_FOUND
     groups, ok = source_audit.vk_groups(["a"], "token", ask=lambda name, token: {"error": {"error_code": 29}}, pause=0)
     assert (groups, ok) == ({}, False)
+
+
+def test_a_closed_wall_is_readable_and_not_to_replace(tmp_path):
+    """wall=3: only members may post, the bot's key reads it (17.11.2026)."""
+    text, _ = audit(tmp_path, dict(VK, club7={"response": [{"id": 7, "is_closed": 0, "wall": 3}]}))
+    assert "=== ЗАМЕНИТЬ" not in text and "club7" not in text.split("=== МОЛЧИТ")[0].split("=== ИСПРАВИТЬ")[0]
