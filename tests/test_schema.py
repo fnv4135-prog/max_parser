@@ -47,6 +47,9 @@ def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
                    "outcome"):                                            # the production base before #81
         conn.execute(f"ALTER TABLE scheduled_posts DROP COLUMN {column}")
     conn.execute("DROP TABLE plan_state")
+    for column in ("last_read_at", "last_error_on", "disabled_at", "disabled_reason"):
+        conn.execute(f"ALTER TABLE sources DROP COLUMN {column}")         # the production base before 17.11
+    conn.execute("INSERT INTO sources (folder_id, type, value, name, is_active) VALUES (1, 'vk', 'club1', 'club1', 0)")
     conn.execute("INSERT INTO posts (post_id, source, title, text) VALUES ('vk_-1_1', 'vk', 't', 'Новость')")
     conn.execute("INSERT INTO scheduled_posts (post_id, channel_ids, scheduled_at, status) "
                  "VALUES (1, '[\"-501\"]', '2026-10-21 09:00:00', 'done')")      # sent under the old model
@@ -63,6 +66,8 @@ def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
     conn = sqlite3.connect(db_file)
     assert conn.execute("SELECT post_id, ai_reject_reason, text_raw, text_markup FROM posts").fetchall() == [
         ("vk_-1_1", None, None, None)]
+    assert conn.execute("SELECT value, is_active, last_read_at, disabled_at, disabled_reason FROM sources").fetchall() == [
+        ("club1", 0, None, None, None)]                                   # switched off before 17.11: no reason
     assert conn.execute("SELECT status, origin, attempts, sent_channels FROM scheduled_posts ORDER BY id").fetchall() == [
         ("sent", "plan", 0, "[]"), ("pending", "plan", 0, "[]"), ("pending", "admin", 0, "[]")]
     conn.close()

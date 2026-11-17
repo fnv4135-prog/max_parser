@@ -338,6 +338,15 @@ class Database:
         columns = [col[1] for col in cursor.fetchall()]
         if 'error_count' not in columns:
             cursor.execute("ALTER TABLE sources ADD COLUMN error_count INTEGER DEFAULT 0")
+        # 17.11 (#23, часть 2): очередь чтения и выключение с причиной
+        #   last_read_at   - когда площадка последний раз ответила про источник;
+        #                    сбор берёт в городе тех, кто ждёт дольше (NULL - первыми)
+        #   last_error_on  - день (UTC) последнего отказа: error_count - дни с отказом
+        #   disabled_at, disabled_reason - когда и почему бот выключил источник
+        for column, kind in (("last_read_at", "TIMESTAMP"), ("last_error_on", "TEXT"),
+                             ("disabled_at", "TIMESTAMP"), ("disabled_reason", "TEXT")):
+            if column not in columns:
+                cursor.execute(f"ALTER TABLE sources ADD COLUMN {column} {kind}")
 
     def _migrate_scheduled_posts(self, cursor):
         cursor.execute("PRAGMA table_info(scheduled_posts)")
@@ -575,13 +584,6 @@ class Database:
             handled += 1
         return handled
 
-    def update_telegraph_url(self, post_id: int, telegraph_url: str):
-        """Сохраняет URL Telegraph статьи чтобы переиспользовать её при повторной публикации"""
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("UPDATE posts SET telegraph_url = ? WHERE id = ?", (telegraph_url, post_id))
-            conn.commit()
-
     def update_post_media(self, post_id: int, media_urls: List[str]):
         """Обновляет список медиа поста (например, при замене фото)"""
         with self.connect() as conn:
@@ -781,18 +783,6 @@ class Database:
             'images': deleted_images,
             'fingerprints': deleted_fingerprints
         }
-
-    def get_protected_media_paths(self) -> set:
-        """Возвращает пути медиафайлов, которые нужны pending scheduled_posts."""
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT image_url FROM scheduled_posts
-                WHERE """ + _HELD + """
-                AND image_url IS NOT NULL AND image_url != ''
-            """)
-            paths = {row[0] for row in cursor.fetchall()}
-        return paths
 
     def _migrate_stopwords(self, cursor):
         cursor.execute("""
@@ -1900,35 +1890,6 @@ class Database:
             row = cursor.fetchone()
         return row[0] if row else None
 
-    def save_summary_mid(self, user_id: int, folder_id: int, mid: str):
-        with self.connect() as conn:
-            conn.execute("""
-                INSERT INTO autopilot_summary_messages (user_id, folder_id, mid)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id, folder_id) DO UPDATE SET mid=excluded.mid
-            """, (user_id, folder_id, mid))
-            conn.commit()
-
-    def get_summary_mid(self, user_id: int, folder_id: int) -> Optional[str]:
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT mid FROM autopilot_summary_messages WHERE user_id=? AND folder_id=?",
-                (user_id, folder_id)
-            )
-            row = cursor.fetchone()
-        return row[0] if row else None
-
-    def get_all_summary_mids(self, folder_id: int) -> List[Dict]:
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT user_id, mid FROM autopilot_summary_messages WHERE folder_id=?",
-                (folder_id,)
-            )
-            rows = cursor.fetchall()
-        return [{'user_id': r[0], 'mid': r[1]} for r in rows]
-
     def get_autopilot_settings(self, folder_id: int) -> Optional[Dict]:
         with self.connect() as conn:
             cursor = conn.cursor()
@@ -2254,16 +2215,6 @@ class Database:
         with self.connect() as conn:
             conn.execute("VACUUM")
 
-    def get_posts_count(self) -> Dict[str, int]:
-        """Возвращает статистику постов"""
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM posts WHERE is_posted = 0")
-            new_count = cursor.fetchone()[0]
-            cursor.execute("SELECT COUNT(*) FROM posts WHERE is_posted = 1")
-            posted_count = cursor.fetchone()[0]
-        return {'new': new_count, 'posted': posted_count}
-
     def get_posts_by_source_count(self, folder_id: int) -> Dict[str, int]:
         """Возвращает количество новых постов по источникам для папки"""
         with self.connect() as conn:
@@ -2276,13 +2227,6 @@ class Database:
             """, (folder_id,))
             result = {row[0]: row[1] for row in cursor.fetchall()}
         return result
-
-    def get_sources_stats(self) -> Dict[str, int]:
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute('SELECT source, COUNT(*) as count FROM posts GROUP BY source')
-            stats = {row[0]: row[1] for row in cursor.fetchall()}
-        return stats
 
     # ==================== ПАПКИ (ГОРОДА) ====================
     def add_folder(self, name: str) -> int:
@@ -2686,6 +2630,32 @@ class Database:
             sources = [dict(zip(columns, row)) for row in cursor.fetchall()]
         return sources
 
+    def sources_to_read(self, source_type: str, per_city: int) -> List[Dict]:
+        """Очередь чтения на цикл (#23, часть 2; 17.11): в каждом городе не больше
+        per_city включённых источников типа - те, кого площадка дольше всех не
+        видела (новые - первыми, при равенстве - по порядку добавления).
+        Города чередуются: первый каждого, второй каждого и т.д. Не дочитанный
+        за цикл остаётся старым и идёт первым в следующем; добавление и
+        удаление очередь не сбивают."""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT * FROM (
+                    SELECT s.*, ROW_NUMBER() OVER (
+                        PARTITION BY folder_id
+                        ORDER BY last_read_at IS NOT NULL, last_read_at, id) AS queue_place
+                    FROM sources s WHERE is_active = 1 AND type = ?)
+                WHERE queue_place <= ? ORDER BY queue_place, folder_id
+            """, (source_type, per_city)).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_source_read(self, source_id: int) -> None:
+        """Площадка ответила про источник (посты, пусто или отказ): в очереди
+        города он уходит в конец."""
+        with self.connect() as conn:
+            conn.execute("UPDATE sources SET last_read_at = ? WHERE id = ?", (clock.utc_now(), source_id))
+            conn.commit()
+
     def get_source(self, source_id: int) -> Optional[Dict]:
         """Источник по номеру, в том числе отключённый."""
         with self.connect() as conn:
@@ -2693,29 +2663,69 @@ class Database:
             row = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
         return dict(row) if row else None
 
+    def get_disabled_sources(self, folder_id: int) -> List[Dict]:
+        """Выключенные источники города: в общем списке их нет, номера включённых
+        от них не зависят."""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM sources WHERE folder_id = ? AND is_active = 0 ORDER BY id",
+                                (folder_id,)).fetchall()
+        return [dict(r) for r in rows]
+
     def delete_source(self, source_id: int):
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM sources WHERE id = ?", (source_id,))
             conn.commit()
 
-    def deactivate_source(self, source_id: int):
-        """Деактивирует источник (is_active=0)."""
+    def source_refused(self, source_id: int, reason: str, days: int) -> tuple:
+        """Площадка отказала по источнику (VK 15, 100). Считаются дни с отказом,
+        а не отказы: разовый сбой площадки в один день не выключает источник
+        (17.11: 09.11 VK за 18 минут отказал по трём открытым группам). На
+        days-й день - выключен с причиной. Возвращает (дней с отказом, выключен ли)."""
+        today = clock.utc_now().date().isoformat()
         with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute("UPDATE sources SET is_active=0 WHERE id=?", (source_id,))
+            conn.execute("""UPDATE sources SET error_count = COALESCE(error_count, 0) + 1, last_error_on = ?
+                            WHERE id = ? AND COALESCE(last_error_on, '') <> ?""", (today, source_id, today))
+            row = conn.execute("SELECT COALESCE(error_count, 0), is_active FROM sources WHERE id = ?",
+                               (source_id,)).fetchone()
+            if not row:
+                return 0, False
+            disabled = row[0] >= days and row[1] == 1
+            if disabled:
+                conn.execute("UPDATE sources SET is_active = 0, disabled_at = ?, disabled_reason = ? WHERE id = ?",
+                             (clock.utc_now(), reason, source_id))
+            conn.commit()
+        return row[0], disabled
+
+    def source_answered(self, source_id: int) -> None:
+        """Источник прочитан без отказа: дни с отказом обнуляются."""
+        with self.connect() as conn:
+            conn.execute("UPDATE sources SET error_count = 0, last_error_on = NULL "
+                         "WHERE id = ? AND (error_count <> 0 OR last_error_on IS NOT NULL)", (source_id,))
             conn.commit()
 
+    def enable_source(self, source_id: int) -> bool:
+        """Включить выключенный источник (кнопка админа): счёт отказов с нуля,
+        в очереди города - первым. False - его нет или он уже включён."""
+        with self.connect() as conn:
+            changed = conn.execute("""UPDATE sources SET is_active = 1, error_count = 0, last_error_on = NULL,
+                                      disabled_at = NULL, disabled_reason = NULL, last_read_at = NULL
+                                      WHERE id = ? AND is_active = 0""", (source_id,)).rowcount
+            conn.commit()
+        return changed == 1
+
     def increment_source_error(self, source_id: int, max_errors: int = 5):
-        """Увеличивает счётчик ошибок источника. При достижении max_errors деактивирует его."""
+        """RSS (сбор выключен с 14.08): ошибка ленты; после max_errors подряд -
+        выключена с причиной."""
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("UPDATE sources SET error_count = error_count + 1 WHERE id = ?", (source_id,))
             cursor.execute("SELECT error_count, value FROM sources WHERE id = ?", (source_id,))
             row = cursor.fetchone()
             if row and row[0] >= max_errors:
-                cursor.execute("UPDATE sources SET is_active = 0 WHERE id = ?", (source_id,))
-                import logging
+                cursor.execute("UPDATE sources SET is_active = 0, disabled_at = ?, disabled_reason = ? WHERE id = ?",
+                               (clock.utc_now(), f"RSS: {row[0]} ошибок подряд", source_id))
                 logging.getLogger(__name__).warning(
                     f"[RSS] Источник {row[1]} деактивирован после {row[0]} ошибок"
                 )
@@ -3242,17 +3252,6 @@ class Database:
                     updated_at = CURRENT_TIMESTAMP
             """, (source_type, state, consecutive_errors, pause_seconds, opened_at, resume_at))
             conn.commit()
-
-    def reset_circuit_breaker(self, source_type: str) -> None:
-        """Сбросить circuit breaker в закрытое состояние."""
-        self.update_circuit_breaker(
-            source_type=source_type,
-            state="closed",
-            consecutive_errors=0,
-            pause_seconds=10800,
-            opened_at=None,
-            resume_at=None,
-        )
 
     # ==================== ТОЧЕЧНЫЕ ЗАПРОСЫ ОБРАБОТЧИКОВ ====================
     # Раньше эти запросы жили прямо в обработчиках (свой sqlite3 или

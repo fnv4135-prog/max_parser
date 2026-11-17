@@ -70,7 +70,7 @@ def test_the_same_channel_in_another_city_is_fine_and_a_switched_off_one_too():
     folder = db.add_folder("Другой город")
     db.add_source(folder, "telegram", "chel_news", "chel_news")
     off = db.add_source(1, "telegram", "chel_news", "chel_news")
-    db.deactivate_source(off)
+    db.source_refused(off, "VK 15: доступ к стене закрыт", days=1)
     a = admin()
     assert "Источник добавлен" in type_in(a, "telegram", "https://t.me/chel_news")
 

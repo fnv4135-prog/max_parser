@@ -13,6 +13,7 @@ from typing import List, Optional
 import logging
 
 from bots_core import sources as address_book
+from bots_core import vk_identity
 from utils import clock
 from utils.vk_video import video_ref
 
@@ -24,6 +25,10 @@ logger = logging.getLogger(__name__)
 # вернёт ту же ошибку, повторять бессмысленно.
 ERROR_TOO_MANY_PER_SECOND = 6
 ERROR_DAILY_QUOTA = 29
+# Отказ по группе: 15 - доступ к стене закрыт, 100 - группы нет
+ERROR_ACCESS_DENIED = 15
+ERROR_BAD_PARAMETER = 100
+BOT_NAME = "max_parser"                  # кто записал в общую книжку групп
 
 
 @dataclass
@@ -113,15 +118,29 @@ class VKParser:
 
         return None, last_error
 
-    async def get_group_info(self, group_id: str):
-        screen_name = address_book.parse("vk", group_id).key
-        result, err_code = await self._api_call("groups.getById", {
-            "group_id": screen_name,
-            "fields": "description,members_count"
-        })
-        if result and len(result) > 0:
+    async def _resolve_group(self, screen_name: str):
+        """groups.getById и запись в общую книжку групп ядра."""
+        result, err_code = await self._api_call("groups.getById", {"group_id": screen_name})
+        if result:
+            vk_identity.save_resolved_group(screen_name, result[0]["id"], result[0].get("name"), BOT_NAME)
             return result[0], err_code
         return None, err_code
+
+    async def get_group_info(self, group_id: str):
+        """Номер и имя группы. Сначала общая книжка групп ядра (её же ведёт
+        news_parser): номер группы не меняется, и запрос к VK нужен только для
+        новой группы - один запрос на источник вместо двух (#23, часть 3)."""
+        screen_name = address_book.parse("vk", group_id).key
+        cached = vk_identity.get_cached_group(screen_name)
+        if cached:
+            return {"id": cached.group_id, "name": cached.name or screen_name, "cached": True}, None
+        return await self._resolve_group(screen_name)
+
+    async def _wall(self, owner_id: int, count: int):
+        # Повторы - только внутри _api_call (#22): раньше здесь был второй
+        # цикл на 3 попытки при любой ошибке, и сетевой сбой давал до 9
+        # запросов, а ошибка 15 - три одинаковых отказа.
+        return await self._api_call("wall.get", {"owner_id": owner_id, "count": count, "filter": "owner"})
 
     async def get_wall_posts(self, group_id: str, count: int = 20) -> tuple:
         screen_name = address_book.parse("vk", group_id).key
@@ -134,14 +153,16 @@ class VKParser:
         owner_id = -group_info["id"]
         group_name = group_info.get("name", screen_name)
 
-        # Повторы - только внутри _api_call (#22): раньше здесь был второй
-        # цикл на 3 попытки при любой ошибке, и сетевой сбой давал до 9
-        # запросов, а ошибка 15 - три одинаковых отказа.
-        result, err_code = await self._api_call("wall.get", {
-            "owner_id": owner_id,
-            "count": count,
-            "filter": "owner"
-        })
+        result, err_code = await self._wall(owner_id, count)
+        if result is None and err_code in (ERROR_ACCESS_DENIED, ERROR_BAD_PARAMETER) and group_info.get("cached"):
+            # Номер из книжки: короткое имя могли отдать другой группе. Отказ
+            # засчитывается только после проверки имени у VK.
+            fresh, fresh_err = await self._resolve_group(screen_name)
+            if not fresh:
+                return [], fresh_err
+            if fresh["id"] != group_info["id"]:
+                owner_id, group_name = -fresh["id"], fresh.get("name", screen_name)
+                result, err_code = await self._wall(owner_id, count)
         if result is None:
             logger.error(f"VK: не удалось получить посты для {group_id}: {err_code}")
             return [], err_code

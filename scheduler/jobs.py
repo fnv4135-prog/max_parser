@@ -2,9 +2,9 @@ import asyncio
 # scheduler/jobs.py
 """
 APScheduler задачи:
-  - parse_vk_and_save       — парсинг VK каждые PARSE_INTERVAL сек
-  - parse_telegram_and_save — парсинг TG каждые PARSE_INTERVAL сек
-  - parse_rss_and_save      — парсинг RSS каждые PARSE_INTERVAL сек
+  - parse_vk_and_save       — парсинг VK каждый час в :30 (по SOURCES_PER_CITY в городе, очередь)
+  - parse_telegram_and_save — парсинг TG каждый час в :30 (так же)
+  - parse_rss_and_save      — парсинг RSS (выключен с 14.08 по решению заказчика)
   - check_scheduled_posts   — отправка отложенных постов каждые 60 сек
   - cleanup_old_posts       — очистка БД и медиафайлов раз в час
   - cleanup_channel_messages — удаление старых постов из каналов, каждый день в 02:05 UTC
@@ -40,21 +40,16 @@ cb = CircuitBreaker(db, threshold=5, initial_pause=10800, max_pause=86400)  # VK
 cb_tg = CircuitBreaker(db, threshold=3, initial_pause=21600, max_pause=172800)  # TG: 3 канала подряд, 6ч→48ч
 
 
-def _round_robin(sources: list, max_per_folder: int = 20) -> list:
-    """Перемешивает источники так чтобы города чередовались (round-robin по folder_id).
-    max_per_folder — максимум источников на город за один цикл."""
-    from collections import defaultdict
-    buckets = defaultdict(list)
-    for s in sources:
-        buckets[s['folder_id']].append(s)
-    result = []
-    max_len = max((len(v) for v in buckets.values()), default=0)
-    max_len = min(max_len, max_per_folder)
-    for i in range(max_len):
-        for folder_id in buckets:
-            if i < len(buckets[folder_id]):
-                result.append(buckets[folder_id][i])
-    return result
+# Сколько источников одного типа в городе читается за цикл (решение владельца
+# 17.11: чтобы новости городов шли равномерно и цикл не затягивался). Остальные
+# ждут следующего цикла: очередь в базе, первыми - кого дольше не читали
+# (db.sources_to_read, #23 часть 2). До 17.11 брались всегда первые 20 по
+# порядку добавления, и источники с 21-го не читались никогда.
+SOURCES_PER_CITY = 20
+# Отказ VK по группе (15 - стена закрыта, 100 - группы нет) выключает источник
+# только в третий день с отказом: разовый сбой VK - не повод (17.11).
+VK_REFUSAL_DAYS = 3
+VK_REFUSAL_REASONS = {15: "VK 15: доступ к стене закрыт", 100: "VK 100: группы нет"}
 
 # Пояс задан явно: по умолчанию APScheduler берёт пояс сервера, и cron с часом
 # (vacuum в 04:00) сдвинулся бы при его смене (docs/time.md).
@@ -86,6 +81,9 @@ def _vk_quota_resume_at(now: _dt | None = None) -> _dt:
 
 TG_OUTCOMES = ("ok", "waiting", "flood", "dead", "not_member", "network", "timeout", "other")
 TG_ANSWERED = ("ok", "not_member", "other")     # исходы, на которых Telegram ответил
+# Источник прочитан - в очереди города уходит в конец. Пауза, сетевой сбой и
+# срок цикла - нет: он останется первым в следующем цикле.
+TG_READ = (*TG_ANSWERED, "dead")
 # Срок цикла Telegram (принцип 9, bots-core v0.6.0): цикл идёт раз в час и
 # начинается в :30, 50 минут оставляют следующему старт вовремя. Замер
 # 27.10-10.11.2026, 344 цикла: медиана 14 мин, максимум 29,5 мин. Канал
@@ -178,10 +176,7 @@ async def parse_vk_and_save():
         log.info("VK circuit breaker активен — парсинг пропущен")
         return
 
-    sources = db.get_all_active_sources()
-    vk_sources = [s for s in sources if s['type'] == 'vk']
-    # Round-robin: чередуем источники по городам чтобы все города парсились равномерно
-    vk_sources = _round_robin(vk_sources)
+    vk_sources = db.sources_to_read('vk', SOURCES_PER_CITY)
     if not vk_sources:
         log.info("Нет VK источников")
         return
@@ -198,10 +193,17 @@ async def parse_vk_and_save():
                 vk_value = address_book.parse('vk', src['value']).key
                 intake.folder_id = src['folder_id']
                 posts, err_code = await parser.get_wall_posts(vk_value, count=MAX_POSTS_PER_SOURCE)
-                if err_code in (15, 100):
-                    log.warning(f"VK [{err_code}] {src['value']} (folder={src['folder_id']}) — деактивируем")
-                    loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(None, db.deactivate_source, src['id'])
+                loop = asyncio.get_running_loop()
+                if err_code in VK_REFUSAL_REASONS:
+                    days, off = await loop.run_in_executor(
+                        None, db.source_refused, src['id'], VK_REFUSAL_REASONS[err_code], VK_REFUSAL_DAYS)
+                    await loop.run_in_executor(None, db.mark_source_read, src['id'])
+                    if off:
+                        log.warning(f"VK [{err_code}] {src['value']} (folder={src['folder_id']}) — деактивируем: "
+                                    f"отказ {days}-й день")
+                    else:
+                        log.warning(f"VK [{err_code}] {src['value']} (folder={src['folder_id']}) — отказ, "
+                                    f"день {days} из {VK_REFUSAL_DAYS}")
                     intake.note("source_errors")
                     continue
                 if err_code == ERROR_DAILY_QUOTA:
@@ -229,7 +231,8 @@ async def parse_vk_and_save():
                     continue
                 if err_code is None:
                     cb.record_success("vk")
-                loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, db.source_answered, src['id'])
+                    await loop.run_in_executor(None, db.mark_source_read, src['id'])
                 for post in posts:
                     if (intake.too_old(post.published_at) or intake.seen(post.post_id)
                             or not intake.admit_text(post.post_id, post.text)):
@@ -272,11 +275,7 @@ async def parse_telegram_and_save():
         log.info("TG circuit breaker активен — парсинг пропущен")
         return
 
-    sources = db.get_all_active_sources()
-    tg_sources = [s for s in sources if s['type'] == 'telegram']
-    tg_sources = _round_robin(tg_sources)
-    import random
-    random.shuffle(tg_sources)
+    tg_sources = db.sources_to_read('telegram', SOURCES_PER_CITY)
     if not tg_sources:
         log.info("Нет Telegram источников")
         return
@@ -332,6 +331,8 @@ async def parse_telegram_and_save():
                 finally:
                     source_seconds[src['id']] = time.monotonic() - read_started
                     outcomes[parser.outcome or "other"] += 1
+                if parser.outcome in TG_READ:
+                    await asyncio.get_running_loop().run_in_executor(None, db.mark_source_read, src['id'])
                 new_posts += len(posts)
                 if flood_occurred:
                     flood_streak += 1
