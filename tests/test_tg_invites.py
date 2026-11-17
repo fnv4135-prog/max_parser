@@ -208,3 +208,16 @@ def test_cycle_writes_one_invite_line_and_reports_the_flood(monkeypatch, caplog)
     [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[TG_INVITE]")]
     assert "resolved=1 " in line and "dead=1 " in line and "flood=1 " in line and line.endswith("dead_ids=32")
     assert "TG FloodWait: https://t.me/+LLL" in caplog.text
+
+
+def test_an_invite_open_for_preview_is_recorded_as_join_needed():
+    """Telethon answers a preview-only invite (ChatInvitePeek) with «Cannot find
+    any entity», as if the link were gone. It works: the account must join
+    (17.11.2026, two Kursk and Smolensk links)."""
+    tg = FakeTelegram({"PEEK": ValueError('Cannot find any entity corresponding to "https://t.me/joinchat/PEEK"')})
+    fetch(parser_with(tg), "+PEEK")
+    error = db.get_tg_invite("PEEK")["error"]
+    assert "not part of" in error and "Join the group" in error and "preview" in error
+    tg = FakeTelegram({"GONE": InviteHashExpiredError(request=None)})
+    fetch(parser_with(tg), "+GONE")
+    assert "preview" not in db.get_tg_invite("GONE")["error"]
