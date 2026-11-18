@@ -2,13 +2,16 @@ import sqlite3
 import json
 import os
 import logging
+import threading
+import time
 from contextlib import contextmanager
 
 log = logging.getLogger(__name__)
 from datetime import date, datetime, timedelta
-from typing import List, Optional, Dict
+from typing import List, NamedTuple, Optional, Dict
 from pathlib import Path
 
+from bots_core import prints
 from utils import clock
 from database_read import read_ai_settings
 from utils.filter_settings import EXCLUDE, MARKER, MODEL_AD, MODEL_FOREIGN
@@ -26,9 +29,19 @@ sqlite3.register_adapter(date, date.isoformat)
 # сообщает о ней в лог (take_unknown_deletions). Хранится POST_DELETIONS_DAYS.
 #
 # Память о постах (#88): удалённый пост (журнал удалений) и отвергнутый на входе
-# (rejected_posts) из источника обратно не берутся, отпечатки повторов (DEDUP)
-# помнятся столько же. 14 дней -> 30 по решению владельца 07.10.
+# (rejected_posts) из источника обратно не берутся, отпечатки постов
+# (post_prints) помнятся столько же. 14 дней -> 30 по решению владельца 07.10.
 POST_MEMORY_DAYS = 30
+# Частоты слов для похожести постов (bots_core.prints.Weights) - по отпечаткам
+# всех городов; пересчёт задачей print_weights раз в сутки и при запуске.
+PRINT_WEIGHTS_HOURS = 24
+# Пока отпечатков по словам меньше (новая установка), частоты ещё ничего не
+# говорят о редкости слова: при одном прошлом посте все слова весят одинаково,
+# и два разных поста с общей фразой выглядят пересказом. Тогда ловится только
+# точная копия, как до 18.11.2026, а частоты пересчитываются при каждой
+# проверке (это сотни строк, не десятки тысяч). На сервере при переносе
+# 18.11.2026 - около 10 тысяч отпечатков.
+PRINT_WEIGHTS_STABLE_DOCS = 1000
 POST_DELETIONS_DAYS = POST_MEMORY_DAYS
 # Пул проверенных постов для "Заменить" (13.10). В пул идут только новости,
 # опубликованные за последние POOL_FRESH_HOURS часов: за сутки пул полностью
@@ -138,6 +151,46 @@ def _mark_deleted(cursor, rows: list, reason: str) -> List[str]:
             for folder_id, posts in by_folder.items()]
 
 
+class Original(NamedTuple):
+    """Пост, повтором которого оказался новый: номер в posts (None у отпечатков,
+    перенесённых из старой таблицы) и начало его текста - пост живёт в базе
+    3-7 дней, отпечаток 30, а разбор пар (scripts/repeats_review.py) должен
+    видеть оба текста."""
+    post_id: Optional[int]
+    excerpt: Optional[str]
+
+
+class RepeatCheck(NamedTuple):
+    match: Optional[prints.Match]     # ключ - Original
+    checked_to: int                   # наибольший просмотренный номер отпечатка папки
+
+
+EXCERPT_CHARS = 150    # начало текста в отпечатке: оригинал для разбора пар
+
+
+def _excerpt(text: str) -> str:
+    return " / ".join(part.strip() for part in text.splitlines() if part.strip())[:EXCERPT_CHARS]
+
+
+# Пост не берётся в папке (#88): reject_post и повтор при записи (add_post).
+_REJECT_SQL = ("INSERT INTO rejected_posts (source_key, folder_id, reason, final, attempts, rejected_at) "
+               "VALUES (?, ?, ?, ?, 1, ?) "
+               "ON CONFLICT (source_key, folder_id) DO UPDATE SET "
+               "reason = excluded.reason, final = 1, attempts = attempts + 1, rejected_at = excluded.rejected_at")
+
+
+def log_repeat(folder_id: int, source_key: str, repeat, text: str, where: str) -> None:
+    """Строка лога об отсеянном повторе. Пересказ (похожесть меньше 1) - INFO:
+    по этим строкам scripts/repeats_review.py показывает пары - начало текста
+    повтора (в базу он не попадает) и оригинала (из его отпечатка). Точная
+    копия - DEBUG, как с #14: копий много, итог цикла их считает. where - вход
+    сбора или запись поста."""
+    original = repeat.key
+    log.log(logging.INFO if repeat.score < 1 else logging.DEBUG,
+            f"[DEDUP] folder={folder_id} post={source_key} like={original.post_id} score={repeat.score:.2f} "
+            f"at={where} text={(text or '')[:120]!r} was={original.excerpt!r}")
+
+
 class Database:
     # Миграции реально нужно выполнить один раз за жизнь процесса, а не при
     # каждом создании Database() - 04.09: jobs.py, autopilot_jobs.py,
@@ -145,7 +198,7 @@ class Database:
     # и при импорте всей цепочки на старте init_db() вызывался 13+ раз
     # подряд для одного и того же файла. Раньше незаметно (миграции -
     # мгновенная проверка "есть ли колонка"), но первая миграция с реальной
-    # работой (_migrate_posts_fingerprint) это вскрыла - лог показал
+    # работой (склейка дублей по отпечатку, была до 18.11.2026) это вскрыла - лог показал
     # "досчитано 472 строк" тринадцать раз подряд. Ключ по абсолютному
     # пути - на случай, если что-то (тесты, скрипты) создаст Database()
     # с другим db_path в том же процессе.
@@ -297,11 +350,10 @@ class Database:
             self._migrate_ai_reject_reason(cursor)
             self._migrate_text_raw(cursor)
             self._migrate_text_markup(cursor)
-            self._migrate_dedup(cursor)
-            self._migrate_post_deletions(cursor)   # до склейки дублей: она удаляет посты
+            self._migrate_post_deletions(cursor)
             self._migrate_removed_by_admin(cursor)
             self._migrate_rejected_posts(cursor)
-            self._migrate_posts_fingerprint(cursor)
+            self._migrate_prints(cursor)
             self._migrate_channel_cleanup(cursor)
             self._migrate_circuit_breaker(cursor)
             self._migrate_tg_invite_peers(cursor)
@@ -460,10 +512,39 @@ class Database:
                  url: str, author: str, image_url: str = None,
                  source_name: str = None, published_at: datetime = None,
                  folder_id: int = None, media_urls: List[str] = None,
-                 text_raw: str = None) -> bool:
+                 text_raw: str = None, prints_checked_to: Optional[int] = None) -> bool:
+        """Пост в пул. False - не записан: такой post_id уже есть, ошибка
+        базы (в логе) или пост - повтор поста своей папки (отпечатки,
+        18.11.2026): тогда он отвергнут в этой папке (rejected_posts,
+        'duplicate', строка [DEDUP]). Вход сбора проверяет повтор раньше, до
+        медиа (find_repeat), а здесь - окончательно: проверка и запись
+        отпечатков - одна операция, и два пересказа из сборов Telegram и VK в
+        одну минуту оба не пройдут. prints_checked_to - докуда проверил вход
+        (RepeatCheck.checked_to): по словам сравнивается только с более
+        поздними отпечатками, и замок базы держится миллисекунды; None -
+        проверка целиком (запись не из сбора)."""
+        try:
+            exact = prints.exact(text) if folder_id is not None else None
+            words = prints.words(text) if exact else None
+            # Частоты слов - до открытия записи: если их надо пересчитать, это
+            # чтение всей таблицы, а запись держит замок базы.
+            weights = self.print_weights() if words else None
+        except Exception as e:
+            log.error(f"Ошибка добавления поста {post_id}: отпечатки не посчитаны: {type(e).__name__}: {e}")
+            return False
         with self.connect() as conn:
             cursor = conn.cursor()
             try:
+                cursor.execute("BEGIN IMMEDIATE")
+                if cursor.execute("SELECT 1 FROM posts WHERE post_id = ?", (post_id,)).fetchone():
+                    return False             # уже записан: он сам себе не повтор
+                if exact:
+                    repeat = self._find_repeat(conn, folder_id, exact, words, weights, prints_checked_to or 0).match
+                    if repeat:
+                        cursor.execute(_REJECT_SQL, (post_id, folder_id, 'duplicate', 1, clock.utc_now()))
+                        conn.commit()
+                        log_repeat(folder_id, post_id, repeat, text, "запись")
+                        return False
                 # Обратная совместимость: если передан image_url, а media_urls нет — создаём
                 if not media_urls and image_url:
                     media_urls = [image_url]
@@ -473,18 +554,21 @@ class Database:
                     image_url = first.get('path') if isinstance(first, dict) else first
                 media_urls_json = json.dumps(media_urls) if media_urls else None
 
-                from utils.dedup import compute_fingerprint
-                fingerprint = compute_fingerprint(text)
-
                 cursor.execute('''
-                    INSERT OR IGNORE INTO posts 
+                    INSERT OR IGNORE INTO posts
                     (post_id, source, source_name, title, text, url, author, image_url, media_urls, published_at,
-                     folder_id, fingerprint, text_raw)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     folder_id, text_raw)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (post_id, source, source_name, title, text, url, author, image_url,
-                      media_urls_json, published_at, folder_id, fingerprint, text_raw))
+                      media_urls_json, published_at, folder_id, text_raw))
+                added = cursor.rowcount > 0
+                if added and exact:
+                    cursor.execute(
+                        "INSERT INTO post_prints (folder_id, post_id, exact, words, excerpt, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (folder_id, cursor.lastrowid, exact, prints.dumps(words), _excerpt(text), clock.utc_now()))
                 conn.commit()
-                return cursor.rowcount > 0
+                return added
             except Exception as e:
                 log.error(f"Ошибка добавления поста: {e}")
                 return False
@@ -524,8 +608,6 @@ class Database:
     def mark_as_posted(self, post_id: int):
         with self.connect() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT folder_id, text FROM posts WHERE id = ?", (post_id,))
-            fp_row = cursor.fetchone()
             cursor.execute("UPDATE posts SET is_posted = 1 WHERE id = ?", (post_id,))
             # Пост ушёл в канал (план, /posts, срочные) - срочная по нему решена.
             cursor.execute(f"UPDATE urgent_posts SET status = 'published', decided_at = ? "
@@ -537,8 +619,6 @@ class Database:
             conn.commit()
         if queued_sent:
             self.dismiss_duplicate_urgent(post_id)
-        if fp_row:
-            self._save_fingerprint(fp_row[0], fp_row[1])
         self.replace_scheduled_by_post(post_id)
 
     def replace_scheduled_by_post(self, post_id: int) -> int:
@@ -750,13 +830,13 @@ class Database:
                 deleted_lines += _mark_deleted(cursor, rows, f"cleanup:over_limit_{source}")
                 deleted_over_limit += len(rows)
 
-            # Отпечатки для дедупликации - своя ретеншен-политика (POST_MEMORY_DAYS),
-            # не зависит от параметра days (тот регулирует хранение самих постов)
+            # Отпечатки постов - свой срок (POST_MEMORY_DAYS), не зависит от
+            # параметра days (тот регулирует хранение самих постов)
             cursor.execute(
-                "DELETE FROM post_fingerprints WHERE posted_at < datetime('now', ?)",
+                "DELETE FROM post_prints WHERE created_at < datetime('now', ?)",
                 (f'-{POST_MEMORY_DAYS} days',),
             )
-            deleted_fingerprints = cursor.rowcount
+            deleted_prints = cursor.rowcount
             # Отвергнутые на входе (#88) - столько же: память о посте одна
             cursor.execute(
                 "DELETE FROM rejected_posts WHERE rejected_at < datetime('now', ?)",
@@ -781,7 +861,7 @@ class Database:
             'scheduled': deleted_scheduled,
             'history': deleted_history,
             'images': deleted_images,
-            'fingerprints': deleted_fingerprints
+            'prints': deleted_prints
         }
 
     def _migrate_stopwords(self, cursor):
@@ -887,29 +967,6 @@ class Database:
             if "text_markup" not in columns:
                 cursor.execute(f"ALTER TABLE {table} ADD COLUMN text_markup TEXT")
 
-    def _migrate_dedup(self, cursor):
-        """Отпечатки опубликованных постов - защита от повторной публикации
-        буквально того же события другим источником или спустя время (не рерайт,
-        а прям тот же текст). 25.08, см. utils/dedup.py для нормализации и хэша.
-        Своя ретеншен-политика на 14 дней, отдельная от 3-дневной для posts -
-        отпечаток весит байты, есть смысл хранить дольше самих постов."""
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS post_fingerprints (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                folder_id INTEGER NOT NULL,
-                fingerprint TEXT NOT NULL,
-                posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_fingerprints_lookup "
-            "ON post_fingerprints(folder_id, fingerprint)"
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_fingerprints_cleanup "
-            "ON post_fingerprints(posted_at)"
-        )
-
     def _migrate_post_deletions(self, cursor):
         """Журнал удалений постов (#52), см. POST_DELETIONS_DAYS вверху файла.
         Триггер AFTER DELETE ловит любое удаление из posts, кем бы оно ни было
@@ -999,12 +1056,7 @@ class Database:
         скачалось: при второй неудаче отказ становится окончательным. Одним
         запросом: "Спарсить сейчас" может идти одновременно с циклом."""
         with self.connect() as conn:
-            conn.execute(
-                "INSERT INTO rejected_posts (source_key, folder_id, reason, final, attempts, rejected_at) "
-                "VALUES (?, ?, ?, ?, 1, ?) "
-                "ON CONFLICT (source_key, folder_id) DO UPDATE SET "
-                "reason = excluded.reason, final = 1, attempts = attempts + 1, rejected_at = excluded.rejected_at",
-                (source_key, folder_id, reason, int(final), clock.utc_now()))
+            conn.execute(_REJECT_SQL, (source_key, folder_id, reason, int(final), clock.utc_now()))
             conn.commit()
 
     def take_unknown_deletions(self) -> List[Dict]:
@@ -1019,134 +1071,151 @@ class Database:
         return [{"post_id": r[0], "folder_id": r[1], "source_key": r[2], "deleted_at": r[3]}
                 for r in rows]
 
-    def _migrate_posts_fingerprint(self, cursor):
-        """04.09: закрывает дыру в дедупе - post_fingerprints знает только про
-        РЕШЁННЫЕ посты (опубликован/заменён/скипнут в срочных), а несколько
-        источников часто приносят один и тот же текст ДО того, как хоть один
-        из них решён - тогда post_fingerprints ещё пуст для этого текста, все
-        копии проходят входной чек чисто и годами лежат в posts как разные
-        "свежие" кандидаты. Обнаружено эмпирически - 200 групп дублей на 4219
-        постах с отпечатком на живой базе. Дальше уникальность (folder_id,
-        fingerprint) гарантирует сама БД, а не память о вызове post_is_duplicate
-        в каждом новом месте кода (включая будущую автопубликацию срочных).
+    def _migrate_prints(self, cursor):
+        """Отпечатки постов (18.11.2026, bots-core v0.9.0): одна база повторов.
 
-        Порядок ниже принципиален: UNIQUE INDEX нельзя создать поверх уже
-        существующих дублей - индекс упадёт и уронит весь старт процесса.
-        Сначала досчитываем колонку, потом чистим найденные дубли, только
-        потом создаём индекс. На уже чистой базе шаги 2 и 3 ничего не находят -
-        идемпотентно, безопасно гонять на каждом рестарте."""
-        cursor.execute("PRAGMA table_info(posts)")
-        columns = [col[1] for col in cursor.fetchall()]
-        if 'fingerprint' not in columns:
-            cursor.execute("ALTER TABLE posts ADD COLUMN fingerprint TEXT")
+        У каждого записанного поста с текстом от bots_core.prints.MIN_WORDS слов -
+        два отпечатка: точный (копия буква в букву) и по словам (пересказ).
+        Пишутся, когда пост записан в базу (add_post), и хранятся
+        POST_MEMORY_DAYS, что бы с постом ни стало. post_id - номер поста в
+        posts, excerpt - начало его текста (пост живёт 3-7 дней, а разбор пар
+        повторов должен видеть оригинал); у отпечатков, перенесённых из старой
+        таблицы, нет ни того, ни другого, ни отпечатка по словам.
 
-        cursor.execute(
-            "SELECT id, text FROM posts WHERE fingerprint IS NULL AND text IS NOT NULL"
-        )
-        to_backfill = cursor.fetchall()
-        if to_backfill:
-            from utils.dedup import compute_fingerprint
-            for post_id, text in to_backfill:
-                fp = compute_fingerprint(text)
-                if fp:
-                    cursor.execute("UPDATE posts SET fingerprint = ? WHERE id = ?", (fp, post_id))
-            log.info(f"[MIGRATE] posts.fingerprint: досчитано {len(to_backfill)} строк")
-
+        До 18.11 повторы ловил только точный отпечаток: колонка posts.fingerprint
+        с уникальным индексом (папка, отпечаток) и таблица post_fingerprints
+        опубликованных и снятых постов. Один раз, если они есть: отпечатки
+        постов из posts (с временем записи поста), старые точные отпечатки
+        (со своим временем - точные копии ловятся весь месяц сразу), затем
+        старые индекс, колонка и таблица удаляются. Повторов в пуле перенос не
+        удаляет: пул обновляется за сутки (POOL_FRESH_HOURS)."""
         cursor.execute("""
-            SELECT folder_id, fingerprint, GROUP_CONCAT(id) FROM posts
-            WHERE fingerprint IS NOT NULL
-            GROUP BY folder_id, fingerprint
-            HAVING COUNT(*) > 1
+            CREATE TABLE IF NOT EXISTS post_prints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER NOT NULL,
+                post_id INTEGER,
+                exact TEXT NOT NULL,
+                words TEXT,
+                excerpt TEXT,
+                created_at TIMESTAMP NOT NULL
+            )
         """)
-        dupe_groups = cursor.fetchall()
-        for folder_id, fp, ids_csv in dupe_groups:
-            ids = [int(x) for x in ids_csv.split(',')]
-            placeholders = ','.join('?' * len(ids))
-            cursor.execute(
-                f"SELECT DISTINCT post_id FROM scheduled_posts "
-                f"WHERE {_HELD} AND post_id IN ({placeholders})",
-                ids
-            )
-            protected = {row[0] for row in cursor.fetchall()}
-            if protected:
-                losers = [i for i in ids if i not in protected]
-                survivors = protected
-            else:
-                cursor.execute(
-                    f"SELECT id FROM posts WHERE id IN ({placeholders}) "
-                    f"ORDER BY is_posted DESC, (ai_model IS NOT NULL) DESC, parsed_at ASC",
-                    ids
-                )
-                ordered = [row[0] for row in cursor.fetchall()]
-                survivors = {ordered[0]}
-                losers = ordered[1:]
-            for loser_id in losers:
-                cursor.execute("DELETE FROM posts WHERE id = ?", (loser_id,))
-            for line in _mark_deleted(cursor, [(i, folder_id) for i in losers], "dedup"):
-                log.info(line)
-            if losers:
-                cursor.execute(
-                    "INSERT INTO post_fingerprints (folder_id, fingerprint) VALUES (?, ?)",
-                    (folder_id, fp)
-                )
-                log.info(
-                    f"[MIGRATE] дедуп живого пула: folder={folder_id}, "
-                    f"отпечаток={fp[:12]}..., оставлены {sorted(survivors)}, удалены {losers}"
-                )
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_post_prints_folder ON post_prints(folder_id, created_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_post_prints_exact ON post_prints(exact)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_post_prints_post ON post_prints(post_id)")
 
-        cursor.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_folder_fingerprint_unique "
-            "ON posts(folder_id, fingerprint) WHERE fingerprint IS NOT NULL"
-        )
-
-    def post_is_duplicate(self, folder_id: int, text: str, exclude_post_id: str = None) -> bool:
-        """True если пост с таким же (нормализованным) текстом уже был
-        опубликован в этой папке за последние POST_MEMORY_DAYS (post_fingerprints),
-        ИЛИ уже лежит в пуле прямо сейчас независимо от статуса решения -
-        04.09, вторая проверка закрывает дыру на входе, до того как UNIQUE
-        INDEX на posts успеет сработать сам по себе; экономит скачивание
-        медиа и вызов ollama на заведомом дубле. exclude_post_id - не считать
-        совпадением сам этот пост при повторном парсинге уже сохранённого
-        сообщения. Короткие тексты (см. MIN_WORDS_FOR_FINGERPRINT в
-        utils/dedup.py) не фингерпринтятся вообще - шаблонные рубрики вида
-        "Доброе утро, Вологда!" не должны считаться дублями, даже повторяясь
-        изо дня в день."""
-        from utils.dedup import compute_fingerprint
-        fp = compute_fingerprint(text)
-        if not fp:
-            return False
-        with self.connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT 1 FROM post_fingerprints WHERE folder_id = ? AND fingerprint = ? LIMIT 1",
-                (folder_id, fp)
-            )
-            if cursor.fetchone():
-                return True
-            query = "SELECT 1 FROM posts WHERE folder_id = ? AND fingerprint = ?"
-            params = [folder_id, fp]
-            if exclude_post_id is not None:
-                query += " AND post_id != ?"
-                params.append(exclude_post_id)
-            query += " LIMIT 1"
-            cursor.execute(query, params)
-            row = cursor.fetchone()
-        return row is not None
-
-    def _save_fingerprint(self, folder_id: int, text: str):
-        """Вызывается из mark_as_posted при подтверждённой публикации -
-        не в момент выбора в план, а в момент, когда пост реально ушёл."""
-        from utils.dedup import compute_fingerprint
-        fp = compute_fingerprint(text)
-        if not fp:
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(posts)")}
+        old_table = cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'post_fingerprints'").fetchone()
+        if 'fingerprint' not in columns and not old_table:
             return
-        with self.connect() as conn:
-            cursor = conn.cursor()
+        started = time.monotonic()
+        moved_posts = 0
+        rows = cursor.execute(
+            "SELECT id, folder_id, text, parsed_at FROM posts WHERE folder_id IS NOT NULL AND text IS NOT NULL "
+            "AND id NOT IN (SELECT post_id FROM post_prints WHERE post_id IS NOT NULL)").fetchall()
+        for post_id, folder_id, text, parsed_at in rows:
+            exact = prints.exact(text)
+            if exact:
+                cursor.execute(
+                    "INSERT INTO post_prints (folder_id, post_id, exact, words, excerpt, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (folder_id, post_id, exact, prints.dumps(prints.words(text)), _excerpt(text),
+                     parsed_at or clock.utc_now()))
+                moved_posts += 1
+        moved_old = 0
+        if old_table:
             cursor.execute(
-                "INSERT INTO post_fingerprints (folder_id, fingerprint) VALUES (?, ?)",
-                (folder_id, fp)
-            )
-            conn.commit()
+                "INSERT INTO post_prints (folder_id, exact, created_at) "
+                "SELECT folder_id, fingerprint, posted_at FROM post_fingerprints")
+            moved_old = cursor.rowcount
+            cursor.execute("DROP TABLE post_fingerprints")
+        if 'fingerprint' in columns:
+            cursor.execute("DROP INDEX IF EXISTS idx_posts_folder_fingerprint_unique")
+            cursor.execute("ALTER TABLE posts DROP COLUMN fingerprint")
+        log.info(f"[MIGRATE] отпечатки постов: из posts {moved_posts}, из post_fingerprints {moved_old}, "
+                 f"старые индекс, колонка и таблица удалены за {time.monotonic() - started:.1f} с")
+
+    # --- повторы (отпечатки постов) ----------------------------------------------
+
+    # Частоты слов - одни на процесс (Database() создаётся во многих модулях):
+    # (время подсчёта по time.monotonic, Weights). Пересчитывает задача
+    # print_weights в потоке планировщика; если её ещё не было или она не
+    # прошла - первая проверка, тоже не в цикле событий (вход сбора проверяет в
+    # потоке, запись поста - тоже). Пересчёт один: кто пришёл вторым, ждёт его.
+    _weights: Optional[tuple] = None
+    _weights_lock = threading.Lock()
+
+    def refresh_print_weights(self) -> prints.Weights:
+        """Пересчитать частоты слов по отпечаткам всех городов за
+        POST_MEMORY_DAYS. Около секунды на 40 тысяч отпечатков."""
+        with Database._weights_lock:
+            return self._count_print_weights()
+
+    def _count_print_weights(self) -> prints.Weights:
+        since = clock.utc_now() - timedelta(days=POST_MEMORY_DAYS)
+        with self.connect() as conn:
+            weights = prints.count(prints.loads(row[0]) for row in conn.execute(
+                "SELECT words FROM post_prints WHERE words IS NOT NULL AND created_at >= ?", (since,)))
+        Database._weights = (time.monotonic(), weights)
+        return weights
+
+    @staticmethod
+    def _fresh_weights() -> Optional[prints.Weights]:
+        cached = Database._weights
+        if (cached and time.monotonic() - cached[0] < PRINT_WEIGHTS_HOURS * 3600
+                and cached[1].docs >= PRINT_WEIGHTS_STABLE_DOCS):
+            return cached[1]
+        return None
+
+    def print_weights(self) -> prints.Weights:
+        """Частоты слов, не старше PRINT_WEIGHTS_HOURS; нет, устарели или
+        посчитаны по малому числу отпечатков (PRINT_WEIGHTS_STABLE_DOCS) -
+        пересчёт здесь же, один на все потоки."""
+        weights = self._fresh_weights()
+        if weights is not None:
+            return weights
+        with Database._weights_lock:
+            return self._fresh_weights() or self._count_print_weights()
+
+    def _find_repeat(self, conn, folder_id: int, exact: str, words: Optional[dict],
+                     weights: Optional[prints.Weights], after_print: int = 0) -> RepeatCheck:
+        """Отпечаток папки за POST_MEMORY_DAYS, повтором которого будет пост с
+        этими отпечатками: сначала точная копия (всегда), затем самый похожий
+        по словам среди отпечатков с номером больше after_print (если
+        отпечатков уже PRINT_WEIGHTS_STABLE_DOCS). checked_to - наибольший
+        номер просмотренного отпечатка папки: отпечаток, записанный позже,
+        получит номер больше (писатель у базы один, номера растут)."""
+        since = clock.utc_now() - timedelta(days=POST_MEMORY_DAYS)
+        row = conn.execute(
+            "SELECT post_id, excerpt FROM post_prints WHERE folder_id = ? AND exact = ? AND created_at >= ? "
+            "ORDER BY created_at LIMIT 1", (folder_id, exact, since)).fetchone()
+        if row:
+            return RepeatCheck(prints.Match(Original(*row), 1.0), after_print)
+        if not words or weights is None or weights.docs < PRINT_WEIGHTS_STABLE_DOCS:
+            return RepeatCheck(None, after_print)
+        candidates = conn.execute(
+            "SELECT id, post_id, excerpt, words FROM post_prints WHERE folder_id = ? AND id > ? "
+            "AND words IS NOT NULL AND created_at >= ?", (folder_id, after_print, since)).fetchall()
+        checked_to = max((c[0] for c in candidates), default=after_print)
+        found = prints.best_match(words, ((Original(pid, excerpt), prints.loads(w)) for _, pid, excerpt, w in candidates),
+                                  weights)
+        return RepeatCheck(found, checked_to)
+
+    def find_repeat(self, folder_id: int, text: str) -> RepeatCheck:
+        """Повтор ли текст поста в этой папке - вход сбора, до медиа и ИИ.
+        Около 50 мс при 1300 отпечатках города: вызывать не из цикла событий.
+        match - пост-оригинал и похожесть, None - не повтор или текст короче
+        bots_core.prints.MIN_WORDS слов; checked_to передаётся в add_post:
+        окончательная проверка при записи сравнивает только с отпечатками,
+        записанными после этой (за время скачивания медиа их единицы)."""
+        exact = prints.exact(text)
+        if not exact or folder_id is None:
+            return RepeatCheck(None, 0)
+        words = prints.words(text)
+        weights = self.print_weights() if words else None
+        with self.connect() as conn:
+            return self._find_repeat(conn, folder_id, exact, words, weights)
 
     def _migrate_autopilot(self, cursor):
         cursor.execute("""
@@ -1698,15 +1767,18 @@ class Database:
     def dismiss_duplicate_urgent(self, post_id: int) -> int:
         """Решение по одной срочной (публикация или "Далее") снимает её копии с
         тем же текстом в других городах: сеть городских порталов шлёт одну
-        новость во все города (01.09). Только точный текст: похожие тексты не
-        склеиваются (владелец 04.11 - можно слить не то). Возвращает число
-        снятых."""
+        новость во все города (01.09). Только копия: тот же текст или тот же
+        точный отпечаток (без регистра, знаков и эмодзи, 18.11.2026); похожие
+        тексты разных городов не склеиваются (владелец 04.11 - можно слить не
+        то; повторы внутри города отсеивает сбор). Возвращает число снятых."""
         with self.connect() as conn:
             cursor = conn.execute(
                 f"UPDATE urgent_posts SET status = 'duplicate', decided_at = ? "
-                f"WHERE status IN {_URGENT_ACTIVE_SQL} AND post_id <> ? AND post_id IN ("
-                f"SELECT id FROM posts WHERE text = (SELECT text FROM posts WHERE id = ?))",
-                (clock.utc_now(), post_id, post_id))
+                f"WHERE status IN {_URGENT_ACTIVE_SQL} AND post_id <> ? AND ("
+                f"post_id IN (SELECT id FROM posts WHERE text = (SELECT text FROM posts WHERE id = ?)) "
+                f"OR post_id IN (SELECT post_id FROM post_prints WHERE exact IN "
+                f"(SELECT exact FROM post_prints WHERE post_id = ?)))",
+                (clock.utc_now(), post_id, post_id, post_id))
             conn.commit()
             return cursor.rowcount
 
@@ -3030,12 +3102,9 @@ class Database:
         удалять нечего, трогаем только запись в БД.
         16.08: используется в cb_replace - пост, с которого сняли "Заменить",
         удаляется сразу, а не остаётся висеть в posts до часовой cleanup_old_posts.
-        01.09: перед удалением сохраняем отпечаток текста (folder_id + text) -
-        та же таблица post_fingerprints, что и для опубликованных постов
-        (см. mark_as_posted/_save_fingerprint). Раньше отклонённый через
-        "Заменить" пост не оставлял следа и мог прийти повторно от другого
-        источника - теперь любое удаление через delete_post() защищено
-        одинаково, независимо от того, кто и почему его вызвал.
+        Тот же текст и его пересказ от другого источника не придут: отпечатки
+        поста записаны вместе с ним и живут POST_MEMORY_DAYS (post_prints,
+        18.11.2026; с 01.09 до того отпечаток писался здесь, перед удалением).
         reason обязателен (#52): попадает в журнал post_deletions и в лог."""
         import os
         with self.connect() as conn:
@@ -3069,8 +3138,6 @@ class Database:
             conn.commit()
         for line in deleted_lines:
             log.info(line)
-        if row and row[0] is not None and row[1]:
-            self._save_fingerprint(row[0], row[1])
 
     def get_scheduled_by_id(self, scheduled_id: int) -> Optional[Dict]:
         """Получить отложенный пост по ID"""

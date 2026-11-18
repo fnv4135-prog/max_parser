@@ -76,11 +76,11 @@ def test_memory_lasts_30_days():
          (f"-{POST_MEMORY_DAYS + 1} days",))
     _sql("UPDATE rejected_posts SET rejected_at = datetime('now', ?) WHERE source_key = 'vk_-1_new'",
          (f"-{POST_MEMORY_DAYS - 1} days",))
-    _sql("INSERT INTO post_fingerprints (folder_id, fingerprint, posted_at) VALUES "
+    _sql("INSERT INTO post_prints (folder_id, exact, created_at) VALUES "
          "(1, 'old', datetime('now', '-31 days')), (1, 'new', datetime('now', '-29 days'))")
     db.cleanup_old_posts(days=3)
     assert list(_rejected()) == ["vk_-1_new"]
-    assert _sql("SELECT fingerprint FROM post_fingerprints") == [("new",)]   # was 14 days
+    assert _sql("SELECT exact FROM post_prints") == [("new",)]   # was 14 days
 
 
 def test_over_the_limit_the_oldest_published_posts_go_first():

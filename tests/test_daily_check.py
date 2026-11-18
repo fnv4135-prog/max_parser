@@ -23,8 +23,9 @@ Traceback (most recent call last):
 2026-10-21 09:03:00,001 [WARNING] scheduler.delivery: [SCHED_RETRY] слот id=9: попытка 1/3 не удалась
 2026-10-21 09:04:00,001 [WARNING] max_api: [MAX_DELAY] message_callback пришло через 5.5 с после создания (user=7)
 2026-10-21 09:05:00,001 [WARNING] max_api: [MAX_DELAY] message_callback пришло через 12.0 с после создания (user=7)
-2026-10-21 09:06:00,001 [INFO] parsers.vk: VK готово. Добавлено: 3
-2026-10-21 09:07:00,001 [INFO] parsers.tg_parser: Telegram готово. Добавлено: 1
+2026-10-21 09:06:00,001 [INFO] scheduler.jobs: VK готово. добавлено=3 уже_есть=40 повторы=2
+2026-10-21 09:06:30,001 [INFO] database: [DEDUP] folder=1 post=tg_chan_5 like=17 score=0.41 at=вход text='Пожар в Кременкуле'
+2026-10-21 09:07:00,001 [INFO] scheduler.jobs: Telegram готово. добавлено=1 повторы=1 не_записаны=1
 2026-10-21 09:07:30,001 [WARNING] apscheduler.scheduler: Execution of job "parse_telegram_and_save (trigger: cron[minute='30'], next run at: 2026-10-21 10:30:00 UTC)" skipped: maximum number of running instances reached (1)
 2026-10-21 09:07:40,001 [ERROR] max_api: [MAX] Исключение в хэндлере (message_callback): TimeoutError: 
 Traceback (most recent call last):
@@ -75,6 +76,7 @@ def test_report_shows_what_the_owner_needs(tmp_path):
     assert "2 раз дольше 2 с, медиана 12.0 с, самая долгая 12.0 с" in text
     assert "сбитые часы" not in text                                     # too few to tell
     assert "циклов: Telegram 1, VK 1" in text
+    assert "добавлено постов: 4, отсеяно повторов: 3 (из них пересказов: 1)" in text   # copies are DEBUG (#14)
     assert "[AI_FALLBACK]: 1" in text
     assert "отказ   2 (реклама 1, чужой регион 1)" in text
     assert "подписаться: 1" in text and "Подписывайтесь на канал @gorod_news" in text
@@ -263,7 +265,7 @@ def test_the_short_summary_for_the_owner(tmp_path):
     text = "\n".join(lines)
     assert len(lines) <= 15
     assert "⚠️ Доставка: ушло 0, не доставлено 1, пропущено 0, частично 0" in text
-    assert "⚠️ Сбор: VK 1, Telegram 1 циклов из 24" in text
+    assert "⚠️ Сбор: VK 1, Telegram 1 циклов из 24; повторов отсеяно 3" in text
     assert "ℹ️ Ошибки: 3, перезапусков 1" in text and "2 × [SCHED] пост id=N НЕ ДОСТАВЛЕН" in text
     assert "⚠️ Источники: выключилось за сутки 2, всего выключено 3" in lines        # 19.10 - раньше суток
     assert "      Город: club3 (VK 15: доступ к стене закрыт)" in lines

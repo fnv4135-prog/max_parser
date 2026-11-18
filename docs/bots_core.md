@@ -6,17 +6,19 @@
 книжки каналов Telegram и VK (`bots_core.tg_identity`, `bots_core.vk_identity`,
 с v0.6.0; до этого `/root/bots/shared` вне git, #8), адрес источника из
 любой формы записи (`bots_core.sources`, с v0.7.0: сбор, парсеры, экраны
-источников) и сроки вызовов Telegram
+источников), отпечатки поста и похожесть (`bots_core.prints`, с v0.9.0: повторы
+на входе сбора и при записи поста, `database.py`) и сроки вызовов Telegram
 (`bots_core.telegram`, с v0.6.0: `parsers/tg_parser.py`, цикл в
 `scheduler/jobs.py`), дальше ИИ-фильтр. Ядро ставит Telethon диапазоном версий,
-точная версия - в `requirements.txt` бота. Редакционная политика и правила
+точная версия - в `requirements.txt` бота; snowballstemmer ядро фиксирует само
+(другая версия режет слова иначе), в `requirements.txt` - та же версия. Редакционная политика и правила
 ядра - в его репозитории, здесь только подключение.
 
 ## Подключение
 
 Строка в `requirements.txt` с меткой версии:
 
-    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.8.0
+    bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.9.0
 
 - `utils/text_cleaner.py` - только старый путь импорта; правила и их тесты
   меняются в bots-core.

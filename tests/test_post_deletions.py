@@ -181,24 +181,3 @@ def test_lookup_does_not_write_to_the_base():
     _sql("DELETE FROM posts WHERE id = ?", (pid,))
     _where(str(pid))
     assert _journal(pid)[0][0] is None            # still unmarked: the script only reads
-
-
-def test_startup_dedup_records_the_removed_copy(caplog):
-    """The startup merge of duplicates (_migrate_posts_fingerprint) deletes posts
-    too. The unique index normally makes duplicates impossible, so it is dropped
-    here to recreate the state the merge was written for."""
-    _sql("DROP INDEX idx_posts_folder_fingerprint_unique")
-    conn = sqlite3.connect(db.db_path)
-    conn.executemany(
-        "INSERT INTO posts (post_id, source, title, text, folder_id, is_posted, fingerprint) "
-        "VALUES (?, 'vk', 't', 'Один и тот же текст', 1, 0, 'fp1')",
-        [("vk_-7_1",), ("vk_-7_2",)])
-    conn.commit()
-    ids = [r[0] for r in conn.execute("SELECT id FROM posts ORDER BY id")]
-    with caplog.at_level(logging.INFO):
-        db._migrate_posts_fingerprint(conn.cursor())
-        conn.commit()
-    conn.close()
-    removed = [i for i in ids if db.get_post_by_id(i) is None]
-    assert len(removed) == 1 and _journal(removed[0])[0][0] == "dedup"
-    assert f"[POST_DELETE] reason=dedup folder=1 count=1 posts={removed[0]}" in caplog.text

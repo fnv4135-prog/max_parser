@@ -11,6 +11,8 @@ import sys
 import pytest
 
 
+from bots_core.prints import Match  # noqa: E402
+from database import Original, RepeatCheck  # noqa: E402
 from parsers.vk_parser import VKParser, VKPost  # noqa: E402
 from utils import video_rule, vk_video  # noqa: E402
 
@@ -261,7 +263,7 @@ def parse_job(monkeypatch):
     monkeypatch.setattr(jobs, "VKParser", FakeParser)
     monkeypatch.setattr(jobs.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(jobs.cb, "is_open", lambda name: False)
-    monkeypatch.setattr(jobs.db, "post_is_duplicate", lambda *a, **k: False)
+    monkeypatch.setattr(jobs.db, "find_repeat", lambda *a, **k: RepeatCheck(None, 0))
     original = FakeParser.get_wall_posts
 
     async def distinct_ids(self, value, count=20):
@@ -356,7 +358,8 @@ def test_repeats_are_counted_not_logged_one_by_one(parse_job, monkeypatch, caplo
     import logging
     jobs, _ = parse_job
     monkeypatch.setenv("VIDEO_FOLDERS", "")
-    monkeypatch.setattr(jobs.db, "post_is_duplicate", lambda folder_id, text, **k: text.startswith("Пожар"))
+    monkeypatch.setattr(jobs.db, "find_repeat",
+                        lambda folder_id, text: RepeatCheck(Match(Original(7, "x"), 1.0) if text.startswith("Пожар") else None, 0))
     _vk_source(1)
     with caplog.at_level(logging.INFO):
         run(jobs.parse_vk_and_save())
@@ -364,3 +367,23 @@ def test_repeats_are_counted_not_logged_one_by_one(parse_job, monkeypatch, caplo
     assert not [line for line in lines if "[DEDUP]" in line]
     [summary] = [line for line in lines if line.startswith("VK готово.")]
     assert summary == "VK готово. добавлено=0 повторы=1 пустые=1"   # the video-only post: nothing to show
+
+
+def test_a_post_the_write_refused_as_a_repeat_is_counted_as_a_repeat(parse_job, monkeypatch, caplog):
+    """The Telegram collection wrote a retelling while this post's video was
+    downloading: the write refuses it as a repeat (post prints, 18.11) - a
+    repeat in the summary, not a failed write."""
+    import logging
+    jobs, _ = parse_job
+    monkeypatch.setenv("VIDEO_FOLDERS", "")
+
+    def refused(post, folder_id, checked_to=None):
+        jobs.db.reject_post(post.post_id, folder_id, "duplicate")     # what add_post does with a repeat
+        return False
+
+    monkeypatch.setattr(jobs, "_add_post", refused)
+    _vk_source(1)
+    with caplog.at_level(logging.INFO):
+        run(jobs.parse_vk_and_save())
+    [summary] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("VK готово.")]
+    assert summary == "VK готово. добавлено=0 повторы=1 пустые=1"

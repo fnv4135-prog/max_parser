@@ -372,7 +372,7 @@ class TelegramParser:
             attached.append({'type': 'video', 'path': path})
         return attached
 
-    def _admitted_text(self, post_id: str, text: str, channel_username: str, channel_name: str) -> Optional[str]:
+    async def _admitted_text(self, post_id: str, text: str, channel_username: str, channel_name: str) -> Optional[str]:
         """Cleaned text of a post that passed every text check, or None (#88).
         Runs before any media: a post dropped here costs no download. The
         channel is the cleaner's source: its own posts and its title
@@ -382,7 +382,9 @@ class TelegramParser:
             self.intake.reject(post_id, "ad")
             return None
         text = clean_text(text, Source(channel_username, channel_name))
-        return text if self.intake.admit_text(post_id, text) else None
+        # Повтор - по отпечаткам города, десятки мс: не в цикле событий.
+        admitted = await asyncio.get_running_loop().run_in_executor(None, self.intake.admit_text, post_id, text)
+        return text if admitted else None
 
     async def _message_to_post(self, message: Message, channel_name: str, channel_username: str) -> Optional[TGPost]:
         try:
@@ -392,7 +394,7 @@ class TelegramParser:
             text = message.text or message.message or ""
             post_id = f"tg_{channel_username}_{message.id}"
             text_raw = text
-            text = self._admitted_text(post_id, text, channel_username, channel_name)
+            text = await self._admitted_text(post_id, text, channel_username, channel_name)
             if text is None:
                 return None
             title = text.split("\n")[0][:100] if text else "Медиа"
@@ -456,7 +458,7 @@ class TelegramParser:
                     break
             post_id = f"tg_{channel_username}_{first.id}"
             text_raw = text
-            text = self._admitted_text(post_id, text, channel_username, channel_name)
+            text = await self._admitted_text(post_id, text, channel_username, channel_name)
             if text is None:
                 return None
             title = text.split("\n")[0][:100] if text else "Альбом"
