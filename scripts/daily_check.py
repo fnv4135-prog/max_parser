@@ -9,7 +9,9 @@
      частичные - с причиной; повторы, сверки с каналом, продолжения после
      перезапуска. Админам об этом не сообщается - это зона владельца.
   3. Задержка событий MAX ([MAX_DELAY]): сколько и самая долгая.
-  4. Сбор: циклы VK и Telegram, зависания цикла, предохранители.
+  4. Сбор: циклы VK и Telegram, добавлено и отсеяно повторов (пересказов
+     среди них - строки [DEDUP], разбор пар - scripts/repeats_review.py),
+     зависания цикла, предохранители.
   5. ИИ-фильтр по городам: постов, проверено, отказов (реклама, чужой регион),
      запасная модель; города с автопилотом без фильтра, правки настроек
      фильтра (#26), непроверенные посты плана, заменённые при отправке.
@@ -223,14 +225,29 @@ def section_delay(records: list) -> list:
     return out
 
 
+def _collected(records: list) -> tuple:
+    """(добавлено, повторов, из них пересказов) по итогам циклов сбора:
+    повторы - счётчик итога цикла (копии и пересказы, вход и запись),
+    пересказы - строки [DEDUP] уровня INFO (копии пишутся в DEBUG, #14)."""
+    added = repeats = 0
+    for r in records:
+        if re.match(r"(VK|Telegram) готово\.", r[3]):
+            added += sum(int(n) for n in re.findall(r"\bдобавлено=(\d+)", r[3]))
+            repeats += sum(int(n) for n in re.findall(r"\bповторы=(\d+)", r[3]))
+    retold = sum(1 for r in records if r[3].startswith("[DEDUP]"))
+    return added, repeats, retold
+
+
 def section_collection(records: list) -> list:
     cycles = Counter(m.group(1) for r in records for m in [re.match(r"(VK|Telegram|RSS) готово\.", r[3])] if m)
+    added, repeats, retold = _collected(records)
     lag = sum(1 for r in records if "[LOOP_LAG]" in r[3])
     breakers = [r for r in records if "[CIRCUIT BREAKER]" in r[3] and r[1] == "CRITICAL"]
     skipped = Counter(m.group(1) if m else "?" for r in records if "maximum number of running instances" in r[3]
                       for m in [re.search(r'job "([^"(]+?)\s*\(', r[3])])
     out = ["4. Сбор",
            "   циклов: " + (", ".join(f"{k} {n}" for k, n in sorted(cycles.items())) or "нет"),
+           f"   добавлено постов: {added}, отсеяно повторов: {repeats} (из них пересказов: {retold})",
            f"   зависаний цикла [LOOP_LAG]: {lag}, пропусков задач (предыдущая не кончилась): "
            + (", ".join(f"{job} {n}" for job, n in skipped.most_common()) or "0")]
     for r in breakers[:SHOW]:
@@ -387,7 +404,8 @@ def summary(db_path: Path, log_dir: Path, hours: float, now: datetime) -> list:
     out = [f"{'✅' if not bad else '⚠️'} Доставка: ушло {states.get('sent', 0)}, не доставлено "
            f"{states.get('failed', 0)}, пропущено {states.get('missed', 0)}, частично {partial}",
            f"{'✅' if min(cycles.get('VK', 0), cycles.get('Telegram', 0)) >= expected - 2 else '⚠️'} "
-           f"Сбор: VK {cycles.get('VK', 0)}, Telegram {cycles.get('Telegram', 0)} циклов из {expected}",
+           f"Сбор: VK {cycles.get('VK', 0)}, Telegram {cycles.get('Telegram', 0)} циклов из {expected}; "
+           f"повторов отсеяно {_collected(records)[1]}",
            f"{'✅' if not errors else 'ℹ️'} Ошибки: {sum(errors.values())}"
            + (f", перезапусков {starts}" if starts else "")]
     for kind, n in errors.most_common(3):

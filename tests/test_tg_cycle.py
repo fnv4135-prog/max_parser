@@ -21,6 +21,8 @@ import pytest
 from telethon.errors import ChannelPrivateError, FloodWaitError  # noqa: E402
 from telethon.tl.types import Channel, ChatPhotoEmpty  # noqa: E402
 
+from bots_core.prints import Match  # noqa: E402
+from database import Original, RepeatCheck  # noqa: E402
 from database import db  # noqa: E402
 from parsers import tg_parser  # noqa: E402
 
@@ -380,9 +382,11 @@ def test_flood_streak_is_not_reset_by_a_network_failure(monkeypatch):
 
 def test_repeats_are_counted_not_logged_one_by_one(identity, monkeypatch, caplog):
     """#14: one [DEDUP] line per repeat was 53% of the log on 06.10 (14 205 of
-    26 731 lines). Each repeat is DEBUG now; the count is in the summary line."""
+    26 731 lines). A copy is DEBUG now; the count is in the summary line. A
+    retelling (post prints, 18.11) is INFO - tests/test_prints.py."""
     from scheduler import jobs
-    monkeypatch.setattr(jobs.db, "post_is_duplicate", lambda folder_id, text, **k: text.startswith("Открыли"))
+    monkeypatch.setattr(jobs.db, "find_repeat",
+                        lambda folder_id, text: RepeatCheck(Match(Original(7, "x"), 1.0) if text.startswith("Открыли") else None, 0))
     with caplog.at_level(logging.INFO):
         _run_cycle(monkeypatch, [Msg(1, text="Открыли новый сквер на Ленина"),
                                  Msg(2, text="Открыли новый мост через реку"),
@@ -391,6 +395,23 @@ def test_repeats_are_counted_not_logged_one_by_one(identity, monkeypatch, caplog
     assert not [line for line in lines if "[DEDUP]" in line]
     [summary] = [line for line in lines if line.startswith("Telegram готово.")]
     assert summary == "Telegram готово. добавлено=0 повторы=2 длинные=1"     # a long post is not a repeat
+
+
+def test_a_post_the_write_refused_as_a_repeat_is_counted_as_a_repeat(identity, monkeypatch, caplog):
+    """The VK collection wrote a retelling while this post's photo was
+    downloading: the write refuses it as a repeat (post prints, 18.11) - a
+    repeat in the summary, not a failed write."""
+    from scheduler import jobs
+
+    def refused(post, folder_id, checked_to=None):
+        jobs.db.reject_post(post.post_id, folder_id, "duplicate")     # what add_post does with a repeat
+        return False
+
+    monkeypatch.setattr(jobs, "_add_post", refused)
+    with caplog.at_level(logging.INFO):
+        _run_cycle(monkeypatch, [Msg(1, text="Открыли новый сквер на Ленина")])
+    [summary] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Telegram готово.")]
+    assert summary == "Telegram готово. добавлено=0 повторы=1"
 
 
 # --- the channel is the cleaner's source (bots-core v0.4.0) ---------------------------------

@@ -394,8 +394,8 @@ def register(dp: MaxDispatcher) -> None:
     @dp.on_callback("urg_del_yes|")
     async def cb_urg_del_yes(update: Update, bot) -> None:
         """Срочная снята у всех админов (skipped), её копии в других городах -
-        тоже, а отпечаток текста не даст ей прийти от другого источника (01.09:
-        то же решение человека, что «Заменить» в автопилоте)."""
+        тоже. От другого источника она не придёт: отпечатки поста записаны
+        вместе с ним (post_prints, 18.11.2026)."""
         user_id = _admin(update)
         post_id = _post_id(update.callback_data) if user_id else None
         if not post_id:
@@ -408,11 +408,6 @@ def register(dp: MaxDispatcher) -> None:
             dismissed = db.dismiss_duplicate_urgent(post_id)
             if dismissed:
                 note += f", ещё {dismissed} дублей снято из очереди"
-            if current.get('folder_id') is not None and current.get('text'):
-                try:
-                    db._save_fingerprint(current['folder_id'], current['text'])
-                except Exception as e:
-                    log.warning(f"[URGENT] отпечаток срочной {post_id} не сохранён: {type(e).__name__}: {e}")
             log.info(f"[URGENT] админ {user_id}: срочная {post_id} удалена")
         else:
             note = TAKEN_NOTE

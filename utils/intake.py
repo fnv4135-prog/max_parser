@@ -14,7 +14,9 @@ The order now (owner, 07.10):
             free, no database;
 1. seen   - a post in the database, deleted within POST_MEMORY_DAYS or
             rejected before in this folder is skipped: no checks, no media;
-2. text   - advertising, stop words, a repeat of a post in the folder, length;
+2. text   - advertising, stop words, a repeat of a post in the folder (the
+            same text or a retelling: post prints, bots_core.prints, 18.11.2026),
+            length;
             a rejected post is remembered (rejected_posts; removing a stop
             word forgets the posts rejected for it);
 3. media  - only now: videos (a video that does not attach drops the post,
@@ -30,7 +32,7 @@ import logging
 from collections import Counter
 from datetime import datetime, timedelta
 
-from database import POST_MEMORY_DAYS, db
+from database import POST_MEMORY_DAYS, db, log_repeat
 from utils import clock
 
 log = logging.getLogger(__name__)
@@ -61,6 +63,9 @@ class Intake:
         self.folder_id = 0      # the job sets the folder of each source; 0 - a channel read outside a cycle
         self.counts = Counter()
         self.stop_hits = Counter()
+        # Докуда вход проверил отпечатки папки у прошедшего поста: запись
+        # (add_post) сравнивает только с более поздними (Database.find_repeat).
+        self.checked: dict = {}
 
     def note(self, outcome: str) -> None:
         self.counts[outcome] += 1
@@ -87,20 +92,30 @@ class Intake:
         self.note(reason)
 
     def admit_text(self, key: str, text: str) -> bool:
-        """Stop words, repeat, length - all before any media is touched."""
+        """Stop words, repeat, length - all before any media is touched. The
+        repeat check reads the city's prints (tens of ms): call it in a thread,
+        not on the event loop."""
         word = db.post_has_stop_words(text)
         if word:
             self.stop_hits[word] += 1
             self.reject(key, "stop_word", word)
             return False
-        if db.post_is_duplicate(self.folder_id, text, exclude_post_id=key):
-            log.debug(f"[DEDUP] повтор, folder={self.folder_id} post_id={key} текст={(text or '')[:80]!r}")
+        check = db.find_repeat(self.folder_id, text)
+        if check.match:
+            log_repeat(self.folder_id, key, check.match, text, "вход")
             self.reject(key, "duplicate")
             return False
         if len(text or "") > TEXT_LIMIT:
             self.reject(key, "too_long", str(len(text)))
             return False
+        self.checked[key] = check.checked_to
         return True
+
+    def not_added(self, key: str) -> None:
+        """The database did not take a post that passed every check: a repeat
+        caught when it was written (a retelling of the same news came in the
+        same minute from the other collection) or a failed write."""
+        self.note("duplicate" if db.post_seen(key, self.folder_id) == "rejected" else "add_failed")
 
     def line(self) -> str:
         parts = [f"{word}={self.counts[key]}" for key, word in LABELS.items()

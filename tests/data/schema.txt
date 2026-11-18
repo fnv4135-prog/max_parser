@@ -13,9 +13,9 @@ table monitor_state key:TEXT,value:TEXT
 table owner_alerts count:INTEGER,detail:TEXT,first_at:TIMESTAMP,kind:TEXT,last_at:TIMESTAMP
 table plan_state ai_down_told:TEXT,attempted_date:TEXT,folder_id:INTEGER,retry_at:TEXT,short:INTEGER
 table post_deletions deleted_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,source:TEXT,source_key:TEXT,was_posted:INTEGER
-table post_fingerprints fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,posted_at:TIMESTAMP
 table post_history channel_id:TEXT,id:INTEGER,message_id:INTEGER,post_id:INTEGER,posted_at:TIMESTAMP
-table posts ai_model:TEXT,ai_model_says:TEXT,ai_reject_reason:TEXT,author:TEXT,fingerprint:TEXT,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_posted:INTEGER,media_urls:TEXT,parsed_at:TIMESTAMP,post_id:TEXT,published_at:TIMESTAMP,source:TEXT,source_name:TEXT,telegraph_url:TEXT,text:TEXT,text_markup:TEXT,text_raw:TEXT,title:TEXT,url:TEXT
+table post_prints created_at:TIMESTAMP,exact:TEXT,excerpt:TEXT,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,words:TEXT
+table posts ai_model:TEXT,ai_model_says:TEXT,ai_reject_reason:TEXT,author:TEXT,folder_id:INTEGER,id:INTEGER,image_url:TEXT,is_posted:INTEGER,media_urls:TEXT,parsed_at:TIMESTAMP,post_id:TEXT,published_at:TIMESTAMP,source:TEXT,source_name:TEXT,telegraph_url:TEXT,text:TEXT,text_markup:TEXT,text_raw:TEXT,title:TEXT,url:TEXT
 table publish_channels channel_id:TEXT,channel_name:TEXT,channel_username:TEXT,created_at:TIMESTAMP,folder_id:INTEGER,id:INTEGER,is_active:INTEGER,signature:TEXT
 table rejected_posts attempts:INTEGER,final:INTEGER,folder_id:INTEGER,reason:TEXT,rejected_at:TIMESTAMP,source_key:TEXT
 table removed_by_admin ai_model:TEXT,ai_reject_reason:TEXT,folder_id:INTEGER,id:INTEGER,post_id:INTEGER,reason:TEXT,removed_at:TIMESTAMP,source_key:TEXT,source_name:TEXT,text:TEXT,url:TEXT
@@ -28,12 +28,12 @@ table urgent_cities folder_id:INTEGER,last_check_at:TIMESTAMP,mode:TEXT
 table urgent_posts check_tries:INTEGER,decided_at:TIMESTAMP,decided_by:INTEGER,folder_id:INTEGER,media_pick:TEXT,media_tries:INTEGER,news_at:TIMESTAMP,note:TEXT,post_id:INTEGER,queued_at:TIMESTAMP,ready_at:TIMESTAMP,retry_at:TIMESTAMP,status:TEXT,text:TEXT,text_markup:TEXT,word:TEXT
 table urgent_words kind:TEXT,word:TEXT
 index idx_channel_cleanup_log_channel channel_cleanup_log
-index idx_fingerprints_cleanup post_fingerprints
-index idx_fingerprints_lookup post_fingerprints
 index idx_post_deletions_key post_deletions
 index idx_post_deletions_post post_deletions
+index idx_post_prints_exact post_prints
+index idx_post_prints_folder post_prints
+index idx_post_prints_post post_prints
 index idx_posts_folder posts
-index idx_posts_folder_fingerprint_unique posts
 index idx_posts_posted posts
 index idx_posts_source posts
 index idx_publish_channels_folder publish_channels

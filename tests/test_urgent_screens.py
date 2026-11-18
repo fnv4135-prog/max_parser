@@ -182,14 +182,11 @@ def test_the_card_names_its_city_and_place_and_has_the_new_buttons():
                                  f"urg_del|{pid}", f"urg_pub|{pid}", f"urg_puball|{pid}", "urg_home", "urg_close"]
 
 
-def fingerprinted(text):
-    """The text is in post_fingerprints: it will not come back from another source."""
-    from utils.dedup import compute_fingerprint
-    conn = sqlite3.connect(db.db_path)
-    found = conn.execute("SELECT 1 FROM post_fingerprints WHERE folder_id = 1 AND fingerprint = ?",
-                         (compute_fingerprint(text),)).fetchone()
-    conn.close()
-    return found is not None
+def comes_back(text):
+    """The same text from another source of the city is taken again. Since
+    18.11 (post prints) a post's text is remembered when the post is written,
+    whatever is decided about it later."""
+    return db.add_post(post_id="vk_-99_1", source="vk", title="t", text=text, url="u", author="a", folder_id=1)
 
 
 def _shown(bot):
@@ -265,7 +262,6 @@ def test_delete_asks_first_and_no_keeps_the_post():
     assert text.startswith("Удалить срочную?") and payloads(buttons) == [f"urg_del_yes|{pid}", f"urg_del_no|{pid}"]
     a.press(f"urg_del_no|{pid}")
     assert _shown(a.bot) == "vk_-1_1" and state(pid) == "ready"
-    assert not fingerprinted(db.get_post_by_id(pid)["text"])
 
 
 def test_delete_takes_the_post_off_for_everyone_and_remembers_its_text():
@@ -277,7 +273,7 @@ def test_delete_takes_the_post_off_for_everyone_and_remembers_its_text():
     a = admin()
     a.press(f"urg_del_yes|{pid}")
     assert state(pid) == "skipped" and state(copy) == "duplicate"
-    assert fingerprinted(text)                                              # the same text will not come back
+    assert not comes_back(text)                                             # the same text will not come back
     final = last(a.bot)[0]
     assert final.startswith("✅ Срочная удалена, ещё 1 дублей снято из очереди") and "vk_-1_2" in final
 
@@ -536,7 +532,7 @@ def test_edited_text_goes_to_the_channel_and_the_post_stays_as_it_was():
     a.press(f"urg_pub_confirm|{pid}")
     assert [c[2] for c in a.bot.sends_to(-502)] == ["Пожар потушен, пострадавших нет"]
     assert a.bot.sends_to(-501)[0][2].startswith("Пожар потушен, пострадавших нет")
-    assert db.get_post_by_id(pid)["text"] == original and fingerprinted(original)
+    assert db.get_post_by_id(pid)["text"] == original and not comes_back(original)
 
 
 def test_an_edit_sent_after_the_post_was_published_is_not_applied():

@@ -145,10 +145,12 @@ def _stop_words_line(source: str, hits: Counter) -> str:
     return f"[STOP_WORDS] {source}: " + "; ".join(f"{w}={n}" for w, n in hits.most_common())
 
 
-def _add_post(post, folder_id: int) -> bool:
+def _add_post(post, folder_id: int, checked_to: int = None) -> bool:
     """A VK or Telegram post into the pool. False - the database did not take
-    it (logged there, or a repeat that got in at the same moment): then it is
-    neither counted as added nor sent to the urgent check (#88)."""
+    it (logged there, or a repeat of a post written a moment earlier, caught
+    when written - post prints): then it is neither counted as added nor sent
+    to the urgent check (#88). checked_to - how far the entrance checked the
+    city's prints (Intake.checked)."""
     return db.add_post(
         post_id=post.post_id,
         source=post.source,
@@ -162,6 +164,7 @@ def _add_post(post, folder_id: int) -> bool:
         published_at=post.published_at,
         folder_id=folder_id,
         text_raw=post.text_raw,
+        prints_checked_to=checked_to,
     )
 
 
@@ -234,8 +237,10 @@ async def parse_vk_and_save():
                     await loop.run_in_executor(None, db.source_answered, src['id'])
                     await loop.run_in_executor(None, db.mark_source_read, src['id'])
                 for post in posts:
-                    if (intake.too_old(post.published_at) or intake.seen(post.post_id)
-                            or not intake.admit_text(post.post_id, post.text)):
+                    if intake.too_old(post.published_at) or intake.seen(post.post_id):
+                        continue
+                    # Повтор - по отпечаткам города, десятки мс: не в цикле событий.
+                    if not await loop.run_in_executor(None, intake.admit_text, post.post_id, post.text):
                         continue
                     # Видео качаем только теперь, у нового поста с прошедшим
                     # проверки текстом (#24); не прикрепилось - пост не берём,
@@ -246,11 +251,12 @@ async def parse_vk_and_save():
                     if not post.text and not post.media_urls:
                         intake.reject(post.post_id, "empty")   # было только видео, а в папке оно выключено
                         continue
-                    if await loop.run_in_executor(None, _add_post, post, src['folder_id']):
+                    if await loop.run_in_executor(None, _add_post, post, src['folder_id'],
+                                                  intake.checked.pop(post.post_id, None)):
                         intake.note("added")
                         queue_urgent(post.post_id, post.text)
                     else:
-                        intake.note("add_failed")
+                        await loop.run_in_executor(None, intake.not_added, post.post_id)
                     await asyncio.sleep(0)
             except Exception as e:
                 log.error(f"VK парсинг источника {src['value']}: {e}")
@@ -354,11 +360,12 @@ async def parse_telegram_and_save():
                 loop = asyncio.get_running_loop()
                 for post in posts:
                     # Виденные раньше, текст, видео, пустые - уже в парсере (#88)
-                    if await loop.run_in_executor(None, _add_post, post, src['folder_id']):
+                    if await loop.run_in_executor(None, _add_post, post, src['folder_id'],
+                                                  parser.intake.checked.pop(post.post_id, None)):
                         parser.intake.note("added")
                         queue_urgent(post.post_id, post.text)
                     else:
-                        parser.intake.note("add_failed")
+                        await loop.run_in_executor(None, parser.intake.not_added, post.post_id)
                     # Было 0.5 с (с первого коммита, причина не записана): в этом
                     # цикле нет запросов к Telegram, а уведомления о срочных
                     # теперь шлёт urgent_worker по одному (#23). Как в VK.
@@ -409,9 +416,11 @@ async def parse_rss_and_save():
                     if len(post.text or '') > 4000:
                         skipped += 1
                         continue
-                    exists = await loop.run_in_executor(None, db.post_exists, post.post_id)
-                    if not exists:
-                        await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
+                    # «Уже видели» - как у VK и Telegram (#88): пост, отвергнутый
+                    # как повтор при записи, не проверяется каждый цикл заново.
+                    seen = await loop.run_in_executor(None, db.post_seen, post.post_id, src['folder_id'])
+                    if seen is None:
+                        added = await loop.run_in_executor(None, lambda p=post, fid=src['folder_id']: db.add_post(
                             post_id=p.post_id,
                             source=p.source,
                             source_name=p.author,
@@ -425,8 +434,11 @@ async def parse_rss_and_save():
                             folder_id=fid,
                             # RSS выключен (14.08): сырой текст не пишется
                         ))
-                        new_count += 1
-                        queue_urgent(post.post_id, post.text)
+                        if added:
+                            new_count += 1
+                            queue_urgent(post.post_id, post.text)
+                        else:
+                            skipped += 1
                     await asyncio.sleep(0)
         except Exception as e:
             log.error(f"RSS парсинг источника {src['value']}: {e}")
@@ -705,6 +717,16 @@ async def preload_media() -> None:
         log.error(f"[MEDIA_PRELOAD] проход прерван: {type(e).__name__}: {e}")
 
 
+def refresh_print_weights() -> None:
+    """Частоты слов для похожести постов (отпечатки, 18.11.2026): раз в сутки
+    и при запуске, в потоке планировщика - около секунды на 40 тысяч
+    отпечатков, цикл событий не ждёт."""
+    started = time.monotonic()
+    weights = db.refresh_print_weights()
+    log.info(f"[PRINT_WEIGHTS] отпечатков={weights.docs} слов={len(weights.df)} "
+             f"за {time.monotonic() - started:.1f} с")
+
+
 def setup_scheduler() -> None:
     _start = clock.utc_now() + _td(minutes=30)
     # Мониторинг владельца (#16): сигналы из лога ловятся с этого момента, в
@@ -724,6 +746,10 @@ def setup_scheduler() -> None:
     # перезапусках чаще раза в сутки очистка не шла днями (29.09 - 04.10 - 11.10).
     scheduler.add_job(cleanup_channel_messages, 'cron', hour=CHANNEL_CLEANUP_HOUR, minute=CHANNEL_CLEANUP_MINUTE,
                       id='cleanup_channel_messages', max_instances=1, misfire_grace_time=3600)
+    # Частоты слов для повторов - при запуске (до первого цикла сбора в :30) и
+    # раз в сутки в 03:20.
+    scheduler.add_job(refresh_print_weights,   'cron', hour=3, minute=20, id='print_weights',
+                      max_instances=1, misfire_grace_time=3600, next_run_time=clock.utc_now().replace(tzinfo=UTC))
     scheduler.add_job(vacuum_database,         'cron',     day_of_week='sun',
                       hour=4,                              id='vacuum')
     # Уведомление о срочных - раз в час в :00 (#81, 04.11). cron, а не interval:

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 
+from bots_core import prints  # noqa: E402
 from database import Database  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import schema_snapshot  # noqa: E402
 
 SNAPSHOT = ROOT / "tests" / "data" / "schema.txt"
+LONG = "Ремонт моста на улице Ленина закончат к декабрю, движение откроют по всем полосам"
 
 
 def _fresh(path: Path) -> Database:
@@ -49,8 +51,18 @@ def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
     conn.execute("DROP TABLE plan_state")
     for column in ("last_read_at", "last_error_on", "disabled_at", "disabled_reason"):
         conn.execute(f"ALTER TABLE sources DROP COLUMN {column}")         # the production base before 17.11
+    conn.execute("DROP TABLE post_prints")                                # the production base before 18.11
+    conn.execute("ALTER TABLE posts ADD COLUMN fingerprint TEXT")
+    conn.execute("CREATE UNIQUE INDEX idx_posts_folder_fingerprint_unique ON posts(folder_id, fingerprint) "
+                 "WHERE fingerprint IS NOT NULL")
+    conn.execute("CREATE TABLE post_fingerprints (id INTEGER PRIMARY KEY AUTOINCREMENT, folder_id INTEGER NOT NULL, "
+                 "fingerprint TEXT NOT NULL, posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    conn.execute("INSERT INTO post_fingerprints (folder_id, fingerprint, posted_at) "
+                 "VALUES (1, 'old-exact', '2026-10-25 08:00:00')")       # published three weeks before
     conn.execute("INSERT INTO sources (folder_id, type, value, name, is_active) VALUES (1, 'vk', 'club1', 'club1', 0)")
     conn.execute("INSERT INTO posts (post_id, source, title, text) VALUES ('vk_-1_1', 'vk', 't', 'Новость')")
+    conn.execute("INSERT INTO posts (post_id, source, title, text, folder_id, parsed_at, fingerprint) VALUES "
+                 "('vk_-1_2', 'vk', 't', ?, 1, '2026-11-17 10:00:00', 'x')", (LONG,))
     conn.execute("INSERT INTO scheduled_posts (post_id, channel_ids, scheduled_at, status) "
                  "VALUES (1, '[\"-501\"]', '2026-10-21 09:00:00', 'done')")      # sent under the old model
     conn.execute("INSERT INTO scheduled_posts (post_id, channel_ids, scheduled_at, status) "
@@ -65,7 +77,11 @@ def test_old_database_gets_the_missing_columns_and_keeps_its_posts(tmp_path):
     assert schema_snapshot.snapshot(db_file) == SNAPSHOT.read_text(encoding="utf-8")
     conn = sqlite3.connect(db_file)
     assert conn.execute("SELECT post_id, ai_reject_reason, text_raw, text_markup FROM posts").fetchall() == [
-        ("vk_-1_1", None, None, None)]
+        ("vk_-1_1", None, None, None), ("vk_-1_2", None, None, None)]
+    # Prints: the post's own (with its time), the old exact one (with its time); a one-word post has none
+    assert conn.execute("SELECT folder_id, post_id IS NOT NULL, exact, words IS NOT NULL, excerpt, created_at "
+                        "FROM post_prints ORDER BY id").fetchall() == [
+        (1, 1, prints.exact(LONG), 1, LONG, "2026-11-17 10:00:00"), (1, 0, "old-exact", 0, None, "2026-10-25 08:00:00")]
     assert conn.execute("SELECT value, is_active, last_read_at, disabled_at, disabled_reason FROM sources").fetchall() == [
         ("club1", 0, None, None, None)]                                   # switched off before 17.11: no reason
     assert conn.execute("SELECT status, origin, attempts, sent_channels FROM scheduled_posts ORDER BY id").fetchall() == [
@@ -89,3 +105,21 @@ def test_snapshot_never_creates_a_database(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         schema_snapshot.snapshot(missing)
     assert not missing.exists()
+
+
+def test_old_prints_are_moved_when_only_their_table_is_left(tmp_path):
+    """A base where the old column was already gone but the old table was not
+    (a manual cleanup): its exact prints are still moved, and the table goes."""
+    db_file = tmp_path / "old.db"
+    _fresh(db_file)
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE post_fingerprints (id INTEGER PRIMARY KEY AUTOINCREMENT, folder_id INTEGER NOT NULL, "
+                 "fingerprint TEXT NOT NULL, posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    conn.execute("INSERT INTO post_fingerprints (folder_id, fingerprint, posted_at) VALUES (1, 'e', '2026-11-01 08:00:00')")
+    conn.commit()
+    conn.close()
+    _fresh(db_file)
+    assert schema_snapshot.snapshot(db_file) == SNAPSHOT.read_text(encoding="utf-8")
+    conn = sqlite3.connect(db_file)
+    assert conn.execute("SELECT folder_id, post_id, exact, words FROM post_prints").fetchall() == [(1, None, "e", None)]
+    conn.close()

@@ -13,4 +13,5 @@ cryptg==0.6.0  # not imported: Telethon picks it up itself to speed up encryptio
 yt-dlp==2026.8.19  # VK video (#24); VK breaks extractors, update deliberately
 # Shared core with news_parser (text cleaner; later the AI filter). Private repo,
 # read by a deploy key: docs/bots_core.md. Updating = new tag here, own PR.
-bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.8.0
+bots-core @ git+ssh://git@github.com/fnv4135-prog/bots-core.git@v0.9.0
+snowballstemmer==3.1.1  # bots-core v0.9.0: word stems of post prints; pinned by the core, update with it

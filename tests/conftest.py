@@ -44,6 +44,7 @@ def clean_state_and_db():
     from utils import media_preload, post_sender
     media_preload._failed_at.clear()
     post_sender._video_token_cache.clear()
+    Database._weights = None                 # word frequencies of post prints: counted from this test's prints
     delivery = sys.modules.get("scheduler.delivery")
     if delivery is not None:                 # the process that delivers: a new one for each test
         delivery._inflight.clear()
@@ -69,7 +70,7 @@ def clean_state_and_db():
                   "circuit_breaker_state", "folders", "stop_words", "post_deletions", "removed_by_admin", "tg_invite_peers",
                   "urgent_posts", "urgent_cities", "urgent_admins", "urgent_words",
                   "ai_regions", "ai_region_words", "folder_ai_settings", "ai_settings_log",
-                  "rejected_posts", "post_fingerprints", "plan_state",
+                  "rejected_posts", "post_prints", "plan_state",
                   "bot_messages", "autopilot_summary_messages", "owner_alerts", "monitor_state"):
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO folders (id, name) VALUES (1, 'Город')")
